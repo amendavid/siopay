@@ -1,0 +1,338 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { readFileSync } from 'fs'
+import { resolve } from 'path'
+import {
+  mapFedaPayStatus,
+  normalizeFedaPayFailureReason,
+  createFedaPayGateway,
+  loadFedaPayGateway,
+  UnexpectedGatewayStatusError,
+} from '../index'
+import { encryptJson, toBytea } from '@/lib/crypto/encrypt'
+import { FailureReason } from '@/lib/payments/types'
+
+vi.mock('@sentry/nextjs', () => ({ captureException: vi.fn(), captureMessage: vi.fn() }))
+import * as Sentry from '@sentry/nextjs'
+
+vi.mock('@/lib/payments/idempotence', () => ({ findTransactionByExternalId: vi.fn() }))
+import { findTransactionByExternalId } from '@/lib/payments/idempotence'
+const mockFindTx = vi.mocked(findTransactionByExternalId)
+
+// gateway_credentials lookup: from().select().eq().maybeSingle()
+const mockMaybeSingle = vi.fn()
+const eqBuilder: Record<string, unknown> = { maybeSingle: mockMaybeSingle }
+eqBuilder.eq = vi.fn(() => eqBuilder)
+vi.mock('@/lib/db/client', () => ({
+  createServerClient: vi.fn(() => ({ from: vi.fn(() => ({ select: vi.fn(() => eqBuilder) })) })),
+}))
+
+const TEST_KEY = 'q7m2Vx0Yb3rK9pT1sW4uZ6cE8gH0jL2nP5qR7tV9xA0='
+const credentials = { secret_key: 'sk_sandbox_abc', public_key: 'pk_sandbox_xyz', environment: 'sandbox' as const }
+
+// ---------------------------------------------------------------------------
+// Fixtures — shape of GET /v1/transactions/{id}?include=currency, copied from
+// a real live API response (27 sept 2026), identifiers anonymised, tokens nulled.
+// ---------------------------------------------------------------------------
+function fedapayResponse(fields: { status: string; amount?: number; iso?: string; last_error_code?: string | null }) {
+  return {
+    'v1/transaction': {
+      klass: 'v1/transaction',
+      id: 123456,
+      reference: 'trx_abc_0000000000000',
+      amount: fields.amount ?? 100,
+      description: 'Test',
+      callback_url: 'https://example.test/callback',
+      status: fields.status,
+      customer_id: 1,
+      currency_id: 1,
+      mode: null,
+      operation: 'payment',
+      metadata: {},
+      commission: null,
+      fees: null,
+      fixed_commission: 0,
+      amount_transferred: null,
+      created_at: '2026-09-27T22:21:38.752+01:00',
+      updated_at: '2026-09-27T22:21:39.320+01:00',
+      approved_at: null,
+      canceled_at: null,
+      declined_at: null,
+      refunded_at: null,
+      transferred_at: null,
+      deleted_at: null,
+      last_error_code: fields.last_error_code ?? null,
+      custom_metadata: null,
+      amount_debited: null,
+      receipt_url: null,
+      payment_method_id: null,
+      sub_accounts_commissions: null,
+      transaction_key: null,
+      merchant_reference: null,
+      account_id: 1,
+      balance_id: null,
+      payment_token: null,
+      payment_url: null,
+      flags: [],
+      to_be_transferred_at: null,
+      currency: {
+        klass: 'v1/currency',
+        id: 1,
+        name: 'FCFA',
+        iso: fields.iso ?? 'XOF',
+        code: 952,
+        prefix: null,
+        suffix: 'CFA',
+        div: 1,
+        default: true,
+      },
+    },
+  }
+}
+
+function mockFetchOk(body: unknown) {
+  return vi.fn<typeof fetch>(async () => new Response(JSON.stringify(body), { status: 200 }))
+}
+
+const pendingTx = {
+  id: 'tx-1',
+  session_id: 'sess-1',
+  space_id: 'space-1',
+  external_id: '123456',
+  gateway_credential_id: 'cred-1',
+  payment_status: 'pending' as const,
+  amount: 100,
+  currency: 'XOF',
+}
+
+let savedKey: string | undefined
+beforeEach(() => {
+  vi.clearAllMocks()
+  savedKey = process.env.ENCRYPTION_KEY
+  process.env.ENCRYPTION_KEY = TEST_KEY
+  mockFindTx.mockResolvedValue(pendingTx)
+})
+afterEach(() => {
+  if (savedKey === undefined) delete process.env.ENCRYPTION_KEY
+  else process.env.ENCRYPTION_KEY = savedKey
+})
+
+// ---------------------------------------------------------------------------
+// Status mapping — FedaPay statuses (docs "Collects management")
+// ---------------------------------------------------------------------------
+describe('mapFedaPayStatus', () => {
+  it.each([
+    ['pending', 'processing'],
+    ['approved', 'succeeded'],
+    ['transferred', 'succeeded'], // funds moved to merchant balance — after approved
+    ['declined', 'failed'],
+    ['canceled', 'failed'],
+    ['expired', 'failed'], // definitive at FedaPay: the buyer never completed the payment
+  ])('%s → %s', (raw, expected) => {
+    expect(mapFedaPayStatus(raw)).toBe(expected)
+  })
+
+  it('refunded → UnexpectedGatewayStatusError (no refund state in V1, PRD §4)', () => {
+    expect(() => mapFedaPayStatus('refunded')).toThrow(UnexpectedGatewayStatusError)
+  })
+
+  it('unknown status → UnexpectedGatewayStatusError, never a silent default', () => {
+    expect(() => mapFedaPayStatus('something_new')).toThrow(UnexpectedGatewayStatusError)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Failure reasons
+// ---------------------------------------------------------------------------
+describe('normalizeFedaPayFailureReason', () => {
+  it('declined → user_cancelled (docs: interruption by the customer)', () => {
+    expect(normalizeFedaPayFailureReason('declined')).toBe(FailureReason.user_cancelled)
+  })
+
+  it('expired → operator_timeout', () => {
+    expect(normalizeFedaPayFailureReason('expired')).toBe(FailureReason.operator_timeout)
+  })
+
+  it('canceled alone → unknown (docs lump insufficient funds with other issues)', () => {
+    expect(normalizeFedaPayFailureReason('canceled')).toBe(FailureReason.unknown)
+  })
+
+  it('undocumented code → unknown AND the raw code is reported to Sentry for later mapping', () => {
+    expect(normalizeFedaPayFailureReason('weird_code_42')).toBe(FailureReason.unknown)
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      expect.stringContaining('weird_code_42'),
+      expect.objectContaining({ level: 'warning' }),
+    )
+  })
+})
+
+// ---------------------------------------------------------------------------
+// getTransactionStatus
+// ---------------------------------------------------------------------------
+describe('getTransactionStatus', () => {
+  it('calls GET /transactions/{id}?include=currency on the sandbox host with Bearer secret key', async () => {
+    const fetchMock = mockFetchOk(fedapayResponse({ status: 'approved' }))
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
+    await gw.getTransactionStatus('123456')
+
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    expect(url).toBe('https://sandbox-api.fedapay.com/v1/transactions/123456?include=currency')
+    expect(init.method ?? 'GET').toBe('GET')
+    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer sk_sandbox_abc')
+  })
+
+  it('uses the live host when credentials.environment = live', async () => {
+    const fetchMock = mockFetchOk(fedapayResponse({ status: 'approved' }))
+    const gw = createFedaPayGateway({
+      credentialId: 'cred-1',
+      credentials: { ...credentials, environment: 'live' },
+      fetch: fetchMock,
+    })
+    await gw.getTransactionStatus('123456')
+    expect(fetchMock.mock.calls[0][0]).toBe('https://api.fedapay.com/v1/transactions/123456?include=currency')
+  })
+
+  it('approved with matching amount → succeeded with money', async () => {
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: mockFetchOk(fedapayResponse({ status: 'approved' })) })
+    expect(await gw.getTransactionStatus('123456')).toEqual({
+      status: 'succeeded',
+      money: { amount: 100, currency: 'XOF' },
+    })
+  })
+
+  it('declined → failed with normalized failure reason', async () => {
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: mockFetchOk(fedapayResponse({ status: 'declined' })) })
+    expect(await gw.getTransactionStatus('123456')).toEqual({
+      status: 'failed',
+      money: { amount: 100, currency: 'XOF' },
+      failureReason: FailureReason.user_cancelled,
+    })
+  })
+
+  it('last_error_code takes precedence over status for the failure reason', async () => {
+    const gw = createFedaPayGateway({
+      credentialId: 'cred-1',
+      credentials,
+      fetch: mockFetchOk(fedapayResponse({ status: 'canceled', last_error_code: 'unmapped_code' })),
+    })
+    const result = await gw.getTransactionStatus('123456')
+    expect(result?.status).toBe('failed')
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(expect.stringContaining('unmapped_code'), expect.anything())
+  })
+
+  it('amount mismatch → null + explicit Sentry alert, never accepted', async () => {
+    const gw = createFedaPayGateway({
+      credentialId: 'cred-1',
+      credentials,
+      fetch: mockFetchOk(fedapayResponse({ status: 'approved', amount: 50 })),
+    })
+    expect(await gw.getTransactionStatus('123456')).toBeNull()
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      expect.stringContaining('amount mismatch'),
+      expect.objectContaining({ level: 'error' }),
+    )
+  })
+
+  it('currency mismatch → null + explicit Sentry alert', async () => {
+    const gw = createFedaPayGateway({
+      credentialId: 'cred-1',
+      credentials,
+      fetch: mockFetchOk(fedapayResponse({ status: 'approved', iso: 'EUR' })),
+    })
+    expect(await gw.getTransactionStatus('123456')).toBeNull()
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      expect.stringContaining('amount mismatch'),
+      expect.objectContaining({ level: 'error' }),
+    )
+  })
+
+  it('looks up the expected amount scoped to this credential', async () => {
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: mockFetchOk(fedapayResponse({ status: 'approved' })) })
+    await gw.getTransactionStatus('123456')
+    expect(mockFindTx).toHaveBeenCalledWith('123456', 'cred-1')
+  })
+
+  it('unknown local transaction → null without calling FedaPay', async () => {
+    mockFindTx.mockResolvedValue(null)
+    const fetchMock = mockFetchOk(fedapayResponse({ status: 'approved' }))
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
+    expect(await gw.getTransactionStatus('123456')).toBeNull()
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('refunded status → null + Sentry exception', async () => {
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: mockFetchOk(fedapayResponse({ status: 'refunded' })) })
+    expect(await gw.getTransactionStatus('123456')).toBeNull()
+    expect(Sentry.captureException).toHaveBeenCalledWith(expect.any(UnexpectedGatewayStatusError), expect.anything())
+  })
+
+  it('HTTP error from FedaPay → throws (caller decides), secret key absent from the error', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response('Unauthorized', { status: 401 }))
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
+    const err = await gw.getTransactionStatus('123456').catch((e: Error) => e)
+    expect(err).toBeInstanceOf(Error)
+    expect(String(err)).not.toContain('sk_sandbox_abc')
+  })
+
+  it('malformed response body → throws, never guessed', async () => {
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: mockFetchOk({ unexpected: true }) })
+    await expect(gw.getTransactionStatus('123456')).rejects.toThrow()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Credentials — read exclusively from gateway_credentials via encrypt.ts
+// ---------------------------------------------------------------------------
+describe('loadFedaPayGateway', () => {
+  async function credentialRow(overrides: Record<string, unknown> = {}) {
+    return {
+      id: 'cred-1',
+      gateway: 'fedapay',
+      status: 'active',
+      credentials_encrypted: toBytea(await encryptJson(credentials)),
+      ...overrides,
+    }
+  }
+
+  it('decrypts gateway_credentials and uses that key', async () => {
+    mockMaybeSingle.mockResolvedValue({ data: await credentialRow(), error: null })
+    const fetchMock = mockFetchOk(fedapayResponse({ status: 'approved' }))
+
+    const gw = await loadFedaPayGateway('cred-1', { fetch: fetchMock })
+    await gw.getTransactionStatus('123456')
+
+    const init = fetchMock.mock.calls[0][1] as RequestInit
+    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer sk_sandbox_abc')
+  })
+
+  it('rejects an unknown credential id', async () => {
+    mockMaybeSingle.mockResolvedValue({ data: null, error: null })
+    await expect(loadFedaPayGateway('missing')).rejects.toThrow()
+  })
+
+  it('rejects a credential belonging to another gateway', async () => {
+    mockMaybeSingle.mockResolvedValue({ data: await credentialRow({ gateway: 'paydunya' }), error: null })
+    await expect(loadFedaPayGateway('cred-1')).rejects.toThrow()
+  })
+
+  it('rejects a credential that is not active', async () => {
+    mockMaybeSingle.mockResolvedValue({ data: await credentialRow({ status: 'revoquee' }), error: null })
+    await expect(loadFedaPayGateway('cred-1')).rejects.toThrow()
+  })
+
+  it('rejects decrypted credentials with a missing secret_key', async () => {
+    const bad = toBytea(await encryptJson({ public_key: 'pk', environment: 'sandbox' }))
+    mockMaybeSingle.mockResolvedValue({ data: await credentialRow({ credentials_encrypted: bad }), error: null })
+    await expect(loadFedaPayGateway('cred-1')).rejects.toThrow()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Guard — the production FedaPay code never reads the environment. Credentials
+// come exclusively from gateway_credentials.credentials_encrypted.
+// ---------------------------------------------------------------------------
+describe('FedaPay module — no environment access', () => {
+  it.each(['index.ts', 'config.ts'])('%s contains no process.env reference', (file) => {
+    const source = readFileSync(resolve(__dirname, '..', file), 'utf8')
+    expect(source).not.toMatch(/process\.env/)
+  })
+})

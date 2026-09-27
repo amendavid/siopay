@@ -1,0 +1,51 @@
+import type { FailureReason, Money } from './types'
+
+// Contract every payment gateway implements (PRD §4 "Abstraction des
+// passerelles"). Business code receives a PaymentGateway, never imports an
+// implementation directly — adding a gateway in S5 must not touch this file.
+//
+// No verifyWebhookSignature / parseWebhookPayload here, unlike the first draft
+// in PLAN.md S4: since S3 the webhook is only a trigger, never a source of
+// truth. Reference extraction lives in webhook-schemas.ts; the real status
+// always comes from getTransactionStatus().
+
+export interface InitiateParams {
+  /** Our transactions.id — sent to the gateway so the payment is traceable. */
+  transactionId: string
+  money: Money
+  description: string
+  customer: {
+    email: string
+    firstName?: string
+    lastName?: string
+  }
+  /** Where the gateway sends the buyer back after payment. */
+  callbackUrl: string
+}
+
+export interface PaymentInitResult {
+  /** Gateway-side reference, stored as transactions.external_id. */
+  externalId: string
+  /** Hosted payment URL or token, depending on the gateway. */
+  paymentUrl: string | null
+  paymentToken: string | null
+}
+
+export type NormalizedStatus =
+  | { status: 'processing'; money: Money }
+  | { status: 'succeeded'; money: Money }
+  | { status: 'failed'; money: Money; failureReason: FailureReason }
+
+export interface PaymentGateway {
+  /** Registry key, matches gateways.code and the [gateway] URL segment. */
+  readonly name: string
+  initiatePayment(params: InitiateParams): Promise<PaymentInitResult>
+  /**
+   * Authenticated status lookup — the same call serves webhook and polling.
+   * Returns null when no trustworthy status can be produced (unknown reference,
+   * unexpected gateway status, amount mismatch) — always alongside a Sentry
+   * alert, never silently.
+   */
+  getTransactionStatus(externalId: string): Promise<NormalizedStatus | null>
+  normalizeFailureReason(rawCode: string): FailureReason
+}

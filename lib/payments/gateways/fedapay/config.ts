@@ -1,0 +1,30 @@
+import { FailureReason } from '@/lib/payments/types'
+import type { NormalizedStatus } from '@/lib/payments/gateway'
+
+export const FEDAPAY_API_BASE_URLS = {
+  live: 'https://api.fedapay.com/v1',
+  sandbox: 'https://sandbox-api.fedapay.com/v1',
+} as const
+
+// FedaPay transaction statuses (docs "Collects management"). `refunded` is
+// deliberately absent: no refund state in V1 (PRD §4) — it surfaces as an
+// UnexpectedGatewayStatusError, never silently mapped.
+export const FEDAPAY_STATUS_MAP: Readonly<Record<string, NormalizedStatus['status']>> = {
+  pending: 'processing',
+  approved: 'succeeded',
+  transferred: 'succeeded', // funds moved to the merchant balance, after approved
+  declined: 'failed',
+  canceled: 'failed',
+  expired: 'failed', // definitive at FedaPay: the buyer never completed the payment
+}
+
+// Keys are either a `last_error_code` value or, when FedaPay sends none, the
+// failed status itself. FedaPay does not publish its last_error_code values:
+// unmapped codes fall back to `unknown` and are reported to Sentry so real
+// codes (e.g. insufficient balance, from the S4 real-money retry test) can be
+// added here.
+export const FEDAPAY_FAILURE_CODES: Readonly<Record<string, FailureReason>> = {
+  declined: FailureReason.user_cancelled, // docs: voluntary or accidental interruption by the customer
+  expired: FailureReason.operator_timeout,
+  canceled: FailureReason.unknown, // docs lump insufficient funds with other issues
+}
