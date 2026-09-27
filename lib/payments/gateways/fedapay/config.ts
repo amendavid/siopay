@@ -6,6 +6,13 @@ export const FEDAPAY_API_BASE_URLS = {
   sandbox: 'https://sandbox-api.fedapay.com/v1',
 } as const
 
+// Divisor between FedaPay's `amount` and the currency's major unit
+// (`currency.div`, returned with ?include=currency). Only 1 is supported —
+// confirmed for XOF against the live API (27 Sept 2026). A currency with
+// another divisor makes getTransactionStatus throw instead of comparing
+// amounts in different units (see index.ts).
+export const FEDAPAY_SUPPORTED_CURRENCY_DIV = 1
+
 // FedaPay transaction statuses (docs "Collects management"). `refunded` is
 // deliberately absent: no refund state in V1 (PRD §4) — it surfaces as an
 // UnexpectedGatewayStatusError, never silently mapped.

@@ -7,6 +7,7 @@ import {
   createFedaPayGateway,
   loadFedaPayGateway,
   UnexpectedGatewayStatusError,
+  UnsupportedCurrencyDivisorError,
 } from '../index'
 import { encryptJson, toBytea } from '@/lib/crypto/encrypt'
 import { FailureReason } from '@/lib/payments/types'
@@ -33,7 +34,7 @@ const credentials = { secret_key: 'sk_sandbox_abc', public_key: 'pk_sandbox_xyz'
 // Fixtures — shape of GET /v1/transactions/{id}?include=currency, copied from
 // a real live API response (27 sept 2026), identifiers anonymised, tokens nulled.
 // ---------------------------------------------------------------------------
-function fedapayResponse(fields: { status: string; amount?: number; iso?: string; last_error_code?: string | null }) {
+function fedapayResponse(fields: { status: string; amount?: number; iso?: string; div?: number; last_error_code?: string | null }) {
   return {
     'v1/transaction': {
       klass: 'v1/transaction',
@@ -82,7 +83,7 @@ function fedapayResponse(fields: { status: string; amount?: number; iso?: string
         code: 952,
         prefix: null,
         suffix: 'CFA',
-        div: 1,
+        div: fields.div ?? 1,
         default: true,
       },
     },
@@ -243,6 +244,15 @@ describe('getTransactionStatus', () => {
       expect.stringContaining('amount mismatch'),
       expect.objectContaining({ level: 'error' }),
     )
+  })
+
+  it('currency divisor ≠ 1 → throws UnsupportedCurrencyDivisorError, never compares mixed units', async () => {
+    const gw = createFedaPayGateway({
+      credentialId: 'cred-1',
+      credentials,
+      fetch: mockFetchOk(fedapayResponse({ status: 'approved', amount: 10000, div: 100 })),
+    })
+    await expect(gw.getTransactionStatus('123456')).rejects.toBeInstanceOf(UnsupportedCurrencyDivisorError)
   })
 
   it('looks up the expected amount scoped to this credential', async () => {

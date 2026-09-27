@@ -5,7 +5,12 @@ import { decryptJson, fromBytea } from '@/lib/crypto/encrypt'
 import { findTransactionByExternalId } from '@/lib/payments/idempotence'
 import type { InitiateParams, NormalizedStatus, PaymentGateway, PaymentInitResult } from '@/lib/payments/gateway'
 import type { FailureReason, Money } from '@/lib/payments/types'
-import { FEDAPAY_API_BASE_URLS, FEDAPAY_FAILURE_CODES, FEDAPAY_STATUS_MAP } from './config'
+import {
+  FEDAPAY_API_BASE_URLS,
+  FEDAPAY_FAILURE_CODES,
+  FEDAPAY_STATUS_MAP,
+  FEDAPAY_SUPPORTED_CURRENCY_DIV,
+} from './config'
 
 const GATEWAY_NAME = 'fedapay'
 
@@ -15,6 +20,10 @@ export class UnexpectedGatewayStatusError extends Error {
 
 export class FedaPayApiError extends Error {
   name = 'FedaPayApiError'
+}
+
+export class UnsupportedCurrencyDivisorError extends Error {
+  name = 'UnsupportedCurrencyDivisorError'
 }
 
 // ---------------------------------------------------------------------------
@@ -45,7 +54,7 @@ const TransactionEnvelopeSchema = z.object({ 'v1/transaction': FedaPayTransactio
 
 const TransactionWithCurrencyEnvelopeSchema = z.object({
   'v1/transaction': FedaPayTransactionSchema.extend({
-    currency: z.object({ iso: z.string() }),
+    currency: z.object({ iso: z.string(), div: z.number() }),
   }),
 })
 
@@ -131,6 +140,21 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
       if (!parsed.success) throw new FedaPayApiError('Unexpected FedaPay transaction response shape')
 
       const tx = parsed.data['v1/transaction']
+
+      // Only div = 1 is handled — deliberately, not an omission. FedaPay
+      // exposes a per-currency divisor (`div`) between `amount` and the major
+      // unit; it was confirmed to be 1 for XOF (the only currency seeded so
+      // far) via ?include=currency. With div = 1, `amount` is already in the
+      // unit stored on transactions.amount, so the comparison below is
+      // direct. Any other divisor must fail loudly rather than compare
+      // amounts expressed in different units. Supporting it means converting
+      // here AND in initiatePayment (which sends amounts in major units).
+      if (tx.currency.div !== FEDAPAY_SUPPORTED_CURRENCY_DIV) {
+        throw new UnsupportedCurrencyDivisorError(
+          `FedaPay currency ${tx.currency.iso} has div=${tx.currency.div}; only div=${FEDAPAY_SUPPORTED_CURRENCY_DIV} is supported`,
+        )
+      }
+
       const money: Money = { amount: tx.amount, currency: tx.currency.iso }
       const expected: Money = { amount: Number(local.amount), currency: local.currency }
 
