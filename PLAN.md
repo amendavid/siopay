@@ -155,19 +155,19 @@ vitest.config.ts
 ```
 
 **Critères de validation :**
-- [ ] Vitest installé, CI GitHub Actions en place, `npm test` passe sur chaque push
-- [ ] Machine à états : transitions valides `pending → processing → succeeded / failed / abandoned / refunded`
-- [ ] Transitions invalides rejetées avec erreur typée
-- [ ] Idempotence par `external_id` : même payload webhook envoyé 3× = une seule transaction
-- [ ] Désordre géré : webhook `succeeded` reçu avant `processing` traité correctement
-- [ ] **Test de concurrence** : un webhook et un polling arrivant au même moment sur la même transaction ne produisent jamais de lost update
-- [ ] Transitions invalides rejetées sur les deux machines, y compris aucune transition vers un statut de remboursement (hors périmètre V1)
-- [ ] Webhook entrant : seule la référence est extraite, jamais un champ de statut du payload
-- [ ] Référence inconnue ou déjà terminale → rejetée sans appel sortant
-- [ ] Anti-rafale par transaction actif, testé avec une rafale simulée
-- [ ] Rate limiting sur l'endpoint webhook
-- [ ] Montant mal typé → détecté et logué, jamais silencieusement corrompu
-- [ ] `logEvent` typé (`EventType`) en place, réutilisable par les semaines suivantes
+- [x] Vitest installé, CI GitHub Actions en place, `npm test` passe sur chaque push
+- [x] Machine à états : transitions valides `pending → processing → succeeded / failed / abandoned / refunded`
+- [x] Transitions invalides rejetées avec erreur typée
+- [x] Idempotence par `external_id` : même payload webhook envoyé 3× = une seule transaction
+- [x] Désordre géré : webhook `succeeded` reçu avant `processing` traité correctement
+- [x] **Test de concurrence** : un webhook et un polling arrivant au même moment sur la même transaction ne produisent jamais de lost update
+- [x] Transitions invalides rejetées sur les deux machines, y compris aucune transition vers un statut de remboursement (hors périmètre V1)
+- [x] Webhook entrant : seule la référence est extraite, jamais un champ de statut du payload
+- [x] Référence inconnue ou déjà terminale → rejetée sans appel sortant
+- [x] Anti-rafale par transaction actif, testé avec une rafale simulée
+- [x] Rate limiting sur l'endpoint webhook
+- [x] Montant mal typé → détecté et logué, jamais silencieusement corrompu
+- [x] `logEvent` typé (`EventType`) en place, réutilisable par les semaines suivantes
 - [ ] **Test automatisé dédié** : tout event `payment_succeeded` ou `payment_failed` créé par la route webhook porte un `transaction_id` non nul — cette table alimente directement la timeline client (PRD §13, différenciateur principal), un événement de paiement sans tentative associée casserait la reconstruction de la timeline silencieusement
 - [ ] Tests automatisés couvrant tous ces cas, passant en CI
 - [x] Test d'intégration `upsertTransaction` concurrent (3× `Promise.all`) — volontairement hors CI : requiert un accès réseau à la base distante et un cleanup transactionnel ; même statut que les tests en argent réel de S4. À lancer manuellement via `npm run test:integration` avant chaque merge touchant `idempotence.ts`.
@@ -234,7 +234,8 @@ middleware.ts                              ← enrichi avec rate limiting
 - [ ] FedaPay implémentant cette interface
 - [ ] Widget inline intégré + webhook en filet de sécurité
 - [ ] `lib/crypto/encrypt.ts` écrit et testé, algorithme réel documenté ; `gateway_credentials.credentials_encrypted` lue exclusivement via ce module, jamais depuis une variable d'environnement en dur
-- [ ] Un vrai paiement de petit montant effectué et enregistré correctement en base
+- [ ] **Un vrai paiement de 100 FCFA effectué et enregistré correctement**, avec sa checkout_session liée (status: reussie, closed_at posé)
+- [ ] **Un scénario de retry réel testé** : premier essai échoué (solde insuffisant, volontaire), la session reste `ouverte`, un deuxième essai dans la MÊME session réussit — la session passe alors à `reussie`. Deux transactions liées à une seule session, jamais deux sessions distinctes pour un même parcours d'achat non abandonné.
 - [ ] Flag `is_test` fonctionnel, transactions de test exclues des stats
 - [ ] Un échec réel provoqué et correctement enregistré avec sa `failure_reason`
 - [ ] Polling minimal fonctionnel : une transaction sans webhook reçu finit par passer à `expired` après le nombre de tentatives prévu
