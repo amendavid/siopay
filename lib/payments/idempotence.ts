@@ -1,6 +1,6 @@
 import { createServerClient } from '@/lib/db/client'
 import { transitionTransaction, type TransactionEvent } from './transaction-state-machine'
-import type { TransactionStatus } from './types'
+import type { FailureReason, TransactionStatus } from './types'
 
 export interface TransactionRow {
   id: string
@@ -44,19 +44,33 @@ export async function findTransactionByExternalId(
  * Returns the new status if the row was updated, null if another writer
  * already moved it (0 rows affected → the caller should re-read and retry).
  * Throws if the requested transition is not business-legal.
+ *
+ * A transition to `failed` must carry its failureReason, written in the same
+ * UPDATE: the composite CHECK (payment_status = 'failed') = (failure_reason
+ * is not null) rejects either column written alone. Any other target status
+ * must not carry one. Both rules are enforced here, before touching the DB.
  */
 export async function writeTransactionStatus(
   transactionId: string,
   expectedCurrentStatus: TransactionStatus,
   event: TransactionEvent,
+  options: { failureReason?: FailureReason } = {},
 ): Promise<TransactionStatus | null> {
   const next = transitionTransaction(expectedCurrentStatus, event)
   if (next instanceof Error) throw next
 
+  const { failureReason } = options
+  if (next === 'failed' && !failureReason) {
+    throw new Error(`writeTransactionStatus: transition to failed requires a failureReason (event ${event})`)
+  }
+  if (next !== 'failed' && failureReason) {
+    throw new Error(`writeTransactionStatus: failureReason is only allowed on a transition to failed (got ${next})`)
+  }
+
   const db = createServerClient()
   const { data, error } = await db
     .from('transactions')
-    .update({ payment_status: next })
+    .update(next === 'failed' ? { payment_status: next, failure_reason: failureReason } : { payment_status: next })
     .eq('id', transactionId)
     .eq('payment_status', expectedCurrentStatus)
     .select('id')

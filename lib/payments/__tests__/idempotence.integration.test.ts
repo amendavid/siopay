@@ -24,6 +24,7 @@ describe.skipIf(SKIP)('upsertTransaction — concurrent integration (real DB)', 
   let db: any
   let userId: string
   let sessionId: string
+  let casSessionId: string | undefined
   let spaceId: string
   let paymentLinkId: string
   let gatewayCredentialId: string
@@ -141,6 +142,9 @@ describe.skipIf(SKIP)('upsertTransaction — concurrent integration (real DB)', 
       .eq('gateway_credential_id', gatewayCredentialId)
     if (sessionId) {
       await db.from('checkout_sessions').delete().eq('id', sessionId)
+    }
+    if (casSessionId) {
+      await db.from('checkout_sessions').delete().eq('id', casSessionId)
     }
     if (paymentLinkId) {
       await db.from('payment_links').delete().eq('id', paymentLinkId)
@@ -287,8 +291,27 @@ describe.skipIf(SKIP)('upsertTransaction — concurrent integration (real DB)', 
   // -------------------------------------------------------------------------
   it('2 concurrent CAS writes on the same row: exactly one wins, DB reflects the winner', async () => {
     const casExternalId = `cas-race-${Date.now()}`
+
+    // Own open session: the chaos test above closes the shared one (a
+    // succeeded transaction moves its session to reussie).
+    const { data: casCust, error: casCustErr } = await db
+      .from('customers')
+      .insert({ space_id: spaceId, email: `buyer-cas-${Date.now()}@integration.test` })
+      .select('id').single()
+    if (casCustErr) throw casCustErr
+    const { data: casSess, error: casSessErr } = await db
+      .from('checkout_sessions')
+      .insert({
+        payment_link_id: paymentLinkId,
+        customer_id: casCust.id,
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      })
+      .select('id').single()
+    if (casSessErr) throw casSessErr
+    casSessionId = casSess.id
+
     const payload = {
-      session_id: sessionId,
+      session_id: casSess.id as string,
       space_id: spaceId,
       external_id: casExternalId,
       gateway_credential_id: gatewayCredentialId,

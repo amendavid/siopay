@@ -10,6 +10,11 @@ vi.mock('@/lib/payments/idempotence', () => ({
 
 // Mock Sentry to avoid initialisation errors in test env.
 vi.mock('@sentry/nextjs', () => ({ captureException: vi.fn() }))
+import * as Sentry from '@sentry/nextjs'
+
+vi.mock('@/lib/payments/session-status', () => ({ markSessionSucceeded: vi.fn() }))
+import { markSessionSucceeded } from '@/lib/payments/session-status'
+const mockMarkSession = vi.mocked(markSessionSucceeded)
 
 import {
   findTransactionByExternalId,
@@ -79,17 +84,20 @@ describe('verifyAndFetchStatus — successful resolution', () => {
     expect(result).not.toBeNull()
     expect(result?.newStatus).toBe(TransactionStatus.succeeded)
     // writeTransactionStatus now receives an event, not a raw status
-    expect(mockWrite).toHaveBeenCalledWith('tx-1', 'processing', 'payment_succeeded')
+    expect(mockWrite).toHaveBeenCalledWith('tx-1', 'processing', 'payment_succeeded', {})
   })
 
-  it('returns the new status when gateway reports failed', async () => {
+  it('returns the new status when gateway reports failed, forwarding the failure reason', async () => {
     const ref = uniq()
     mockFind.mockResolvedValue(makeTx(TransactionStatus.processing, ref))
-    mockProvider.getTransactionStatus.mockResolvedValue({ status: 'failed' })
+    mockProvider.getTransactionStatus.mockResolvedValue({ status: 'failed', failureReason: 'insufficient_balance' })
     mockWrite.mockResolvedValue(TransactionStatus.failed)
 
     const result = await verifyAndFetchStatus(ref, mockProvider, 0)
     expect(result?.newStatus).toBe(TransactionStatus.failed)
+    expect(mockWrite).toHaveBeenCalledWith('tx-1', 'processing', 'payment_failed', {
+      failureReason: 'insufficient_balance',
+    })
   })
 })
 
@@ -135,5 +143,122 @@ describe('verifyAndFetchStatus — CAS retry on concurrent write', () => {
     const result = await verifyAndFetchStatus(ref, mockProvider, 0)
     expect(result?.newStatus).toBe(TransactionStatus.succeeded)
     expect(mockWrite).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('verifyAndFetchStatus — event derived from the current stored status', () => {
+  it('expired + gateway succeeded → late_webhook_succeeded (not payment_succeeded)', async () => {
+    const ref = uniq()
+    mockFind.mockResolvedValue(makeTx(TransactionStatus.expired, ref))
+    mockProvider.getTransactionStatus.mockResolvedValue({ status: 'succeeded' })
+    mockWrite.mockResolvedValue(TransactionStatus.succeeded)
+
+    const result = await verifyAndFetchStatus(ref, mockProvider, 0)
+    expect(result?.newStatus).toBe(TransactionStatus.succeeded)
+    expect(mockWrite).toHaveBeenCalledWith('tx-1', 'expired', 'late_webhook_succeeded', {})
+  })
+
+  it('expired + gateway failed → late_webhook_failed with its failure reason', async () => {
+    const ref = uniq()
+    mockFind.mockResolvedValue(makeTx(TransactionStatus.expired, ref))
+    mockProvider.getTransactionStatus.mockResolvedValue({ status: 'failed', failureReason: 'operator_timeout' })
+    mockWrite.mockResolvedValue(TransactionStatus.failed)
+
+    await verifyAndFetchStatus(ref, mockProvider, 0)
+    expect(mockWrite).toHaveBeenCalledWith('tx-1', 'expired', 'late_webhook_failed', {
+      failureReason: 'operator_timeout',
+    })
+  })
+
+  it('expired + gateway still in progress → nothing to apply, no write', async () => {
+    const ref = uniq()
+    mockFind.mockResolvedValue(makeTx(TransactionStatus.expired, ref))
+    mockProvider.getTransactionStatus.mockResolvedValue({ status: 'processing' })
+
+    expect(await verifyAndFetchStatus(ref, mockProvider, 0)).toBeNull()
+    expect(mockWrite).not.toHaveBeenCalled()
+  })
+
+  it('pending / processing keep payment_succeeded (unchanged)', async () => {
+    for (const status of [TransactionStatus.pending, TransactionStatus.processing]) {
+      mockWrite.mockClear()
+      const ref = uniq()
+      mockFind.mockResolvedValue(makeTx(status, ref))
+      mockProvider.getTransactionStatus.mockResolvedValue({ status: 'succeeded' })
+      mockWrite.mockResolvedValue(TransactionStatus.succeeded)
+
+      await verifyAndFetchStatus(ref, mockProvider, 0)
+      expect(mockWrite).toHaveBeenCalledWith('tx-1', status, 'payment_succeeded', {})
+    }
+  })
+
+  it('CAS retry re-derives the event when a concurrent writer moved the row to expired', async () => {
+    const ref = uniq()
+    mockFind
+      .mockResolvedValueOnce(makeTx(TransactionStatus.processing, ref))
+      .mockResolvedValueOnce(makeTx(TransactionStatus.expired, ref))
+    mockProvider.getTransactionStatus.mockResolvedValue({ status: 'succeeded' })
+    mockWrite.mockResolvedValueOnce(null).mockResolvedValueOnce(TransactionStatus.succeeded)
+
+    const result = await verifyAndFetchStatus(ref, mockProvider, 0)
+    expect(result?.newStatus).toBe(TransactionStatus.succeeded)
+    expect(mockWrite).toHaveBeenNthCalledWith(1, 'tx-1', 'processing', 'payment_succeeded', {})
+    expect(mockWrite).toHaveBeenNthCalledWith(2, 'tx-1', 'expired', 'late_webhook_succeeded', {})
+  })
+})
+
+describe('verifyAndFetchStatus — redundant status is a no-op', () => {
+  it('processing + gateway processing → no write, no Sentry, returns null', async () => {
+    const ref = uniq()
+    mockFind.mockResolvedValue(makeTx(TransactionStatus.processing, ref))
+    mockProvider.getTransactionStatus.mockResolvedValue({ status: 'processing' })
+
+    expect(await verifyAndFetchStatus(ref, mockProvider, 0)).toBeNull()
+    expect(mockWrite).not.toHaveBeenCalled()
+    expect(Sentry.captureException).not.toHaveBeenCalled()
+  })
+
+  it('pending + gateway processing is a real transition (start_processing), not a no-op', async () => {
+    const ref = uniq()
+    mockFind.mockResolvedValue(makeTx(TransactionStatus.pending, ref))
+    mockProvider.getTransactionStatus.mockResolvedValue({ status: 'processing' })
+    mockWrite.mockResolvedValue(TransactionStatus.processing)
+
+    await verifyAndFetchStatus(ref, mockProvider, 0)
+    expect(mockWrite).toHaveBeenCalledWith('tx-1', 'pending', 'start_processing', {})
+  })
+})
+
+describe('verifyAndFetchStatus — checkout session sync', () => {
+  it('succeeded → markSessionSucceeded(session_id, transaction id)', async () => {
+    const ref = uniq()
+    mockFind.mockResolvedValue(makeTx(TransactionStatus.processing, ref))
+    mockProvider.getTransactionStatus.mockResolvedValue({ status: 'succeeded' })
+    mockWrite.mockResolvedValue(TransactionStatus.succeeded)
+
+    await verifyAndFetchStatus(ref, mockProvider, 0)
+    expect(mockMarkSession).toHaveBeenCalledWith('sess-1', 'tx-1')
+  })
+
+  it('failed → session untouched', async () => {
+    const ref = uniq()
+    mockFind.mockResolvedValue(makeTx(TransactionStatus.processing, ref))
+    mockProvider.getTransactionStatus.mockResolvedValue({ status: 'failed', failureReason: 'unknown' })
+    mockWrite.mockResolvedValue(TransactionStatus.failed)
+
+    await verifyAndFetchStatus(ref, mockProvider, 0)
+    expect(mockMarkSession).not.toHaveBeenCalled()
+  })
+
+  it('session sync error → Sentry alert, transaction result still returned', async () => {
+    const ref = uniq()
+    mockFind.mockResolvedValue(makeTx(TransactionStatus.processing, ref))
+    mockProvider.getTransactionStatus.mockResolvedValue({ status: 'succeeded' })
+    mockWrite.mockResolvedValue(TransactionStatus.succeeded)
+    mockMarkSession.mockRejectedValueOnce(new Error('db down'))
+
+    const result = await verifyAndFetchStatus(ref, mockProvider, 0)
+    expect(result?.newStatus).toBe(TransactionStatus.succeeded)
+    expect(Sentry.captureException).toHaveBeenCalled()
   })
 })

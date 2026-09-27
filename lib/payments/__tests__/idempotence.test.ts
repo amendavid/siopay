@@ -62,6 +62,22 @@ describe('writeTransactionStatus — business validation', () => {
     ).rejects.toThrow()
     expect(mockFrom).not.toHaveBeenCalled()
   })
+
+  it('throws and never touches the DB when a transition to failed has no failureReason', async () => {
+    await expect(
+      writeTransactionStatus('tx-1', TransactionStatus.processing, 'payment_failed'),
+    ).rejects.toThrow(/requires a failureReason/)
+    expect(mockFrom).not.toHaveBeenCalled()
+  })
+
+  it('throws and never touches the DB when a failureReason is given for a non-failed transition', async () => {
+    await expect(
+      writeTransactionStatus('tx-1', TransactionStatus.processing, 'payment_succeeded', {
+        failureReason: 'unknown',
+      }),
+    ).rejects.toThrow(/only allowed on a transition to failed/)
+    expect(mockFrom).not.toHaveBeenCalled()
+  })
 })
 
 // ---------------------------------------------------------------------------

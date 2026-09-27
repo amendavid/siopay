@@ -1,11 +1,14 @@
 import * as Sentry from '@sentry/nextjs'
 import { findTransactionByExternalId, writeTransactionStatus, type TransactionRow } from './idempotence'
+import { markSessionSucceeded } from './session-status'
 import type { TransactionEvent } from './transaction-state-machine'
-import { TransactionStatus } from './types'
+import { TransactionStatus, type FailureReason } from './types'
 
-export interface GatewayStatus {
-  status: 'processing' | 'succeeded' | 'failed'
-}
+// A failed status always carries its normalized reason — writeTransactionStatus
+// writes both columns in the same UPDATE.
+export type GatewayStatus =
+  | { status: 'processing' | 'succeeded' }
+  | { status: 'failed'; failureReason: FailureReason }
 
 export interface GatewayStatusProvider {
   getTransactionStatus(externalId: string): Promise<GatewayStatus | null>
@@ -16,8 +19,34 @@ export interface VerifyResult {
   newStatus: TransactionStatus
 }
 
-/** Maps a gateway-reported status to the corresponding state machine event. */
-function toTransactionEvent(gatewayStatus: GatewayStatus['status']): TransactionEvent {
+/**
+ * Maps a gateway-reported status to the state machine event, based on the
+ * CURRENT stored status: from `expired`, only the late_webhook_* events are
+ * legal. Returns null when there is nothing to apply: the gateway reports the
+ * status already stored (redundant check, e.g. processing → processing), or
+ * an expired transaction the gateway still reports as in progress.
+ *
+ * Filtering no-ops here keeps writeTransactionStatus strict: anything it
+ * rejects is a genuinely invalid transition, worth a Sentry alert.
+ */
+function toTransactionEvent(
+  currentStatus: TransactionStatus,
+  gatewayStatus: GatewayStatus['status'],
+): TransactionEvent | null {
+  // A redundant event is not an error (same principle as creation idempotence).
+  if (gatewayStatus === currentStatus) return null
+
+  if (currentStatus === TransactionStatus.expired) {
+    switch (gatewayStatus) {
+      case 'processing':
+        return null
+      case 'succeeded':
+        return 'late_webhook_succeeded'
+      case 'failed':
+        return 'late_webhook_failed'
+    }
+  }
+
   switch (gatewayStatus) {
     case 'processing':
       return 'start_processing'
@@ -60,14 +89,17 @@ export async function verifyAndFetchStatus(
   const gatewayResult = await provider.getTransactionStatus(externalId)
   if (!gatewayResult) return null
 
-  const event = toTransactionEvent(gatewayResult.status)
+  const writeOptions = gatewayResult.status === 'failed' ? { failureReason: gatewayResult.failureReason } : {}
+
+  const event = toTransactionEvent(tx.payment_status as TransactionStatus, gatewayResult.status)
+  if (!event) return null
 
   // 5-6. writeTransactionStatus validates the transition AND does the CAS write.
   let next: TransactionStatus | null
   try {
-    next = await writeTransactionStatus(tx.id, tx.payment_status as TransactionStatus, event)
+    next = await writeTransactionStatus(tx.id, tx.payment_status as TransactionStatus, event, writeOptions)
   } catch (err) {
-    // Illegal transition (e.g. expired → start_processing): log, silent 200.
+    // Illegal transition (e.g. processing → start_processing): log, silent 200.
     Sentry.captureException(err, { extra: { externalId, currentStatus: tx.payment_status } })
     return null
   }
@@ -77,15 +109,38 @@ export async function verifyAndFetchStatus(
     const refreshed = await findTransactionByExternalId(externalId)
     if (!refreshed || TERMINAL.has(refreshed.payment_status as TransactionStatus)) return null
 
+    // The concurrent writer may have moved the row (e.g. to expired):
+    // re-derive the event from the refreshed status.
+    const retryEvent = toTransactionEvent(refreshed.payment_status as TransactionStatus, gatewayResult.status)
+    if (!retryEvent) return null
+
     try {
-      next = await writeTransactionStatus(refreshed.id, refreshed.payment_status as TransactionStatus, event)
+      next = await writeTransactionStatus(refreshed.id, refreshed.payment_status as TransactionStatus, retryEvent, writeOptions)
     } catch {
       return null
     }
     if (next === null) return null
 
-    return { transaction: refreshed, newStatus: next }
+    return syncSession({ transaction: refreshed, newStatus: next })
   }
 
-  return { transaction: tx, newStatus: next }
+  return syncSession({ transaction: tx, newStatus: next })
+}
+
+/**
+ * A successful attempt closes its checkout session (reussie). A failed one
+ * leaves it untouched — still `ouverte`, so the buyer can retry.
+ */
+async function syncSession(result: VerifyResult): Promise<VerifyResult> {
+  if (result.newStatus !== TransactionStatus.succeeded) return result
+
+  try {
+    await markSessionSucceeded(result.transaction.session_id, result.transaction.id)
+  } catch (err) {
+    // The transaction is already succeeded — never undo it; alert instead.
+    Sentry.captureException(err, {
+      extra: { transactionId: result.transaction.id, sessionId: result.transaction.session_id },
+    })
+  }
+  return result
 }
