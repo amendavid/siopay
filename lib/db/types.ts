@@ -1096,6 +1096,7 @@ export type Database = {
       transactions: {
         Row: {
           amount: number
+          attempt_key: string | null
           created_at: string
           currency: string
           external_id: string
@@ -1111,6 +1112,7 @@ export type Database = {
         }
         Insert: {
           amount: number
+          attempt_key?: string | null
           created_at?: string
           currency: string
           external_id: string
@@ -1126,6 +1128,7 @@ export type Database = {
         }
         Update: {
           amount?: number
+          attempt_key?: string | null
           created_at?: string
           currency?: string
           external_id?: string

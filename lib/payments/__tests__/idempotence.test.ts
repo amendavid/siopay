@@ -112,6 +112,14 @@ describe('upsertTransaction — idempotence', () => {
     expect(row.id).toBe('our-uuid')
   })
 
+  it('inserts the attempt_key of the click that created the attempt', async () => {
+    mockUpsertSelect.mockResolvedValueOnce({ data: [baseRow], error: null })
+
+    await upsertTransaction({ ...upsertPayload, attempt_key: 'click-key-1' })
+
+    expect(mockUpsert).toHaveBeenCalledWith(expect.objectContaining({ attempt_key: 'click-key-1' }), expect.any(Object))
+  })
+
   it.each(['', '   '])('refuses an empty external_id (%j) without touching the DB', async (externalId) => {
     await expect(upsertTransaction({ ...upsertPayload, external_id: externalId })).rejects.toThrow(/external_id/)
     expect(mockFrom).not.toHaveBeenCalled()

@@ -99,6 +99,8 @@ export async function writeTransactionStatus(
 export async function upsertTransaction(payload: {
   /** Our transactions.id, when it was generated before calling the gateway. */
   id?: string
+  /** Intent key of the "Pay" click that created this attempt (unique per session, 0030). */
+  attempt_key?: string | null
   session_id: string
   space_id: string
   external_id: string
@@ -123,6 +125,7 @@ export async function upsertTransaction(payload: {
     .upsert(
       {
         ...(payload.id ? { id: payload.id } : {}),
+        ...(payload.attempt_key ? { attempt_key: payload.attempt_key } : {}),
         session_id: payload.session_id,
         space_id: payload.space_id,
         external_id: payload.external_id,
