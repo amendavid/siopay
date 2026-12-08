@@ -1,6 +1,5 @@
 import * as Sentry from '@sentry/nextjs'
-import { parseIncomingWebhook } from '@/lib/payments/webhook-schemas'
-import { verifyAndFetchStatus } from '@/lib/payments/verify-transaction'
+import { handleGatewayWebhook } from '@/lib/payments/webhook'
 import { logEvent } from '@/lib/analytics/events'
 import { checkRateLimit } from '@/lib/rate-limit'
 import { TransactionStatus } from '@/lib/payments/types'
@@ -9,10 +8,11 @@ import { TransactionStatus } from '@/lib/payments/types'
 const RATE_LIMIT = { windowMs: 60_000, max: 60 }
 
 /**
- * Placeholder webhook handler — S3.
- *
- * Orchestration: parseIncomingWebhook → verifyAndFetchStatus → logEvent
- * The gateway-specific status provider is a no-op mock until S4.
+ * Incoming gateway webhook — a "you may verify" signal, never a source of
+ * truth: no signature check, no status read from the body. The reference is
+ * extracted and verified by an authenticated GET (handleGatewayWebhook).
+ * Always 200 (except rate limiting): the sender learns nothing and does not
+ * retry-storm us.
  */
 export async function POST(
   request: Request,
@@ -25,7 +25,7 @@ export async function POST(
 
   const { gateway } = await params
 
-  // Parse body — any JSON parse failure → 200 (noise, not our problem).
+  // Any JSON parse failure → 200 (noise, not our problem).
   let rawBody: unknown
   try {
     rawBody = await request.json()
@@ -33,18 +33,9 @@ export async function POST(
     return new Response(null, { status: 200 })
   }
 
-  // Step 1 — noise filter: reject unknown event types immediately.
-  const parsed = parseIncomingWebhook(gateway, rawBody)
-  if (!parsed) return new Response(null, { status: 200 })
-
-  // Step 2 — mock status provider (replaced by real gateway in S4).
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  const mockProvider = { getTransactionStatus: (_: string) => Promise.resolve(null) }
-
-  // Steps 2-5 — verify + CAS write (guards inside verifyAndFetchStatus).
   let result
   try {
-    result = await verifyAndFetchStatus(parsed.externalId, mockProvider)
+    result = await handleGatewayWebhook(gateway, rawBody)
   } catch (err) {
     Sentry.captureException(err)
     return new Response(null, { status: 200 })
@@ -52,7 +43,7 @@ export async function POST(
 
   if (!result) return new Response(null, { status: 200 })
 
-  // Step 6 — emit analytics event.
+  // Emit the analytics event for a VERIFIED outcome only.
   const { transaction, newStatus } = result
   try {
     if (newStatus === TransactionStatus.succeeded) {
