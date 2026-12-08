@@ -13,6 +13,8 @@ const VALID_TRANSITIONS: Record<TransactionStatus, Partial<Record<TransactionEve
     start_processing: 'processing',
     payment_succeeded: 'succeeded',
     payment_failed: 'failed',
+    // Polling gave up without a single successful GET (gateway unreachable).
+    expire: 'expired',
   },
   processing: {
     payment_succeeded: 'succeeded',
