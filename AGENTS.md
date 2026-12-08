@@ -243,7 +243,7 @@ Cette procédure est une proposition technique, pas encore exécutée ni testée
 Règles applicables à chaque contribution :
 
 1. **Aucune donnée sensible dans les logs** — pas de clé API, token, numéro de téléphone, ni contenu de webhook en clair
-2. **Vérification de signature sur tous les webhooks entrants** — rejeter sans traitement si la signature est invalide
+2. **Webhook entrant = simple signal « tu peux vérifier »** — seul l'`external_id` est extrait du payload, aucun statut n'y est jamais lu ; le statut vient toujours du GET authentifié avec les clés du vendeur. Garde-fous S3 : référence inconnue ou terminale → aucun appel sortant, anti-rafale par tentative, rate limiting de l'endpoint. Pas de vérification de signature (abandonnée le 20 sept, PRD « Fiabilité du noyau de paiement »)
 3. **Idempotence sur le noyau de paiement** — un même webhook reçu plusieurs fois ne crée qu'une seule transaction
 4. **Isolation des données vendeurs** — RLS en BDD, vérification d'ownership dans chaque server action qui touche une ressource
 5. **Validation à l'entrée** — parser et valider tout ce qui vient de l'extérieur (formulaires, webhooks, params URL) ; faire confiance au code interne

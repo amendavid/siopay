@@ -116,7 +116,7 @@ Cette règle s'applique à toute évolution future : cagnotte, split de paiement
 
 Les agrégateurs vont et viennent : un vendeur peut changer parce que les frais d'un concurrent sont meilleurs, parce que le sien couvre mal son pays, ou parce qu'il a eu un mauvais support. SioPay doit pouvoir ajouter ou retirer un agrégateur sans toucher au noyau.
 
-Chaque intégration implémente la même interface : créer un paiement, recevoir un webhook, vérifier une signature, normaliser un statut, normaliser une cause d'échec.
+Chaque intégration implémente la même interface : créer un paiement, extraire d'un webhook reçu le seul identifiant de référence (jamais son statut), obtenir le statut réel par une requête authentifiée, normaliser un statut, normaliser une cause d'échec.
 
 ### Fiabilité du noyau de paiement
 
@@ -415,7 +415,7 @@ SioPay manipule les clés API de passerelle de ses vendeurs, ainsi que les ident
 - Chiffrement au repos de tous les secrets : clés API des passerelles, identifiants des outils tiers connectés. Un secret dont la forme varie selon le fournisseur (une clé simple, un couple de clés, un jeton avec renouvellement) se traite comme un ensemble structuré chiffré comme un bloc unique, jamais comme des valeurs stockées séparément en clair
 - Isolation stricte des données entre comptes vendeurs — un vendeur ne doit jamais pouvoir accéder aux données d'un autre, y compris par erreur de requête
 - Aucune donnée sensible en clair dans les logs, jamais
-- Vérification de signature sur tous les webhooks entrants
+- Webhooks entrants traités comme un simple signal : seul l'identifiant de référence est extrait, le statut est toujours obtenu par une requête authentifiée avec les clés du vendeur — pas de vérification de signature (voir « Fiabilité du noyau de paiement »)
 - Protection des endpoints publics contre l'abus
 - Aucun secret chiffré n'est jamais exposé, même partiellement, à travers une interface accessible au vendeur lui-même — le déchiffrement n'a lieu que côté serveur, au moment précis où le secret doit être utilisé
 

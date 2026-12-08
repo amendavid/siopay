@@ -137,7 +137,7 @@ lib/crypto/encrypt.ts          ← chiffrement/déchiffrement credentials
    - Vérifier que `currency` est une devise connue (depuis la config, jamais une constante inline)
    - Champ inattendu ou mal typé → loguer et rejeter, jamais absorber silencieusement
 
-7. **Route webhook** — `app/api/webhooks/[gateway]/route.ts` (placeholder) : orchestre vérification de signature → idempotence → machine à états → insertion en base → **émission des events `payment_succeeded`/`payment_failed`** (via `logEvent`, point 8) avec `transaction_id` systématiquement renseigné. Le code du gateway est délégué à S4.
+7. **Route webhook** — `app/api/webhooks/[gateway]/route.ts` (placeholder) : orchestre vérification de signature *(abandonné le 20 sept : le webhook est un signal, voir PRD « Fiabilité du noyau de paiement »)* → idempotence → machine à états → insertion en base → **émission des events `payment_succeeded`/`payment_failed`** (via `logEvent`, point 8) avec `transaction_id` systématiquement renseigné. Le code du gateway est délégué à S4.
 
 8. **Registre de types d'événements** — `lib/analytics/events.ts` : union TypeScript `EventType` (`checkout_started`, `checkout_step_completed`, `payment_attempted`, `payment_succeeded`, `payment_failed` pour l'instant — **pas `page_view`**, retiré de `events` lors de la relecture d'ensemble, le trafic de page vit dans `daily_visit_counts`/`visit_dedup` — liste appelée à grossir au fil du plan, jamais un `check` en base, voir `docs/schema-design-notes.md`). Fonction `logEvent(type: EventType, ...)` comme point d'entrée unique pour écrire dans `events` — premier type écrit en dur dans le code (`payment_succeeded`/`payment_failed`, point 7), donc le registre se construit ici plutôt que d'être différé : tout code ultérieur qui logue un événement (S7 checkout, S8 page de vente, S9 livraison, S13 webhooks sortants, S15 automatisations) passe par cette union, jamais une chaîne libre.
 
@@ -189,7 +189,7 @@ vitest.config.ts
    interface PaymentGateway {
      name: string
      initiatePayment(params: InitiateParams): Promise<PaymentInitResult>
-     verifyWebhookSignature(payload: string, sig: string, secret: string): boolean
+     verifyWebhookSignature(payload: string, sig: string, secret: string): boolean // (abandonné le 20 sept : le webhook est un signal, voir PRD « Fiabilité du noyau de paiement »)
      parseWebhookPayload(raw: unknown): NormalizedWebhookPayload
      normalizeFailureReason(rawCode: string): FailureReason
    }
