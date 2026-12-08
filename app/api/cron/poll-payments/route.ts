@@ -3,7 +3,11 @@ import * as Sentry from '@sentry/nextjs'
 import { pollDueAttempts } from '@/lib/payments/polling'
 
 // Called every minute by pg_cron + pg_net (Supabase), Inngest in S10. The
-// check-in lets Sentry Crons alert when a scheduled run never arrives.
+// check-in lets Sentry Crons alert when a scheduled run never arrives. ONE
+// monitor in total (Sentry free quota: 1), slug "poll-payments", production
+// only; the future session expiry will run through this same endpoint and
+// monitor rather than adding one.
+const MONITOR_SLUG = 'poll-payments'
 const MONITOR = {
   schedule: { type: 'crontab' as const, value: '* * * * *' },
   checkinMargin: 2,
@@ -32,7 +36,12 @@ export async function POST(request: Request) {
   if (!isAuthorized(request)) return Response.json({ error: 'unauthorized' }, { status: 401 })
 
   try {
-    const summary = await Sentry.withMonitor('poll-payments', () => pollDueAttempts(), MONITOR)
+    // Only the production deployment checks in: a local server, a preview or
+    // a test must never create or feed the monitor.
+    const summary =
+      process.env.VERCEL_ENV === 'production'
+        ? await Sentry.withMonitor(MONITOR_SLUG, () => pollDueAttempts(), MONITOR)
+        : await pollDueAttempts()
     return Response.json(summary)
   } catch (err) {
     Sentry.captureException(err)

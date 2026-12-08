@@ -25,17 +25,22 @@ function call(authorization?: string): Promise<Response> {
 }
 
 let saved: string | undefined
+let savedVercelEnv: string | undefined
 let consoleSpies: ReturnType<typeof vi.spyOn>[] = []
 beforeEach(() => {
   vi.clearAllMocks()
   saved = process.env.CRON_SECRET
   process.env.CRON_SECRET = SECRET
+  savedVercelEnv = process.env.VERCEL_ENV
+  process.env.VERCEL_ENV = 'production'
   mockPoll.mockResolvedValue(SUMMARY)
   consoleSpies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((m) => vi.spyOn(console, m))
 })
 afterEach(() => {
   if (saved === undefined) delete process.env.CRON_SECRET
   else process.env.CRON_SECRET = saved
+  if (savedVercelEnv === undefined) delete process.env.VERCEL_ENV
+  else process.env.VERCEL_ENV = savedVercelEnv
   consoleSpies.forEach((s) => s.mockRestore())
 })
 
@@ -50,7 +55,7 @@ function nothingLeaked(...extra: unknown[]): void {
 }
 
 describe('POST /api/cron/poll-payments', () => {
-  it('right secret → runs one polling pass inside a Sentry Crons check-in, answers counts only', async () => {
+  it('right secret, production deployment → one polling pass inside the single "poll-payments" Sentry Crons check-in, answers counts only', async () => {
     const res = await call(`Bearer ${SECRET}`)
     const body = await res.json()
 
@@ -90,6 +95,20 @@ describe('POST /api/cron/poll-payments', () => {
     expect(mockPoll).not.toHaveBeenCalled()
     expect(Sentry.captureMessage).toHaveBeenCalledWith(expect.stringContaining('CRON_SECRET'), expect.objectContaining({ level: 'error' }))
   })
+
+  it.each([['unset (local server, tests)', undefined], ['preview', 'preview'], ['development', 'development']])(
+    'outside the production deployment (VERCEL_ENV %s) → polls, but never sends a Sentry Crons check-in',
+    async (_label, value) => {
+      if (value === undefined) delete process.env.VERCEL_ENV
+      else process.env.VERCEL_ENV = value
+
+      const res = await call(`Bearer ${SECRET}`)
+
+      expect(res.status).toBe(200)
+      expect(mockPoll).toHaveBeenCalledTimes(1)
+      expect(Sentry.withMonitor).not.toHaveBeenCalled()
+    },
+  )
 
   it('polling error → generic 500, reported, secret never logged', async () => {
     mockPoll.mockRejectedValue(new Error('db down'))
