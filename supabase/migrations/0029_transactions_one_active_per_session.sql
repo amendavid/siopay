@@ -1,3 +1,6 @@
+-- REMPLACÉE par 0030 : la règle « une seule tentative active par session »
+-- était fausse (une session porte plusieurs tentatives).
+--
 -- Au plus une tentative active (pending / processing) par checkout_session.
 --
 -- Pourquoi : une tentative fermée sans payer reste pending chez la passerelle,
