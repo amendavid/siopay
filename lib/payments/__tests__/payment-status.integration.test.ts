@@ -268,7 +268,7 @@ describe.skipIf(SKIP)('payment_status expired / failed — real DB', () => {
       return txId
     }
 
-    it('gateway reports succeeded → late_webhook_succeeded: DB succeeded, no Sentry alert', async () => {
+    it('gateway reports succeeded → late_webhook_succeeded: DB succeeded, no Sentry exception', async () => {
       const externalId = `exp-verify-ok-${Date.now()}`
       const txId = await createExpiredTransaction(externalId)
       const provider = { getTransactionStatus: async () => ({ status: 'succeeded' as const }) }
@@ -282,7 +282,7 @@ describe.skipIf(SKIP)('payment_status expired / failed — real DB', () => {
       }).toEqual({ newStatus: 'succeeded', sentryAlerts: 0, dbStatus: 'succeeded' })
     })
 
-    it('gateway reports failed → late_webhook_failed: DB failed with its reason, no Sentry alert', async () => {
+    it('gateway reports failed → late_webhook_failed: DB failed with its reason, no Sentry exception', async () => {
       const externalId = `exp-verify-ko-${Date.now()}`
       const txId = await createExpiredTransaction(externalId)
       const provider = {
@@ -361,7 +361,7 @@ describe.skipIf(SKIP)('payment_status expired / failed — real DB', () => {
   })
 
   describe('redundant gateway status is a no-op', () => {
-    it('processing in DB + gateway still processing → no write, no Sentry alert, no error', async () => {
+    it('processing in DB + gateway still processing → no write, no Sentry exception, no error', async () => {
       vi.mocked(Sentry.captureException).mockClear()
       const externalId = `noop-${Date.now()}`
       const txId = await createPendingTransaction(externalId, await createSession())

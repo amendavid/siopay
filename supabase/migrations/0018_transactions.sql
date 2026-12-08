@@ -74,8 +74,10 @@ create trigger transactions_set_space_id
 
 -- Empêche d'ajouter une tentative à une session déjà close (reussie,
 -- abandonnee, expiree) — sinon la distinction session/tentative perdrait son
--- sens. Un webhook tardif légitime doit rouvrir la session (status ->
--- 'ouverte') avant d'insérer sa transaction, pas contourner ce garde-fou.
+-- sens. Les webhooks ne créent jamais de transaction : ils ne font que
+-- déclencher la vérification d'une tentative déjà enregistrée. Le rejeu
+-- idempotent d'une tentative existante sur une session close est géré par
+-- 0028 (ce commentaire corrigé après coup ; SQL inchangé).
 create or replace function reject_transaction_on_closed_session()
 returns trigger
 language plpgsql
