@@ -103,6 +103,20 @@ describe('upsertTransaction — idempotence', () => {
     expect(mockUpsert).toHaveBeenCalledTimes(3)
   })
 
+  it('inserts with OUR transaction id when given (it is the merchant_reference already sent to the gateway)', async () => {
+    mockUpsertSelect.mockResolvedValueOnce({ data: [{ ...baseRow, id: 'our-uuid' }], error: null })
+
+    const { row } = await upsertTransaction({ ...upsertPayload, id: 'our-uuid' })
+
+    expect(mockUpsert).toHaveBeenCalledWith(expect.objectContaining({ id: 'our-uuid' }), expect.any(Object))
+    expect(row.id).toBe('our-uuid')
+  })
+
+  it.each(['', '   '])('refuses an empty external_id (%j) without touching the DB', async (externalId) => {
+    await expect(upsertTransaction({ ...upsertPayload, external_id: externalId })).rejects.toThrow(/external_id/)
+    expect(mockFrom).not.toHaveBeenCalled()
+  })
+
   it('inserts with payment_status = pending', async () => {
     mockUpsertSelect.mockResolvedValueOnce({ data: [baseRow], error: null })
 

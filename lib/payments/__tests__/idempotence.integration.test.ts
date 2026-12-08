@@ -31,6 +31,7 @@ describe.skipIf(SKIP)('upsertTransaction — concurrent integration (real DB)', 
   let gatewayCode: string
   let externalId: string
   let chaosExternalId: string
+  const extraSessionIds: string[] = []
 
   // -------------------------------------------------------------------------
   beforeAll(async () => {
@@ -146,6 +147,9 @@ describe.skipIf(SKIP)('upsertTransaction — concurrent integration (real DB)', 
     if (casSessionId) {
       await db.from('checkout_sessions').delete().eq('id', casSessionId)
     }
+    if (extraSessionIds.length) {
+      await db.from('checkout_sessions').delete().in('id', extraSessionIds)
+    }
     if (paymentLinkId) {
       await db.from('payment_links').delete().eq('id', paymentLinkId)
     }
@@ -158,6 +162,23 @@ describe.skipIf(SKIP)('upsertTransaction — concurrent integration (real DB)', 
       await db.from('gateways').delete().eq('code', gatewayCode)
     }
   })
+
+  /** Fresh customer + open session (one active attempt per session, migration 0029). */
+  async function createOpenSession(): Promise<string> {
+    const tag = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    const { data: cust, error: custErr } = await db
+      .from('customers')
+      .insert({ space_id: spaceId, email: `buyer-${tag}@integration.test` })
+      .select('id').single()
+    if (custErr) throw custErr
+    const { data: sess, error: sessErr } = await db
+      .from('checkout_sessions')
+      .insert({ payment_link_id: paymentLinkId, customer_id: cust.id, expires_at: new Date(Date.now() + 3_600_000).toISOString() })
+      .select('id').single()
+    if (sessErr) throw sessErr
+    extraSessionIds.push(sess.id)
+    return sess.id
+  }
 
   // -------------------------------------------------------------------------
   it('3 concurrent calls with the same (gateway_credential_id, external_id) create exactly one row in the DB', async () => {
@@ -193,8 +214,10 @@ describe.skipIf(SKIP)('upsertTransaction — concurrent integration (real DB)', 
 
   // -------------------------------------------------------------------------
   it('10 chaotic replays: 1 row, correct final status, anti-rafale respected', async () => {
+    // Own session: the attempt of the test above is still pending in the
+    // shared one, and a session holds at most one active attempt (0029).
     const payload = {
-      session_id: sessionId,
+      session_id: await createOpenSession(),
       space_id: spaceId,
       external_id: chaosExternalId,
       gateway_credential_id: gatewayCredentialId,
@@ -351,5 +374,55 @@ describe.skipIf(SKIP)('upsertTransaction — concurrent integration (real DB)', 
       .single()
     expect(error).toBeNull()
     expect(finalRow.payment_status).toBe(winner)
+  })
+
+  // -------------------------------------------------------------------------
+  describe('one active attempt per session (migration 0029)', () => {
+    const attempt = (session_id: string, external_id: string) => ({
+      session_id,
+      space_id: spaceId,
+      external_id,
+      gateway_credential_id: gatewayCredentialId,
+      amount: 5000,
+      currency: 'XOF',
+    })
+
+    it.each(['pending', 'processing'])(
+      'a 2nd attempt while the 1st is %s is rejected by the DB — only one row remains',
+      async (firstStatus) => {
+        const sess = await createOpenSession()
+        const { row } = await upsertTransaction(attempt(sess, `active-1-${firstStatus}-${Date.now()}`))
+        if (firstStatus === 'processing') {
+          await writeTransactionStatus(row.id, TransactionStatus.pending, 'start_processing')
+        }
+
+        await expect(upsertTransaction(attempt(sess, `active-2-${firstStatus}-${Date.now()}`)))
+          .rejects.toMatchObject({ code: '23505', message: expect.stringContaining('transactions_one_active_per_session') })
+
+        const { data, error } = await db.from('transactions').select('id').eq('session_id', sess)
+        expect(error).toBeNull()
+        expect(data).toHaveLength(1)
+      },
+    )
+
+    it('once the 1st attempt has failed, a new attempt in the same session is accepted', async () => {
+      const sess = await createOpenSession()
+      const { row } = await upsertTransaction(attempt(sess, `retry-1-${Date.now()}`))
+      await writeTransactionStatus(row.id, TransactionStatus.pending, 'payment_failed', { failureReason: 'insufficient_balance' })
+
+      const second = await upsertTransaction(attempt(sess, `retry-2-${Date.now()}`))
+
+      expect(second.created).toBe(true)
+    })
+
+    it('replaying the creation of the active attempt stays idempotent (same row, no error)', async () => {
+      const sess = await createOpenSession()
+      const ref = `replay-active-${Date.now()}`
+      const first = await upsertTransaction(attempt(sess, ref))
+
+      const replay = await upsertTransaction(attempt(sess, ref))
+
+      expect({ created: replay.created, id: replay.row.id }).toEqual({ created: false, id: first.row.id })
+    })
   })
 })

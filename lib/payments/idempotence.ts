@@ -97,6 +97,8 @@ export async function writeTransactionStatus(
  * transactions via findTransactionByExternalId(), they never create them.
  */
 export async function upsertTransaction(payload: {
+  /** Our transactions.id, when it was generated before calling the gateway. */
+  id?: string
   session_id: string
   space_id: string
   external_id: string
@@ -104,6 +106,12 @@ export async function upsertTransaction(payload: {
   amount: number
   currency: string
 }): Promise<{ row: TransactionRow; created: boolean }> {
+  // A row without the gateway's reference could never be verified nor matched
+  // by a webhook: the gateway is always called first, the row comes after.
+  if (!payload.external_id.trim()) {
+    throw new Error('upsertTransaction: external_id is required (the gateway must be called before inserting)')
+  }
+
   // Pick the right conflict target (see comment above).
   const onConflict = payload.gateway_credential_id !== null
     ? 'gateway_credential_id,external_id'
@@ -114,6 +122,7 @@ export async function upsertTransaction(payload: {
     .from('transactions')
     .upsert(
       {
+        ...(payload.id ? { id: payload.id } : {}),
         session_id: payload.session_id,
         space_id: payload.space_id,
         external_id: payload.external_id,
