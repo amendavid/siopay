@@ -1103,8 +1103,10 @@ export type Database = {
           failure_reason: string | null
           gateway_credential_id: string | null
           id: string
+          next_poll_at: string
           payment_method_id: string | null
           payment_status: string
+          poll_count: number
           processor_code: string | null
           session_id: string
           space_id: string
@@ -1119,8 +1121,10 @@ export type Database = {
           failure_reason?: string | null
           gateway_credential_id?: string | null
           id?: string
+          next_poll_at?: string
           payment_method_id?: string | null
           payment_status?: string
+          poll_count?: number
           processor_code?: string | null
           session_id: string
           space_id: string
@@ -1135,8 +1139,10 @@ export type Database = {
           failure_reason?: string | null
           gateway_credential_id?: string | null
           id?: string
+          next_poll_at?: string
           payment_method_id?: string | null
           payment_status?: string
+          poll_count?: number
           processor_code?: string | null
           session_id?: string
           space_id?: string
