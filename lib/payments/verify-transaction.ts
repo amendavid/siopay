@@ -89,7 +89,18 @@ export async function verifyAndFetchStatus(
   const gatewayResult = await provider.getTransactionStatus(externalId)
   if (!gatewayResult) return null
 
+  return applyGatewayStatus(tx, gatewayResult)
+}
+
+/**
+ * Applies an authenticated gateway status to a stored attempt: state machine,
+ * compare-and-swap write, one retry on conflict, then the session follows.
+ * Shared by verifyAndFetchStatus (webhook / polling) and openPayment, so the
+ * status is always written the same way whatever triggered the GET.
+ */
+export async function applyGatewayStatus(tx: TransactionRow, gatewayResult: GatewayStatus): Promise<VerifyResult | null> {
   const writeOptions = gatewayResult.status === 'failed' ? { failureReason: gatewayResult.failureReason } : {}
+  const scope = tx.gateway_credential_id ?? undefined
 
   const event = toTransactionEvent(tx.payment_status as TransactionStatus, gatewayResult.status)
   if (!event) return null
@@ -100,13 +111,13 @@ export async function verifyAndFetchStatus(
     next = await writeTransactionStatus(tx.id, tx.payment_status as TransactionStatus, event, writeOptions)
   } catch (err) {
     // Illegal transition (e.g. processing → start_processing): log, silent 200.
-    Sentry.captureException(err, { extra: { externalId, currentStatus: tx.payment_status } })
+    Sentry.captureException(err, { extra: { externalId: tx.external_id, currentStatus: tx.payment_status } })
     return null
   }
 
   // CAS missed — retry once on concurrent conflict.
   if (next === null) {
-    const refreshed = await findTransactionByExternalId(externalId)
+    const refreshed = await findTransactionByExternalId(tx.external_id, scope)
     if (!refreshed || TERMINAL.has(refreshed.payment_status as TransactionStatus)) return null
 
     // The concurrent writer may have moved the row (e.g. to expired):
@@ -121,10 +132,24 @@ export async function verifyAndFetchStatus(
     }
     if (next === null) return null
 
+    if (retryEvent === 'late_webhook_succeeded') reportPaymentOnClosedAttempt(refreshed, next)
     return syncSession({ transaction: refreshed, newStatus: next })
   }
 
+  if (event === 'late_webhook_succeeded') reportPaymentOnClosedAttempt(tx, next)
   return syncSession({ transaction: tx, newStatus: next })
+}
+
+/**
+ * A payment landing on an attempt we had already closed (expired) is recorded
+ * — the buyer did pay — but never silently: the session may hold another
+ * attempt, so a human must be able to spot a possible double charge. Ids and
+ * status only, never the gateway payload.
+ */
+function reportPaymentOnClosedAttempt(tx: TransactionRow, status: TransactionStatus): void {
+  const fields = { transactionId: tx.id, externalId: tx.external_id, status }
+  console.warn(JSON.stringify({ event: 'payment_on_closed_attempt', ...fields }))
+  Sentry.captureMessage('Payment received on an already closed attempt', { level: 'warning', extra: fields })
 }
 
 /**

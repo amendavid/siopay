@@ -9,7 +9,7 @@ vi.mock('@/lib/payments/idempotence', () => ({
 }))
 
 // Mock Sentry to avoid initialisation errors in test env.
-vi.mock('@sentry/nextjs', () => ({ captureException: vi.fn() }))
+vi.mock('@sentry/nextjs', () => ({ captureException: vi.fn(), captureMessage: vi.fn() }))
 import * as Sentry from '@sentry/nextjs'
 
 vi.mock('@/lib/payments/session-status', () => ({ markSessionSucceeded: vi.fn() }))
