@@ -235,6 +235,49 @@ Règles applicables à chaque contribution :
 
 ---
 
+## Paiements : règles prouvées (8 déc. 2026)
+
+Établies par un spike contre l'API FedaPay **live** (aucune hypothèse de doc) et appliquées dans `lib/payments/checkout-payment.ts`, `lib/payments/gateways/fedapay/`, `app/api/checkout/[sessionId]/payment/`. Ne pas assouplir une règle sans refaire la preuve contre l'API réelle.
+
+### Faits prouvés sur FedaPay
+
+- Le widget s'ouvre sur une transaction créée côté serveur avec `transaction.id` **seul**. Avec `amount` en plus, il ignore l'id, passe en mode création et échoue (« Opération non autorisée » puis « Description doit être rempli(e) »).
+- Le widget affiche le montant serveur + les frais acheteur (100 → « PAYER 102 CFA »).
+- `merchant_reference` et `custom_metadata` reviennent tels quels au GET.
+- Une `merchant_reference` déjà utilisée sur le compte est refusée : HTTP 400, `errors.merchant_reference` = « n'est pas disponible ».
+- `payment_token` n'existe qu'à la réponse de création (valable 24 h) ; le GET le renvoie à `null`.
+- Sur une transaction payée **ou** expirée, le widget affiche « Opération non autorisée » sans les distinguer ; `onComplete` renvoie `reason` = `DIALOG DISMISSED` et une transaction `null`.
+- Fermer le widget sans payer ne change pas le statut : la transaction reste `pending`, rouvrable et payable. `updated_at` change à l'ouverture du widget : ce n'est **pas** un signal.
+- `onComplete.reason` vaut `CHECKOUT COMPLETE` ou `DIALOG DISMISSED`.
+- L'objet `onComplete` contient des données personnelles (`metadata.paid_customer` : nom, prénom, e-mail).
+- `last_error_code` vaut `API_ERROR` même sur une transaction `approved`.
+- `GET /v1/transactions` (liste) est obsolète (HTTP 400) ; la liste passe par `/v1/transactions/search`, qui **ignore** `merchant_reference`, `q` et `query` (renvoie tout le compte). Retrouver une transaction par référence : `GET /v1/transactions/merchant/{merchant_reference}` (404 si inconnue).
+- Le widget préremplit e-mail et téléphone (modifiables par l'acheteur) et ne redemande pas nom/prénom s'ils ont été fournis à la création.
+- `DELETE /v1/transactions/{id}` supprime une transaction `pending` (HTTP 200, puis GET → 404). **Non utilisé** : option seulement.
+
+### Obligations et interdits
+
+1. **Ordre d'initiation** : générer notre id de transaction en mémoire → appeler la passerelle (montant lu dans **notre** base, `merchant_reference` = notre id, infos client) → insérer la ligne avec les **deux** identifiants via `upsertTransaction`. Jamais de ligne avec `external_id` vide. Jamais de montant fourni par le navigateur.
+2. **Crash entre l'appel passerelle et l'insertion** (ex. session close entre-temps, trigger 0018) : `AttemptNotRecordedError` + Sentry avec notre id et l'`external_id`, rien d'autre.
+3. **`merchant_reference` en double** : erreur classée (`DuplicateMerchantReferenceError`), aucune ligne créée, **jamais** de nouvel essai avec la même référence.
+4. **Token de paiement** : gardé en mémoire dans la requête de création. Jamais stocké en base, jamais loggé, jamais envoyé au navigateur.
+5. **Réponse widget au navigateur** : uniquement l'id de transaction passerelle et la clé **publique** du vendeur (lue dans ses `gateway_credentials`, jamais une variable d'environnement globale). Ni montant, ni description, ni token. Ne **jamais** passer `amount` ni `description` au widget.
+6. **Ouvrir le paiement** : GET authentifié de la tentative en cours avant toute réponse. Passerelle `pending` → renvoyer la **même** transaction ; `approved` → « déjà payé », aucun widget ; échec ou expirée → nouvelle tentative, nouvelle `merchant_reference`.
+7. **Une seule tentative active par session** (`pending`/`processing`, index 0029) : jamais de 2e tentative tant que la 1re est `pending` chez la passerelle. Double clic : une seule tentative créée.
+8. **Paiement sur une tentative déjà close** (expirée chez nous) : **enregistré** et **signalé** (log structuré `payment_on_closed_attempt` + Sentry avec notre id et l'`external_id`), jamais ignoré, jamais un succès silencieux.
+9. **Fermeture du widget** : le navigateur envoie seulement un déclencheur. Ne lire ni `transaction_id` ni `transaction_status` de `onComplete`, ne jamais logger ni envoyer cet objet au serveur. Le serveur re-vérifie par GET et décide seul. Une fermeture ne passe **jamais** la session en `abandonnee` (elle expire par son propre délai).
+10. **Côté navigateur** : comparer `reason` aux constantes `FedaPay.CHECKOUT_COMPLETED` / `FedaPay.DIALOG_DISMISSED`, jamais aux chaînes en dur.
+11. **`getTransactionStatus`** : compare le prix à `amount` (jamais `amount_debited`) et la devise ; lit `last_error_code` **uniquement** si le statut est un échec ; ne journalise jamais l'objet passerelle brut (ids, statut, code d'erreur classé seulement).
+12. **Aucun frais calculé ni affiché par SioPay** : pas de pourcentage, pas de calcul de frais ; les frais acheteur sont ceux que la passerelle affiche elle-même.
+
+### Décisions de principe
+
+- **PayDunya abandonné pour la V1** : instabilité, coupure d'API sans préavis, liste blanche d'IP incompatible avec un hébergement à IP dynamique. **FeexPay** est la 2e passerelle, à qualifier (API réelle) avant toute ligne de code en S5.
+- **Politique de capture par couple (passerelle, méthode)**, trois stratégies : `direct` (paiement initié par le serveur), `widget` (widget de la passerelle sur une transaction créée côté serveur), `redirect` (page hébergée de la passerelle). Le choix se fait par couple, jamais globalement par passerelle.
+- **Une méthode n'est activée qu'après un paiement réel prouvé** sur ce couple (passerelle, méthode).
+
+---
+
 ## Workflow git
 
 - **Branche principale :** `main`

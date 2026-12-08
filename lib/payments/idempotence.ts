@@ -91,8 +91,8 @@ export async function writeTransactionStatus(
  *   - non-null → UNIQUE (gateway_credential_id, external_id)
  *   - null     → partial UNIQUE (external_id) WHERE gateway_credential_id IS NULL
  *
- * Called by initiatePayment() in S4 when SioPay itself initiates a payment
- * with the gateway and needs to record the transaction exactly once.
+ * Called by openPayment() (checkout-payment.ts) once the gateway has answered
+ * with its reference, to record the attempt exactly once.
  * NOT called by the webhook handler — webhooks only look up existing
  * transactions via findTransactionByExternalId(), they never create them.
  */
