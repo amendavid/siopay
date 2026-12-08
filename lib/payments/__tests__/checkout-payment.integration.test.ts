@@ -3,10 +3,12 @@
  * Requires NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in .env.local.
  * Run explicitly: npm run test:integration
  *
- * Payment initiation and reopening (openPayment / onWidgetClosed), with a fake
- * gateway injected in place of FedaPay: the database, its triggers and its
- * indexes are real; no request ever leaves for a payment provider.
+ * Reopening an attempt (reopenPayment), starting a new one (startNewAttempt)
+ * and the widget-closed trigger (onWidgetClosed), with a fake gateway injected
+ * in place of FedaPay: the database, its triggers and its indexes are real; no
+ * request ever leaves for a payment provider.
  */
+import { randomUUID } from 'node:crypto'
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
 import { createClient } from '@supabase/supabase-js'
 
@@ -14,7 +16,8 @@ vi.mock('@sentry/nextjs', () => ({ captureException: vi.fn(), captureMessage: vi
 import * as Sentry from '@sentry/nextjs'
 
 import {
-  openPayment,
+  reopenPayment,
+  startNewAttempt,
   onWidgetClosed,
   AttemptNotRecordedError,
   SessionClosedError,
@@ -28,11 +31,13 @@ import { FailureReason, TransactionStatus } from '../types'
 const SKIP = !process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY
 
 // Values the fake gateway hands out. The guard tests assert they never leave
-// openPayment except where intended (only the public key reaches the browser).
+// the payment code except where intended (only the public key and the
+// environment reach the browser).
 const PAYMENT_TOKEN = 'tok_GUARD_never_leaves_the_request'
 const PAYMENT_URL = `https://pay.example.test/${PAYMENT_TOKEN}`
 const PUBLIC_KEY = 'pk_test_vendor_public_key'
 const PRICE = 100
+const MONEY = { amount: PRICE, currency: 'XOF' }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
@@ -40,18 +45,22 @@ interface FakeGateway {
   gateway: PaymentGateway
   initiateCalls: InitiateParams[]
   statusCalls: string[]
-  /** Status the gateway reports on the next GET. */
-  status: NormalizedStatus | null
+  /** Status the gateway reports on a GET, per external id (default: still pending). */
+  statusOf: (externalId: string) => NormalizedStatus | null
   onInitiate?: (params: InitiateParams) => Promise<void>
   initiateError?: Error
 }
+
+const PENDING: NormalizedStatus = { status: 'processing', money: MONEY }
+const APPROVED: NormalizedStatus = { status: 'succeeded', money: MONEY }
+const failed = (failureReason: FailureReason): NormalizedStatus => ({ status: 'failed', money: MONEY, failureReason })
 
 let extSeq = 0
 function fakeGateway(): FakeGateway {
   const fake: FakeGateway = {
     initiateCalls: [],
     statusCalls: [],
-    status: { status: 'processing', money: { amount: PRICE, currency: 'XOF' } },
+    statusOf: () => PENDING,
     gateway: undefined as unknown as PaymentGateway,
   }
   fake.gateway = {
@@ -68,14 +77,14 @@ function fakeGateway(): FakeGateway {
     },
     async getTransactionStatus(externalId) {
       fake.statusCalls.push(externalId)
-      return fake.status
+      return fake.statusOf(externalId)
     },
     normalizeFailureReason: () => FailureReason.unknown,
   }
   return fake
 }
 
-describe.skipIf(SKIP)('openPayment / onWidgetClosed — real DB, fake gateway', () => {
+describe.skipIf(SKIP)('reopenPayment / startNewAttempt / onWidgetClosed — real DB, fake gateway', () => {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let db: any
   let userId: string
@@ -172,40 +181,52 @@ describe.skipIf(SKIP)('openPayment / onWidgetClosed — real DB, fake gateway', 
     return data.id
   }
 
-  async function createSession(linkId: string = paymentLinkId): Promise<string> {
+  async function createSession(opts: { linkId?: string; expiresInMs?: number } = {}): Promise<string> {
     const tag = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     const { data: cust, error: custErr } = await db
       .from('customers').insert({ space_id: spaceId, email: `buyer-${tag}@integration.test`, phone: '+22966000001' }).select('id').single()
     if (custErr) throw custErr
     const { data: sess, error: sessErr } = await db
       .from('checkout_sessions')
-      .insert({ payment_link_id: linkId, customer_id: cust.id, expires_at: new Date(Date.now() + 3_600_000).toISOString() })
+      .insert({
+        payment_link_id: opts.linkId ?? paymentLinkId,
+        customer_id: cust.id,
+        expires_at: new Date(Date.now() + (opts.expiresInMs ?? 3_600_000)).toISOString(),
+      })
       .select('id').single()
     if (sessErr) throw sessErr
     sessionIds.push(sess.id)
     return sess.id
   }
 
-  async function rows(sessionId: string): Promise<{ id: string; external_id: string; payment_status: string; failure_reason: string | null }[]> {
+  interface Row { id: string; external_id: string; payment_status: string; failure_reason: string | null; attempt_key: string | null }
+  async function rows(sessionId: string): Promise<Row[]> {
     const { data, error } = await db
       .from('transactions')
-      .select('id, external_id, payment_status, failure_reason, created_at')
+      .select('id, external_id, payment_status, failure_reason, attempt_key, created_at')
       .eq('session_id', sessionId)
       .order('created_at')
     if (error) throw error
     return data
   }
 
-  async function sessionStatus(sessionId: string): Promise<string> {
-    const { data, error } = await db.from('checkout_sessions').select('status').eq('id', sessionId).single()
+  async function readSession(sessionId: string): Promise<{ status: string; closed_at: string | null }> {
+    const { data, error } = await db.from('checkout_sessions').select('status, closed_at').eq('id', sessionId).single()
     if (error) throw error
-    return data.status
+    return data
   }
 
   async function setSessionStatus(sessionId: string, status: string): Promise<void> {
     const { error } = await db.from('checkout_sessions').update({ status }).eq('id', sessionId)
     if (error) throw error
   }
+
+  async function expireAttempt(row: Row): Promise<void> {
+    await writeTransactionStatus(row.id, row.payment_status as TransactionStatus, 'start_processing')
+    await writeTransactionStatus(row.id, TransactionStatus.processing, 'expire')
+  }
+
+  const succeeds = { getTransactionStatus: async () => ({ status: 'succeeded' as const }) }
 
   /** Everything that left the code: Sentry payloads, console output, plus extras. */
   function emitted(...extra: unknown[]): string {
@@ -218,40 +239,42 @@ describe.skipIf(SKIP)('openPayment / onWidgetClosed — real DB, fake gateway', 
   }
 
   // -------------------------------------------------------------------------
-  describe('initiation order', () => {
-    it('id generated in memory → gateway called with DB price → row inserted with BOTH identifiers', async () => {
+  describe('new attempt: initiation order', () => {
+    it('id generated in memory → gateway called with DB price → row inserted with BOTH identifiers and the attempt_key', async () => {
       const sess = await createSession()
+      const key = randomUUID()
       let rowsDuringCall: unknown[] | null = null
       fake.onInitiate = async () => {
         rowsDuringCall = await rows(sess)
       }
 
-      const result = await openPayment(sess, deps())
+      const result = await startNewAttempt(sess, key, deps())
 
       expect(fake.initiateCalls).toHaveLength(1)
       const sent = fake.initiateCalls[0]
       expect(sent.transactionId).toMatch(UUID_RE)
-      expect(sent.money).toEqual({ amount: PRICE, currency: 'XOF' })
+      expect(sent.money).toEqual(MONEY)
       expect(rowsDuringCall).toEqual([]) // nothing inserted before the gateway answered
 
       const [row] = await rows(sess)
       expect(row.id).toBe(sent.transactionId) // merchant_reference = our id
       expect(row.external_id).toMatch(/^fake-/)
+      expect(row.attempt_key).toBe(key)
       expect(row.payment_status).toBe('pending')
-      expect(result).toEqual({ kind: 'widget', transactionId: row.external_id, publicKey: PUBLIC_KEY })
+      expect(result).toEqual({ kind: 'widget', transactionId: row.external_id, publicKey: PUBLIC_KEY, environment: 'sandbox' })
     })
 
     it('reads the price from the payment link when it overrides the offer', async () => {
-      const sess = await createSession(await createLink(250))
-      await openPayment(sess, deps())
+      const sess = await createSession({ linkId: await createLink(250) })
+      await startNewAttempt(sess, randomUUID(), deps())
       expect(fake.initiateCalls[0].money).toEqual({ amount: 250, currency: 'XOF' })
     })
 
-    it('widget result carries only the gateway transaction id and the public key — no amount, description or token', async () => {
+    it('widget result: transaction id, public key and environment — no amount, description or token', async () => {
       const sess = await createSession()
-      const result = await openPayment(sess, deps())
+      const result = await startNewAttempt(sess, randomUUID(), deps())
 
-      expect(Object.keys(result).sort()).toEqual(['kind', 'publicKey', 'transactionId'])
+      expect(Object.keys(result).sort()).toEqual(['environment', 'kind', 'publicKey', 'transactionId'])
       const text = JSON.stringify(result)
       for (const leaked of [PAYMENT_TOKEN, PAYMENT_URL, 'Link', 'description', 'amount']) {
         expect(text).not.toContain(leaked)
@@ -260,33 +283,31 @@ describe.skipIf(SKIP)('openPayment / onWidgetClosed — real DB, fake gateway', 
   })
 
   // -------------------------------------------------------------------------
-  describe('crash between the gateway call and the insert', () => {
+  describe('new attempt: failures around the gateway call', () => {
     it('session closed meanwhile (trigger 0018) → AttemptNotRecordedError, no row, Sentry carries our id + external_id, never the token', async () => {
       const sess = await createSession()
       fake.onInitiate = async () => setSessionStatus(sess, 'expiree')
 
-      const err = await openPayment(sess, deps()).catch((e: unknown) => e)
+      const err = await startNewAttempt(sess, randomUUID(), deps()).catch((e: unknown) => e)
 
       expect(err).toBeInstanceOf(AttemptNotRecordedError)
       expect(await rows(sess)).toEqual([])
-      const ourId = fake.initiateCalls[0].transactionId
       expect(Sentry.captureException).toHaveBeenCalledWith(
         expect.anything(),
-        expect.objectContaining({ extra: expect.objectContaining({ transactionId: ourId, externalId: expect.stringMatching(/^fake-/) }) }),
+        expect.objectContaining({
+          extra: expect.objectContaining({ transactionId: fake.initiateCalls[0].transactionId, externalId: expect.stringMatching(/^fake-/) }),
+        }),
       )
       const out = emitted(err, String(err), (err as Error).message)
       expect(out).not.toContain(PAYMENT_TOKEN)
       expect(out).not.toContain(PAYMENT_URL)
     })
-  })
 
-  // -------------------------------------------------------------------------
-  describe('duplicate merchant_reference', () => {
-    it('gateway answers 400 duplicate → error surfaced, no row, a single gateway call (no retry)', async () => {
+    it('gateway answers 400 duplicate merchant_reference → error surfaced, no row, a single gateway call (no retry)', async () => {
       const sess = await createSession()
       fake.initiateError = new DuplicateMerchantReferenceError('FedaPay rejected a merchant_reference already used on this account (HTTP 400)', 400, ['merchant_reference'])
 
-      await expect(openPayment(sess, deps())).rejects.toBeInstanceOf(DuplicateMerchantReferenceError)
+      await expect(startNewAttempt(sess, randomUUID(), deps())).rejects.toBeInstanceOf(DuplicateMerchantReferenceError)
 
       expect(fake.initiateCalls).toHaveLength(1)
       expect(await rows(sess)).toEqual([])
@@ -298,106 +319,189 @@ describe.skipIf(SKIP)('openPayment / onWidgetClosed — real DB, fake gateway', 
   })
 
   // -------------------------------------------------------------------------
-  describe('double click', () => {
-    it('two simultaneous requests → one gateway call, one attempt, both get the same transaction id', async () => {
+  describe('several attempts per session', () => {
+    it('new attempt while the previous one is still pending (other method) → allowed, previous one checked by GET, 2 attempts', async () => {
+      const sess = await createSession()
+      await startNewAttempt(sess, randomUUID(), deps())
+      const [first] = await rows(sess)
+
+      const second = await startNewAttempt(sess, randomUUID(), deps())
+
+      expect(fake.statusCalls).toEqual([first.external_id])
+      expect(fake.initiateCalls).toHaveLength(2)
+      expect(fake.initiateCalls[1].transactionId).not.toBe(fake.initiateCalls[0].transactionId)
+      const all = await rows(sess)
+      expect(all).toHaveLength(2)
+      expect(second).toMatchObject({ kind: 'widget', transactionId: all[1].external_id })
+    })
+
+    it('new attempt while the previous one turns out approved → no creation, "already paid", session reussie', async () => {
+      const sess = await createSession()
+      await startNewAttempt(sess, randomUUID(), deps())
+      fake.statusOf = () => APPROVED
+
+      const result = await startNewAttempt(sess, randomUUID(), deps())
+
+      expect(result).toEqual({ kind: 'already_paid' })
+      expect(fake.initiateCalls).toHaveLength(1)
+      expect((await rows(sess)).map((r) => r.payment_status)).toEqual(['succeeded'])
+      expect((await readSession(sess)).status).toBe('reussie')
+    })
+
+    it('real retry: attempt 1 failed → session stays ouverte → attempt 2 succeeded → 2 transactions, 1 session reussie', async () => {
+      const sess = await createSession()
+      await startNewAttempt(sess, randomUUID(), deps())
+      fake.statusOf = () => failed(FailureReason.insufficient_balance)
+
+      await startNewAttempt(sess, randomUUID(), deps())
+      expect((await readSession(sess)).status).toBe('ouverte')
+      const [, second] = await rows(sess)
+      await verifyAndFetchStatus(second.external_id, succeeds, 0)
+
+      expect((await rows(sess)).map((r) => [r.payment_status, r.failure_reason])).toEqual([
+        ['failed', 'insufficient_balance'],
+        ['succeeded', null],
+      ])
+      expect((await readSession(sess)).status).toBe('reussie')
+    })
+
+    it('two different attempt_keys at the same time → two legitimate attempts', async () => {
       const sess = await createSession()
 
-      const [a, b] = await Promise.all([openPayment(sess, deps()), openPayment(sess, deps())])
+      const [a, b] = await Promise.all([startNewAttempt(sess, randomUUID(), deps()), startNewAttempt(sess, randomUUID(), deps())])
+
+      expect(fake.initiateCalls).toHaveLength(2)
+      expect(await rows(sess)).toHaveLength(2)
+      expect(a).not.toEqual(b)
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  describe('double click: same attempt_key', () => {
+    it('same instance, simultaneous → one gateway call, one row, same answer', async () => {
+      const sess = await createSession()
+      const key = randomUUID()
+
+      const [a, b] = await Promise.all([startNewAttempt(sess, key, deps()), startNewAttempt(sess, key, deps())])
 
       expect(fake.initiateCalls).toHaveLength(1)
       expect(await rows(sess)).toHaveLength(1)
       expect(a).toEqual(b)
     })
 
-    it('request racing from another server instance (DB index 0029) → no 2nd row, the winner is reopened, race reported', async () => {
+    it('same click sent again later → the same attempt is returned, nothing created, no GET', async () => {
       const sess = await createSession()
-      const competitorExt = `competitor-${Date.now()}`
-      // Another instance inserts its attempt while ours is at the gateway.
+      const key = randomUUID()
+      const first = await startNewAttempt(sess, key, deps())
+
+      const again = await startNewAttempt(sess, key, deps())
+
+      expect(again).toEqual(first)
+      expect(fake.initiateCalls).toHaveLength(1)
+      expect(fake.statusCalls).toHaveLength(0)
+    })
+
+    it('two server instances (real DB, index 0030) → one row, the loser returns the winner and reports its orphan gateway transaction', async () => {
+      const sess = await createSession()
+      const key = randomUUID()
+      const winnerExt = `winner-${Date.now()}`
+      // The other instance inserts its attempt for the same click while ours is at the gateway.
       fake.onInitiate = async () => {
-        await upsertTransaction({ session_id: sess, space_id: spaceId, external_id: competitorExt, gateway_credential_id: credentialId, amount: PRICE, currency: 'XOF' })
+        await upsertTransaction({ session_id: sess, space_id: spaceId, external_id: winnerExt, gateway_credential_id: credentialId, amount: PRICE, currency: 'XOF', attempt_key: key })
       }
 
-      const result = await openPayment(sess, deps())
+      const result = await startNewAttempt(sess, key, deps())
 
-      const all = await rows(sess)
-      expect(all.map((r) => r.external_id)).toEqual([competitorExt])
-      expect(result).toEqual({ kind: 'widget', transactionId: competitorExt, publicKey: PUBLIC_KEY })
+      expect((await rows(sess)).map((r) => r.external_id)).toEqual([winnerExt])
+      expect(result).toEqual({ kind: 'widget', transactionId: winnerExt, publicKey: PUBLIC_KEY, environment: 'sandbox' })
       expect(Sentry.captureMessage).toHaveBeenCalledWith(
         expect.any(String),
-        expect.objectContaining({ extra: expect.objectContaining({ transactionId: fake.initiateCalls[0].transactionId, externalId: expect.stringMatching(/^fake-/) }) }),
+        expect.objectContaining({
+          extra: expect.objectContaining({ transactionId: fake.initiateCalls[0].transactionId, externalId: expect.stringMatching(/^fake-/), sessionId: sess }),
+        }),
       )
     })
   })
 
   // -------------------------------------------------------------------------
-  describe('reopening an existing attempt (authenticated GET first)', () => {
-    it('gateway still pending → the SAME transaction id, no new attempt', async () => {
+  describe('reopen (never creates an attempt)', () => {
+    it('gateway still pending → the SAME transaction id', async () => {
       const sess = await createSession()
-      const first = await openPayment(sess, deps())
+      const first = await startNewAttempt(sess, randomUUID(), deps())
 
-      const again = await openPayment(sess, deps())
+      const again = await reopenPayment(sess, deps())
 
       expect(again).toEqual(first)
       expect(fake.initiateCalls).toHaveLength(1)
       expect(fake.statusCalls).toHaveLength(1)
+    })
+
+    it('gateway approved → "already paid", attempt succeeded, session reussie', async () => {
+      const sess = await createSession()
+      await startNewAttempt(sess, randomUUID(), deps())
+      fake.statusOf = () => APPROVED
+
+      expect(await reopenPayment(sess, deps())).toEqual({ kind: 'already_paid' })
+      expect((await rows(sess)).map((r) => r.payment_status)).toEqual(['succeeded'])
+      expect((await readSession(sess)).status).toBe('reussie')
+    })
+
+    it('gateway reports failed/expired → refused, "new attempt required", nothing created', async () => {
+      const sess = await createSession()
+      await startNewAttempt(sess, randomUUID(), deps())
+      fake.statusOf = () => failed(FailureReason.operator_timeout)
+
+      expect(await reopenPayment(sess, deps())).toEqual({ kind: 'new_attempt_required' })
+      expect(fake.initiateCalls).toHaveLength(1)
+      expect((await rows(sess)).map((r) => r.payment_status)).toEqual(['failed'])
+    })
+
+    it.each(['failed', 'expired'])('attempt already %s on our side → refused without any outbound call, nothing created', async (status) => {
+      const sess = await createSession()
+      await startNewAttempt(sess, randomUUID(), deps())
+      const [row] = await rows(sess)
+      if (status === 'failed') {
+        await writeTransactionStatus(row.id, TransactionStatus.pending, 'payment_failed', { failureReason: FailureReason.unknown })
+      } else {
+        await expireAttempt(row)
+      }
+      fake.statusCalls = []
+
+      expect(await reopenPayment(sess, deps())).toEqual({ kind: 'new_attempt_required' })
+      expect(fake.statusCalls).toHaveLength(0)
+      expect(fake.initiateCalls).toHaveLength(1)
       expect(await rows(sess)).toHaveLength(1)
     })
 
-    it('gateway approved → "already paid", no widget, attempt succeeded and session reussie', async () => {
+    it('no attempt yet → "new attempt required", no gateway call', async () => {
       const sess = await createSession()
-      await openPayment(sess, deps())
-      fake.status = { status: 'succeeded', money: { amount: PRICE, currency: 'XOF' } }
-
-      const again = await openPayment(sess, deps())
-
-      expect(again).toEqual({ kind: 'already_paid' })
-      expect(fake.initiateCalls).toHaveLength(1)
-      expect((await rows(sess)).map((r) => r.payment_status)).toEqual(['succeeded'])
-      expect(await sessionStatus(sess)).toBe('reussie')
+      expect(await reopenPayment(sess, deps())).toEqual({ kind: 'new_attempt_required' })
+      expect(fake.initiateCalls.length + fake.statusCalls.length).toBe(0)
     })
+  })
 
-    it('gateway failed → new attempt with a NEW merchant_reference', async () => {
-      const sess = await createSession()
-      const first = await openPayment(sess, deps())
-      fake.status = { status: 'failed', money: { amount: PRICE, currency: 'XOF' }, failureReason: FailureReason.insufficient_balance }
-
-      const again = await openPayment(sess, deps())
-
-      expect(fake.initiateCalls).toHaveLength(2)
-      expect(fake.initiateCalls[1].transactionId).not.toBe(fake.initiateCalls[0].transactionId)
-      const all = await rows(sess)
-      expect(all.map((r) => [r.payment_status, r.failure_reason])).toEqual([['failed', 'insufficient_balance'], ['pending', null]])
-      expect(again).not.toEqual(first)
-      expect(again).toEqual({ kind: 'widget', transactionId: all[1].external_id, publicKey: PUBLIC_KEY })
-    })
-
-    it('attempt expired on our side + gateway expired (reported failed) → new attempt with a new merchant_reference', async () => {
-      const sess = await createSession()
-      await openPayment(sess, deps())
-      const [row] = await rows(sess)
-      await writeTransactionStatus(row.id, TransactionStatus.pending, 'start_processing')
-      await writeTransactionStatus(row.id, TransactionStatus.processing, 'expire')
-      fake.status = { status: 'failed', money: { amount: PRICE, currency: 'XOF' }, failureReason: FailureReason.operator_timeout }
-
-      await openPayment(sess, deps())
-
-      expect(fake.initiateCalls).toHaveLength(2)
-      expect(fake.initiateCalls[1].transactionId).not.toBe(fake.initiateCalls[0].transactionId)
-      expect((await rows(sess)).map((r) => r.payment_status)).toEqual(['failed', 'pending'])
-    })
-
-    it('session already reussie → "already paid" without any gateway call', async () => {
+  // -------------------------------------------------------------------------
+  describe('session state gates both actions', () => {
+    it('session reussie → "already paid" without any gateway call', async () => {
       const sess = await createSession()
       await setSessionStatus(sess, 'reussie')
-      expect(await openPayment(sess, deps())).toEqual({ kind: 'already_paid' })
+      expect(await startNewAttempt(sess, randomUUID(), deps())).toEqual({ kind: 'already_paid' })
+      expect(await reopenPayment(sess, deps())).toEqual({ kind: 'already_paid' })
       expect(fake.initiateCalls.length + fake.statusCalls.length).toBe(0)
     })
 
     it('session expiree → SessionClosedError, no gateway call', async () => {
       const sess = await createSession()
       await setSessionStatus(sess, 'expiree')
-      await expect(openPayment(sess, deps())).rejects.toBeInstanceOf(SessionClosedError)
+      await expect(startNewAttempt(sess, randomUUID(), deps())).rejects.toBeInstanceOf(SessionClosedError)
+      await expect(reopenPayment(sess, deps())).rejects.toBeInstanceOf(SessionClosedError)
       expect(fake.initiateCalls.length + fake.statusCalls.length).toBe(0)
+    })
+
+    it('session still ouverte but past its expires_at → no new attempt', async () => {
+      const sess = await createSession({ expiresInMs: -60_000 })
+      await expect(startNewAttempt(sess, randomUUID(), deps())).rejects.toBeInstanceOf(SessionClosedError)
+      expect(fake.initiateCalls).toHaveLength(0)
     })
   })
 
@@ -405,49 +509,68 @@ describe.skipIf(SKIP)('openPayment / onWidgetClosed — real DB, fake gateway', 
   describe('widget closed', () => {
     it('gateway still pending → one verification GET, status unchanged, session never abandonnee', async () => {
       const sess = await createSession()
-      await openPayment(sess, deps())
-      await openPayment(sess, deps()) // reopen: the GET moves pending → processing
+      await startNewAttempt(sess, randomUUID(), deps())
+      await reopenPayment(sess, deps()) // the GET moves pending → processing
       const before = (await rows(sess)).map((r) => r.payment_status)
       fake.statusCalls = []
 
       await onWidgetClosed(sess, deps())
 
       expect(fake.statusCalls).toHaveLength(1)
-      expect((await rows(sess)).map((r) => r.payment_status)).toEqual(before)
       expect(before).toEqual(['processing'])
-      expect(await sessionStatus(sess)).toBe('ouverte')
+      expect((await rows(sess)).map((r) => r.payment_status)).toEqual(before)
+      expect((await readSession(sess)).status).toBe('ouverte')
     })
 
     it('gateway reports approved → the server records it on its own (succeeded, session reussie)', async () => {
       const sess = await createSession()
-      await openPayment(sess, deps())
-      fake.status = { status: 'succeeded', money: { amount: PRICE, currency: 'XOF' } }
+      await startNewAttempt(sess, randomUUID(), deps())
+      fake.statusOf = () => APPROVED
 
       await onWidgetClosed(sess, deps())
 
       expect((await rows(sess)).map((r) => r.payment_status)).toEqual(['succeeded'])
-      expect(await sessionStatus(sess)).toBe('reussie')
+      expect((await readSession(sess)).status).toBe('reussie')
     })
 
     it('no attempt yet → nothing happens, no gateway call', async () => {
       const sess = await createSession()
       await onWidgetClosed(sess, deps())
       expect(fake.statusCalls).toHaveLength(0)
-      expect(await sessionStatus(sess)).toBe('ouverte')
+      expect((await readSession(sess)).status).toBe('ouverte')
     })
   })
 
   // -------------------------------------------------------------------------
-  describe('late payment on a closed attempt', () => {
+  describe('double success and late payment (detected and reported, never prevented)', () => {
+    it('two attempts of one session both succeed → both recorded, session reussie ONCE, second reported with every id', async () => {
+      const sess = await createSession()
+      await startNewAttempt(sess, randomUUID(), deps())
+      await startNewAttempt(sess, randomUUID(), deps())
+      const [a, b] = await rows(sess)
+
+      await verifyAndFetchStatus(a.external_id, succeeds, 0)
+      const afterFirst = await readSession(sess)
+      await verifyAndFetchStatus(b.external_id, succeeds, 0)
+      const afterSecond = await readSession(sess)
+
+      expect((await rows(sess)).map((r) => r.payment_status)).toEqual(['succeeded', 'succeeded'])
+      expect(afterFirst.status).toBe('reussie')
+      // A second session update would have re-stamped closed_at (trigger 0017).
+      expect(afterSecond).toEqual(afterFirst)
+      const fields = { sessionId: sess, transactionIds: [a.id, b.id], externalIds: [a.external_id, b.external_id] }
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(expect.any(String), { level: 'warning', extra: fields })
+      const logged = consoleSpies.flatMap((s) => s.mock.calls.map((c) => String(c[0]))).filter((l) => l.startsWith('{'))
+      expect(logged.map((l) => JSON.parse(l))).toContainEqual({ event: 'double_payment_on_session', ...fields })
+    })
+
     it('expired attempt then paid → recorded as succeeded AND reported (Sentry + structured log, our id + external_id)', async () => {
       const sess = await createSession()
-      await openPayment(sess, deps())
+      await startNewAttempt(sess, randomUUID(), deps())
       const [row] = await rows(sess)
-      await writeTransactionStatus(row.id, TransactionStatus.pending, 'start_processing')
-      await writeTransactionStatus(row.id, TransactionStatus.processing, 'expire')
-      const paid = { getTransactionStatus: async () => ({ status: 'succeeded' as const }) }
+      await expireAttempt(row)
 
-      const result = await verifyAndFetchStatus(row.external_id, paid, 0)
+      const result = await verifyAndFetchStatus(row.external_id, succeeds, 0)
 
       expect(result?.newStatus).toBe('succeeded')
       expect((await rows(sess))[0].payment_status).toBe('succeeded')
@@ -455,8 +578,8 @@ describe.skipIf(SKIP)('openPayment / onWidgetClosed — real DB, fake gateway', 
         expect.any(String),
         expect.objectContaining({ level: 'warning', extra: { transactionId: row.id, externalId: row.external_id, status: 'succeeded' } }),
       )
-      const logged = consoleSpies.flatMap((s) => s.mock.calls.map((c) => String(c[0])))
-      expect(logged.filter((l) => l.startsWith('{')).map((l) => JSON.parse(l))).toContainEqual({
+      const logged = consoleSpies.flatMap((s) => s.mock.calls.map((c) => String(c[0]))).filter((l) => l.startsWith('{'))
+      expect(logged.map((l) => JSON.parse(l))).toContainEqual({
         event: 'payment_on_closed_attempt',
         transactionId: row.id,
         externalId: row.external_id,
@@ -467,9 +590,13 @@ describe.skipIf(SKIP)('openPayment / onWidgetClosed — real DB, fake gateway', 
 
   // -------------------------------------------------------------------------
   describe('guard: no token or key leaves the code', () => {
-    it('happy path + reopen + close: token and payment URL appear nowhere in results, Sentry or console', async () => {
+    it('new attempt + reopen + 2nd attempt + close: token and payment URL appear nowhere in results, Sentry or console', async () => {
       const sess = await createSession()
-      const results = [await openPayment(sess, deps()), await openPayment(sess, deps())]
+      const results = [
+        await startNewAttempt(sess, randomUUID(), deps()),
+        await reopenPayment(sess, deps()),
+        await startNewAttempt(sess, randomUUID(), deps()),
+      ]
       await onWidgetClosed(sess, deps())
 
       const out = emitted(results)

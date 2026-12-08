@@ -37,10 +37,10 @@ export class AttemptNotRecordedError extends Error {
 
 // What the browser may receive. The widget is opened with the gateway
 // transaction id ALONE: passed an amount, the FedaPay widget ignores the id
-// and tries to create its own transaction (proven live, 8 Dec 2026).
-export type OpenPaymentResult =
-  | { kind: 'widget'; transactionId: string; publicKey: string }
-  | { kind: 'already_paid' }
+// and tries to create its own transaction (proven live, 8 Dec 2026). The
+// environment comes from the vendor's credentials, never guessed client-side.
+export type WidgetResult = { kind: 'widget'; transactionId: string; publicKey: string; environment: 'live' | 'sandbox' }
+export type PaymentResult = WidgetResult | { kind: 'already_paid' } | { kind: 'new_attempt_required' }
 
 export interface CheckoutPaymentDeps {
   loadGateway: (credential: { id: string; gateway: string }) => Promise<PaymentGateway>
@@ -48,58 +48,91 @@ export interface CheckoutPaymentDeps {
 
 const defaultDeps: CheckoutPaymentDeps = { loadGateway: loadRegisteredGateway }
 
-const ALREADY_PAID: OpenPaymentResult = { kind: 'already_paid' }
+const ALREADY_PAID: PaymentResult = { kind: 'already_paid' }
+const NEW_ATTEMPT_REQUIRED: PaymentResult = { kind: 'new_attempt_required' }
 
 const ATTEMPT_COLUMNS = 'id, session_id, space_id, external_id, gateway_credential_id, payment_status, amount, currency'
+const ATTEMPT_KEY_INDEX = 'transactions_session_attempt_key_unique'
 
 type Db = ReturnType<typeof createServerClient>
 
-// Same-instance double clicks share one run: without this, both requests
-// would call the gateway before either row exists. Across instances the
-// one-active-attempt index (migration 0029) is what holds.
-const inflight = new Map<string, Promise<OpenPaymentResult>>()
+/**
+ * REOPEN the latest attempt (page reload, widget reopened). Never creates an
+ * attempt: reopening is not retrying.
+ */
+export async function reopenPayment(sessionId: string, deps: Partial<CheckoutPaymentDeps> = {}): Promise<PaymentResult> {
+  const resolved = { ...defaultDeps, ...deps }
+  const db = createServerClient()
+  const session = await loadSession(db, sessionId)
+  if (session.status === SessionStatus.reussie) return ALREADY_PAID
+  assertPayable(session)
+
+  const latest = await latestAttempt(db, sessionId)
+  if (!latest) return NEW_ATTEMPT_REQUIRED
+
+  // Terminal on our side: no outbound call (S3 rule).
+  if (latest.payment_status === TransactionStatus.succeeded) return ALREADY_PAID
+  if (latest.payment_status === TransactionStatus.failed || latest.payment_status === TransactionStatus.expired) {
+    return NEW_ATTEMPT_REQUIRED
+  }
+
+  // A closed widget leaves its attempt pending and payable: the gateway
+  // decides whether this same transaction can still be shown.
+  const gateway = await gatewayFor(db, latest, resolved)
+  const status = await gateway.getTransactionStatus(latest.external_id)
+  if (!status) throw new PaymentUnavailableError('The status of the current attempt could not be verified')
+  await applyGatewayStatus(latest, status)
+
+  if (status.status === 'succeeded') return ALREADY_PAID
+  if (status.status === 'processing') return widget(gateway, latest.external_id)
+  return NEW_ATTEMPT_REQUIRED
+}
+
+// Same-instance double send of one click shares one run: without this, both
+// requests would call the gateway before either row exists. Across instances
+// the (session_id, attempt_key) index (migration 0030) is what holds.
+const inflight = new Map<string, Promise<PaymentResult>>()
 
 /**
- * "Open the payment" for a checkout session: reopens the active attempt, or
- * creates a new one when there is none or the last one is definitively over.
- * The amount is never an input — it is read from our database.
+ * NEW ATTEMPT for one "Pay" click, identified by the browser's attempt_key
+ * (reused as is if the same click is sent twice). Always possible while the
+ * session is open and not past its deadline, even if an earlier attempt is
+ * still pending: the buyer may switch method or number while a push waits.
+ * Double payments are detected and reported, never prevented by refusing.
  */
-export function openPayment(sessionId: string, deps: Partial<CheckoutPaymentDeps> = {}): Promise<OpenPaymentResult> {
-  const running = inflight.get(sessionId)
+export function startNewAttempt(sessionId: string, attemptKey: string, deps: Partial<CheckoutPaymentDeps> = {}): Promise<PaymentResult> {
+  const flightKey = `${sessionId}:${attemptKey}`
+  const running = inflight.get(flightKey)
   if (running) return running
-  const run = doOpenPayment(sessionId, { ...defaultDeps, ...deps }).finally(() => inflight.delete(sessionId))
-  inflight.set(sessionId, run)
+  const run = doStartNewAttempt(sessionId, attemptKey, { ...defaultDeps, ...deps }).finally(() => inflight.delete(flightKey))
+  inflight.set(flightKey, run)
   return run
 }
 
-async function doOpenPayment(sessionId: string, deps: CheckoutPaymentDeps): Promise<OpenPaymentResult> {
+async function doStartNewAttempt(sessionId: string, attemptKey: string, deps: CheckoutPaymentDeps): Promise<PaymentResult> {
   const db = createServerClient()
   const session = await loadSession(db, sessionId)
-
   if (session.status === SessionStatus.reussie) return ALREADY_PAID
-  if (session.status !== SessionStatus.ouverte) throw new SessionClosedError(`Checkout session is ${session.status}`)
+  assertPayable(session)
 
-  const latest = await latestAttempt(db, sessionId)
-  if (latest?.payment_status === TransactionStatus.succeeded) return ALREADY_PAID
+  // The same click already produced its attempt: answer with it, never a second one.
+  const sameClick = await attemptByKey(db, sessionId, attemptKey)
+  if (sameClick) return resultFor(db, sameClick, deps)
 
-  // Anything not definitively failed is checked against the gateway before
-  // answering: a closed widget leaves its attempt pending and payable, so a
-  // new attempt next to it could charge the buyer twice.
-  if (latest && latest.payment_status !== TransactionStatus.failed) {
-    const gateway = await gatewayFor(db, latest, deps)
-    const status = await gateway.getTransactionStatus(latest.external_id)
-    if (!status) throw new PaymentUnavailableError('The status of the current attempt could not be verified')
-
-    await applyGatewayStatus(latest, status)
+  // Every active attempt is checked first: if one turns out paid, the buyer
+  // must not be charged again. A pending one does NOT block the new attempt.
+  for (const active of await activeAttempts(db, sessionId)) {
+    const gateway = await gatewayFor(db, active, deps)
+    const status = await gateway.getTransactionStatus(active.external_id)
+    if (!status) throw new PaymentUnavailableError('An earlier attempt of this session could not be verified')
+    await applyGatewayStatus(active, status)
     if (status.status === 'succeeded') return ALREADY_PAID
-    if (status.status === 'processing') return widget(gateway, latest.external_id)
-    // failed (incl. expired at the gateway): a new attempt, new merchant_reference.
   }
 
-  return createAttempt(db, session, deps)
+  return createAttempt(db, session, attemptKey, deps)
 }
 
-async function createAttempt(db: Db, session: SessionRow, deps: CheckoutPaymentDeps): Promise<OpenPaymentResult> {
+async function createAttempt(db: Db, session: SessionRow, attemptKey: string, deps: CheckoutPaymentDeps): Promise<PaymentResult> {
   const credential = await defaultCredential(db, session.space_id)
   const price = await loadPrice(db, session.payment_link_id)
   if (price.currency !== credential.currency) {
@@ -109,9 +142,9 @@ async function createAttempt(db: Db, session: SessionRow, deps: CheckoutPaymentD
   const gateway = await deps.loadGateway(credential)
   if (!gateway.publicKey) throw new PaymentUnavailableError('The vendor gateway has no public key for the widget')
 
-  // Our id exists before the gateway call and is sent as merchant_reference;
-  // the row is written only once the gateway answered, so it always carries
-  // both identifiers — never an empty external_id.
+  // Our id exists before the gateway call and is sent as merchant_reference
+  // (a new one per attempt); the row is written only once the gateway
+  // answered, so it always carries both identifiers — never an empty external_id.
   const transactionId = randomUUID()
 
   let externalId: string
@@ -143,17 +176,18 @@ async function createAttempt(db: Db, session: SessionRow, deps: CheckoutPaymentD
       gateway_credential_id: credential.id,
       amount: price.amount,
       currency: price.currency,
+      attempt_key: attemptKey,
     })
   } catch (err) {
-    if (isActiveAttemptConflict(err)) {
-      // Another server instance won the race for this session: its attempt
-      // is the one to show. Ours stays unused (pending) at the gateway.
-      Sentry.captureMessage('Concurrent payment attempt lost the race; gateway transaction left unused', {
+    if (isSameClickConflict(err)) {
+      // The same click won on another server instance: its attempt is the
+      // answer. Ours stays unused (pending) at the gateway and expires there.
+      Sentry.captureMessage('Same click created a second gateway transaction; left unused', {
         level: 'warning',
         extra: { transactionId, externalId, sessionId: session.id },
       })
-      const winner = await latestAttempt(db, session.id)
-      if (winner && isActive(winner)) return widget(await gatewayFor(db, winner, deps), winner.external_id)
+      const winner = await attemptByKey(db, session.id, attemptKey)
+      if (winner) return resultFor(db, winner, deps)
     }
     // Typically the session closed between the gateway call and the insert
     // (trigger 0018). Ids only: this is what a human needs to reconcile.
@@ -182,18 +216,23 @@ export async function onWidgetClosed(sessionId: string, deps: Partial<CheckoutPa
   await verifyAndFetchStatus(latest.external_id, gateway)
 }
 
-function widget(gateway: PaymentGateway, externalId: string): OpenPaymentResult {
+/** Answer for an attempt that already exists for this click (no GET: the click is the same). */
+async function resultFor(db: Db, row: TransactionRow, deps: CheckoutPaymentDeps): Promise<PaymentResult> {
+  if (row.payment_status === TransactionStatus.succeeded) return ALREADY_PAID
+  if (row.payment_status === TransactionStatus.failed || row.payment_status === TransactionStatus.expired) {
+    return NEW_ATTEMPT_REQUIRED
+  }
+  return widget(await gatewayFor(db, row, deps), row.external_id)
+}
+
+function widget(gateway: PaymentGateway, externalId: string): WidgetResult {
   if (!gateway.publicKey) throw new PaymentUnavailableError('The vendor gateway has no public key for the widget')
-  return { kind: 'widget', transactionId: externalId, publicKey: gateway.publicKey }
+  return { kind: 'widget', transactionId: externalId, publicKey: gateway.publicKey, environment: gateway.environment }
 }
 
-function isActive(row: TransactionRow): boolean {
-  return row.payment_status === TransactionStatus.pending || row.payment_status === TransactionStatus.processing
-}
-
-function isActiveAttemptConflict(err: unknown): boolean {
+function isSameClickConflict(err: unknown): boolean {
   const e = err as { code?: unknown; message?: unknown } | null
-  return e?.code === '23505' && String(e.message).includes('transactions_one_active_per_session')
+  return e?.code === '23505' && String(e.message).includes(ATTEMPT_KEY_INDEX)
 }
 
 // ---------------------------------------------------------------------------
@@ -203,15 +242,21 @@ function isActiveAttemptConflict(err: unknown): boolean {
 interface SessionRow {
   id: string
   status: SessionStatus
+  expires_at: string
   space_id: string
   customer_id: string
   payment_link_id: string
 }
 
+function assertPayable(session: SessionRow): void {
+  if (session.status !== SessionStatus.ouverte) throw new SessionClosedError(`Checkout session is ${session.status}`)
+  if (new Date(session.expires_at).getTime() <= Date.now()) throw new SessionClosedError('Checkout session is past its deadline')
+}
+
 async function loadSession(db: Db, sessionId: string): Promise<SessionRow> {
   const { data, error } = await db
     .from('checkout_sessions')
-    .select('id, status, space_id, customer_id, payment_link_id')
+    .select('id, status, expires_at, space_id, customer_id, payment_link_id')
     .eq('id', sessionId)
     .maybeSingle()
   if (error) throw error
@@ -229,6 +274,28 @@ async function latestAttempt(db: Db, sessionId: string): Promise<TransactionRow 
     .maybeSingle()
   if (error) throw error
   return data as TransactionRow | null
+}
+
+async function attemptByKey(db: Db, sessionId: string, attemptKey: string): Promise<TransactionRow | null> {
+  const { data, error } = await db
+    .from('transactions')
+    .select(ATTEMPT_COLUMNS)
+    .eq('session_id', sessionId)
+    .eq('attempt_key', attemptKey)
+    .maybeSingle()
+  if (error) throw error
+  return data as TransactionRow | null
+}
+
+async function activeAttempts(db: Db, sessionId: string): Promise<TransactionRow[]> {
+  const { data, error } = await db
+    .from('transactions')
+    .select(ATTEMPT_COLUMNS)
+    .eq('session_id', sessionId)
+    .in('payment_status', [TransactionStatus.pending, TransactionStatus.processing])
+    .order('created_at')
+  if (error) throw error
+  return data as TransactionRow[]
 }
 
 async function gatewayFor(db: Db, attempt: TransactionRow, deps: CheckoutPaymentDeps): Promise<PaymentGateway> {

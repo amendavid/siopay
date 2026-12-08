@@ -5,31 +5,37 @@ import * as Sentry from '@sentry/nextjs'
 
 vi.mock('@/lib/payments/checkout-payment', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/payments/checkout-payment')>()
-  return { ...actual, openPayment: vi.fn(), onWidgetClosed: vi.fn() }
+  return { ...actual, reopenPayment: vi.fn(), startNewAttempt: vi.fn(), onWidgetClosed: vi.fn() }
 })
 import {
-  openPayment,
+  reopenPayment,
+  startNewAttempt,
   onWidgetClosed,
   PaymentUnavailableError,
   SessionClosedError,
   SessionNotFoundError,
+  type PaymentResult,
 } from '@/lib/payments/checkout-payment'
 
-import { POST as openRoute } from '../[sessionId]/payment/route'
+import { POST as reopenRoute } from '../[sessionId]/payment/reopen/route'
+import { POST as attemptRoute } from '../[sessionId]/payment/attempts/route'
 import { POST as closedRoute } from '../[sessionId]/payment/closed/route'
 
-const mockOpen = vi.mocked(openPayment)
+const mockReopen = vi.mocked(reopenPayment)
+const mockAttempt = vi.mocked(startNewAttempt)
 const mockClosed = vi.mocked(onWidgetClosed)
 
 const SESSION_ID = '3f2b6c1e-8a4d-4c2b-9f1e-2d3c4b5a6e7f'
+const ATTEMPT_KEY = '0b1c2d3e-4f50-4617-8899-aabbccddeeff'
 const SECRETS = ['sk_live_LEAK', 'tok_LEAK', 'https://process.fedapay.com/tok_LEAK']
+const WIDGET: PaymentResult = { kind: 'widget', transactionId: '114700955', publicKey: 'pk_live_vendor', environment: 'live' }
 
 let ipSeq = 0
 function post(body: unknown = {}): Request {
   return new Request(`https://siopay.test/api/checkout/${SESSION_ID}/payment`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-forwarded-for': `10.0.0.${++ipSeq % 250}` },
-    body: JSON.stringify(body),
+    body: typeof body === 'string' ? body : JSON.stringify(body),
   })
 }
 const ctx = (sessionId: string = SESSION_ID) => ({ params: Promise.resolve({ sessionId }) })
@@ -41,41 +47,42 @@ beforeEach(() => {
 })
 afterEach(() => consoleSpies.forEach((s) => s.mockRestore()))
 
-// ---------------------------------------------------------------------------
-describe('POST /api/checkout/[sessionId]/payment — open the payment', () => {
-  it('widget: the response holds ONLY the gateway transaction id and the public key', async () => {
-    mockOpen.mockResolvedValue({ kind: 'widget', transactionId: '114700955', publicKey: 'pk_live_vendor' })
+// Both actions answer the same way; each is exercised through its own route.
+const actions = [
+  { name: 'reopen', route: reopenRoute, mock: mockReopen, body: {} },
+  { name: 'new attempt', route: attemptRoute, mock: mockAttempt, body: { attemptKey: ATTEMPT_KEY } },
+] as const
 
-    const res = await openRoute(post(), ctx())
-    const body = await res.json()
+describe.each(actions)('POST payment/$name — shared answers', ({ route, mock, body }) => {
+  it('widget: ONLY the gateway transaction id, the public key and the environment', async () => {
+    mock.mockResolvedValue(WIDGET)
+
+    const res = await route(post(body), ctx())
+    const json = await res.json()
 
     expect(res.status).toBe(200)
-    expect(body).toEqual({ transactionId: '114700955', publicKey: 'pk_live_vendor' })
-    expect(Object.keys(body).sort()).toEqual(['publicKey', 'transactionId'])
+    expect(json).toEqual({ transactionId: '114700955', publicKey: 'pk_live_vendor', environment: 'live' })
+    expect(Object.keys(json).sort()).toEqual(['environment', 'publicKey', 'transactionId'])
   })
 
   it('already paid → no widget fields at all', async () => {
-    mockOpen.mockResolvedValue({ kind: 'already_paid' })
-
-    const res = await openRoute(post(), ctx())
-
+    mock.mockResolvedValue({ kind: 'already_paid' })
+    const res = await route(post(body), ctx())
     expect(res.status).toBe(200)
     expect(await res.json()).toEqual({ alreadyPaid: true })
   })
 
-  it('ignores anything the browser sends (amount, status, ids): only the session id reaches the server logic', async () => {
-    mockOpen.mockResolvedValue({ kind: 'already_paid' })
-
-    await openRoute(post({ amount: 5000, description: 'x', transactionId: 1, status: 'approved' }), ctx())
-
-    expect(mockOpen).toHaveBeenCalledTimes(1)
-    expect(mockOpen).toHaveBeenCalledWith(SESSION_ID)
+  it('new attempt required → 409 with that code', async () => {
+    mock.mockResolvedValue({ kind: 'new_attempt_required' })
+    const res = await route(post(body), ctx())
+    expect(res.status).toBe(409)
+    expect(await res.json()).toEqual({ error: 'new_attempt_required' })
   })
 
   it('malformed session id → 400 without touching the payment logic', async () => {
-    const res = await openRoute(post(), ctx('not-a-uuid'))
+    const res = await route(post(body), ctx('not-a-uuid'))
     expect(res.status).toBe(400)
-    expect(mockOpen).not.toHaveBeenCalled()
+    expect(mock).not.toHaveBeenCalled()
   })
 
   it.each([
@@ -83,30 +90,57 @@ describe('POST /api/checkout/[sessionId]/payment — open the payment', () => {
     [new SessionClosedError('x'), 409, 'session_closed'],
     [new PaymentUnavailableError('x'), 503, 'payment_unavailable'],
   ])('%s → %i with a generic error code', async (error, status, code) => {
-    mockOpen.mockRejectedValue(error)
-    const res = await openRoute(post(), ctx())
+    mock.mockRejectedValue(error)
+    const res = await route(post(body), ctx())
     expect(res.status).toBe(status)
     expect(await res.json()).toEqual({ error: code })
   })
 
-  it('unexpected error: generic 500, reported to Sentry, no secret in the response, Sentry or console', async () => {
-    mockOpen.mockRejectedValue(new Error(`boom ${SECRETS.join(' ')}`))
+  it('unexpected error: generic 500, reported to Sentry, no secret in the response, nothing logged', async () => {
+    mock.mockRejectedValue(new Error(`boom ${SECRETS.join(' ')}`))
 
-    const res = await openRoute(post(), ctx())
+    const res = await route(post(body), ctx())
     const text = await res.text()
 
     expect(res.status).toBe(500)
     expect(JSON.parse(text)).toEqual({ error: 'payment_unavailable' })
     expect(Sentry.captureException).toHaveBeenCalledTimes(1)
     for (const secret of SECRETS) expect(text).not.toContain(secret)
-    // The route itself must not log anything: the only channel is Sentry,
-    // fed with the original error object (Sentry's own scrubbing applies).
     expect(consoleSpies.every((s) => s.mock.calls.length === 0)).toBe(true)
   })
 })
 
 // ---------------------------------------------------------------------------
-describe('POST /api/checkout/[sessionId]/payment/closed — widget closed trigger', () => {
+describe('POST payment/reopen', () => {
+  it('ignores anything the browser sends: only the session id reaches the server logic', async () => {
+    mockReopen.mockResolvedValue({ kind: 'already_paid' })
+    await reopenRoute(post({ amount: 5000, description: 'x', transactionId: 1, status: 'approved' }), ctx())
+    expect(mockReopen).toHaveBeenCalledWith(SESSION_ID)
+  })
+})
+
+describe('POST payment/attempts', () => {
+  it('passes only the session id and the attempt_key on — never an amount, status or id from the browser', async () => {
+    mockAttempt.mockResolvedValue(WIDGET)
+    await attemptRoute(post({ attemptKey: ATTEMPT_KEY, amount: 5000, description: 'x', transactionId: 1, status: 'approved' }), ctx())
+    expect(mockAttempt).toHaveBeenCalledWith(SESSION_ID, ATTEMPT_KEY)
+  })
+
+  it.each([
+    ['missing', {}],
+    ['not a uuid', { attemptKey: 'click-1' }],
+    ['not a string', { attemptKey: 42 }],
+    ['body not JSON', 'not json'],
+  ])('attempt_key %s → 400, no attempt', async (_label, body) => {
+    const res = await attemptRoute(post(body), ctx())
+    expect(res.status).toBe(400)
+    expect(await res.json()).toEqual({ error: 'invalid_attempt_key' })
+    expect(mockAttempt).not.toHaveBeenCalled()
+  })
+})
+
+// ---------------------------------------------------------------------------
+describe('POST payment/closed — widget closed trigger', () => {
   it('reads nothing from the onComplete payload: only the session id is passed on', async () => {
     mockClosed.mockResolvedValue()
 
@@ -127,7 +161,7 @@ describe('POST /api/checkout/[sessionId]/payment/closed — widget closed trigge
     expect(mockClosed).not.toHaveBeenCalled()
   })
 
-  it('unexpected error → generic 500, Sentry, nothing leaked', async () => {
+  it('unexpected error → generic 500, Sentry, nothing leaked, nothing logged', async () => {
     mockClosed.mockRejectedValue(new Error(`boom ${SECRETS.join(' ')}`))
 
     const res = await closedRoute(post(), ctx())
