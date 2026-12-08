@@ -215,6 +215,7 @@ Quand Supabase sera installé :
 | `SUPABASE_DB_PASSWORD` | Mot de passe Postgres du projet, requis par la CLI (`supabase link`, `supabase db push`) | Oui — serveur/CLI uniquement |
 | `SUPABASE_ACCESS_TOKEN` | Token d'accès personnel Supabase, authentifie la CLI sans `supabase login` interactif | Oui — serveur/CLI uniquement |
 | `ENCRYPTION_KEY` | Chiffrement applicatif de toute colonne `credentials_encrypted` (`gateway_credentials`, `integrations`, et toute table future du même type — voir « Base de données (Supabase) ») via `libsodium-wrappers`, `lib/crypto/encrypt.ts` | Oui — variable d'environnement serveur uniquement, jamais en base, jamais commitée, jamais dans un fichier `.env*` versionné |
+| `CRON_SECRET` | Secret Bearer de `POST /api/cron/poll-payments` (polling autonome), comparé en temps constant. Même valeur que le secret Vault nommé lu par pg_cron + pg_net côté Supabase — valeur créée par le propriétaire dans Supabase et Vercel, jamais dans une migration ni dans le dépôt | Oui — serveur uniquement |
 
 **`.env.sentry-build-plugin` ne doit pas être commité.** Il contient le token d'auth Sentry. S'assurer qu'il est dans `.gitignore`.
 
