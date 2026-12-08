@@ -120,11 +120,22 @@ async function doStartNewAttempt(sessionId: string, attemptKey: string, deps: Ch
   if (sameClick) return resultFor(db, sameClick, deps)
 
   // Every active attempt is checked first: if one turns out paid, the buyer
-  // must not be charged again. A pending one does NOT block the new attempt.
+  // must not be charged again. A pending one does NOT block the new attempt,
+  // and neither does one we cannot verify (amount mismatch, unknown status,
+  // gateway unreachable): the buyer is never stuck — it is reported instead.
   for (const active of await activeAttempts(db, sessionId)) {
-    const gateway = await gatewayFor(db, active, deps)
-    const status = await gateway.getTransactionStatus(active.external_id)
-    if (!status) throw new PaymentUnavailableError('An earlier attempt of this session could not be verified')
+    let status: Awaited<ReturnType<PaymentGateway['getTransactionStatus']>>
+    try {
+      const gateway = await gatewayFor(db, active, deps)
+      status = await gateway.getTransactionStatus(active.external_id)
+    } catch {
+      reportUnverifiablePreviousAttempt(active, 'unreachable')
+      continue
+    }
+    if (!status) {
+      reportUnverifiablePreviousAttempt(active, 'unverifiable')
+      continue
+    }
     await applyGatewayStatus(active, status)
     if (status.status === 'succeeded') return ALREADY_PAID
   }
@@ -214,6 +225,17 @@ export async function onWidgetClosed(sessionId: string, deps: Partial<CheckoutPa
 
   const gateway = await gatewayFor(db, latest, resolved)
   await verifyAndFetchStatus(latest.external_id, gateway)
+}
+
+/**
+ * An earlier attempt could not be checked before a new one was created: if it
+ * is paid later, the double-payment report will follow. Ids and a reason
+ * only — never the error text or a gateway payload.
+ */
+function reportUnverifiablePreviousAttempt(row: TransactionRow, reason: 'unverifiable' | 'unreachable'): void {
+  const fields = { reason, sessionId: row.session_id, transactionId: row.id, externalId: row.external_id }
+  console.warn(JSON.stringify({ event: 'unverifiable_previous_attempt', ...fields }))
+  Sentry.captureMessage('Previous attempt could not be verified before a new attempt', { level: 'warning', extra: fields })
 }
 
 /** Answer for an attempt that already exists for this click (no GET: the click is the same). */

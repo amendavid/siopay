@@ -365,6 +365,32 @@ describe.skipIf(SKIP)('reopenPayment / startNewAttempt / onWidgetClosed — real
       expect((await readSession(sess)).status).toBe('reussie')
     })
 
+    // A previous attempt that cannot be verified never blocks a new one: the
+    // new attempt is created and the old one is reported (ids only).
+    it.each([
+      ['amount differs at the gateway (getTransactionStatus → null)', 'unverifiable', (): NormalizedStatus | null => null],
+      ['unknown gateway status (getTransactionStatus → null)', 'unverifiable', (): NormalizedStatus | null => null],
+      ['gateway unreachable on GET (throws)', 'unreachable', (): NormalizedStatus | null => { throw new TypeError('fetch failed') }],
+    ] as const)('previous attempt %s → new attempt created, previous one reported', async (_label, reason, statusOf) => {
+      const sess = await createSession()
+      await startNewAttempt(sess, randomUUID(), deps())
+      const [previous] = await rows(sess)
+      fake.statusOf = statusOf as FakeGateway['statusOf']
+
+      const result = await startNewAttempt(sess, randomUUID(), deps())
+
+      expect(fake.initiateCalls).toHaveLength(2)
+      const all = await rows(sess)
+      expect(all).toHaveLength(2)
+      expect(all[0].payment_status).toBe(previous.payment_status) // left untouched
+      expect(result).toEqual({ kind: 'widget', transactionId: all[1].external_id, publicKey: PUBLIC_KEY, environment: 'sandbox' })
+      const fields = { reason, sessionId: sess, transactionId: previous.id, externalId: previous.external_id }
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(expect.any(String), { level: 'warning', extra: fields })
+      const logged = consoleSpies.flatMap((s) => s.mock.calls.map((c) => String(c[0]))).filter((l) => l.startsWith('{'))
+      expect(logged.map((l) => JSON.parse(l))).toContainEqual({ event: 'unverifiable_previous_attempt', ...fields })
+      expect(emitted()).not.toContain('fetch failed') // ids and reason only
+    })
+
     it('two different attempt_keys at the same time → two legitimate attempts', async () => {
       const sess = await createSession()
 
