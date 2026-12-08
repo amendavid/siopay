@@ -8,6 +8,8 @@ import {
   loadFedaPayGateway,
   UnexpectedGatewayStatusError,
   UnsupportedCurrencyDivisorError,
+  DuplicateMerchantReferenceError,
+  FedaPayApiError,
 } from '../index'
 import { encryptJson, toBytea } from '@/lib/crypto/encrypt'
 import { FailureReason } from '@/lib/payments/types'
@@ -275,6 +277,56 @@ describe('getTransactionStatus', () => {
     expect(Sentry.captureException).toHaveBeenCalledWith(expect.any(UnexpectedGatewayStatusError), expect.anything())
   })
 
+  // Hand-built, anonymised fixture of an approved FedaPay transaction (shape
+  // observed live on 8 Dec 2026): the buyer is debited amount + fees, the
+  // merchant receives amount. No real identifier or personal data.
+  function approvedWithFees() {
+    const body = fedapayResponse({ status: 'approved', amount: 100 })
+    Object.assign(body['v1/transaction'], {
+      fees: 2,
+      amount_debited: 102,
+      commission: '0.018',
+      amount_transferred: 100,
+      mode: 'mtn_open',
+      last_error_code: 'API_ERROR',
+    })
+    return body
+  }
+
+  it('compares the product price to `amount`, never to `amount_debited` (buyer fees are not ours)', async () => {
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: mockFetchOk(approvedWithFees()) })
+    expect(await gw.getTransactionStatus('123456')).toEqual({
+      status: 'succeeded',
+      money: { amount: 100, currency: 'XOF' },
+    })
+    expect(Sentry.captureMessage).not.toHaveBeenCalled()
+  })
+
+  it('a price equal to amount_debited (102) is a mismatch against amount (100) → null', async () => {
+    mockFindTx.mockResolvedValue({ ...pendingTx, amount: 102 })
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: mockFetchOk(approvedWithFees()) })
+    expect(await gw.getTransactionStatus('123456')).toBeNull()
+  })
+
+  it('last_error_code is ignored when the status is approved (FedaPay sends API_ERROR on approved payments)', async () => {
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: mockFetchOk(approvedWithFees()) })
+    const result = await gw.getTransactionStatus('123456')
+    expect(result).toEqual({ status: 'succeeded', money: { amount: 100, currency: 'XOF' } })
+    expect(result).not.toHaveProperty('failureReason')
+    expect(Sentry.captureMessage).not.toHaveBeenCalled()
+    expect(Sentry.captureException).not.toHaveBeenCalled()
+  })
+
+  it('never passes the raw FedaPay transaction object to Sentry (amount mismatch alert)', async () => {
+    mockFindTx.mockResolvedValue({ ...pendingTx, amount: 999 })
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: mockFetchOk(approvedWithFees()) })
+    await gw.getTransactionStatus('123456')
+    const sent = JSON.stringify(vi.mocked(Sentry.captureMessage).mock.calls)
+    for (const raw of ['amount_debited', 'commission', 'mtn_open', 'trx_abc', 'customer_id']) {
+      expect(sent).not.toContain(raw)
+    }
+  })
+
   it('HTTP error from FedaPay → throws (caller decides), secret key absent from the error', async () => {
     const fetchMock = vi.fn<typeof fetch>(async () => new Response('Unauthorized', { status: 401 }))
     const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
@@ -342,12 +394,77 @@ describe('initiatePayment', () => {
     await expect(gw.initiatePayment(params)).rejects.toThrow()
   })
 
-  it('duplicate merchant_reference (HTTP 400 from FedaPay) → throws, no second payment created', async () => {
+  // Exact body returned by the live API on 8 Dec 2026 (verification 8a).
+  const duplicateBody = {
+    message: 'La création de la transaction a échoué',
+    errors: { merchant_reference: ["n'est pas disponible"] },
+    model: 'V1::Transaction',
+  }
+
+  it('duplicate merchant_reference (HTTP 400) → DuplicateMerchantReferenceError, a single POST, never retried', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response(JSON.stringify(duplicateBody), { status: 400 }))
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
+    await expect(gw.initiatePayment(params)).rejects.toBeInstanceOf(DuplicateMerchantReferenceError)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('another HTTP 400 (not about merchant_reference) → FedaPayApiError, not classified as a duplicate', async () => {
     const fetchMock = vi.fn<typeof fetch>(async () =>
-      new Response(JSON.stringify({ message: 'La création de la transaction a échoué', errors: { merchant_reference: ["n'est pas disponible"] } }), { status: 400 }),
+      new Response(JSON.stringify({ message: 'x', errors: { description: ['doit être rempli(e)'] } }), { status: 400 }),
     )
     const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
-    await expect(gw.initiatePayment(params)).rejects.toThrow(/HTTP 400/)
+    const err = await gw.initiatePayment(params).catch((e: Error) => e)
+    expect(err).toBeInstanceOf(FedaPayApiError)
+    expect(err).not.toBeInstanceOf(DuplicateMerchantReferenceError)
+  })
+
+  it('sends the customer fields it is given (email, names, phone with country)', async () => {
+    const fetchMock = mockFetchOk(createResponse())
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
+    await gw.initiatePayment({ ...params, customer: { ...params.customer, phone: { number: '+22966000001', country: 'bj' } } })
+    const sent = JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string)
+    expect(sent.customer).toEqual({
+      email: 'buyer@example.test',
+      firstname: 'Ada',
+      lastname: 'L',
+      phone_number: { number: '+22966000001', country: 'bj' },
+    })
+  })
+
+  it('omits absent customer fields and the callback_url when none is given', async () => {
+    const fetchMock = mockFetchOk(createResponse())
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
+    await gw.initiatePayment({ ...params, callbackUrl: undefined, customer: { email: 'buyer@example.test' } })
+    const sent = JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string)
+    expect(sent.customer).toEqual({ email: 'buyer@example.test' })
+    expect(sent).not.toHaveProperty('callback_url')
+  })
+
+  it('errors never contain the secret key, the payment token or the FedaPay response body', async () => {
+    const bodies = [
+      new Response(JSON.stringify(duplicateBody), { status: 400 }),
+      new Response(JSON.stringify({ message: 'boom', payment_token: 'tok_LEAK' }), { status: 500 }),
+    ]
+    for (const res of bodies) {
+      const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: vi.fn<typeof fetch>(async () => res) })
+      const err = (await gw.initiatePayment(params).catch((e: Error) => e)) as Error
+      const text = `${err.name} ${err.message} ${JSON.stringify(err)}`
+      expect(text).not.toContain('sk_sandbox_abc')
+      expect(text).not.toContain('tok_LEAK')
+      expect(text).not.toContain("n'est pas disponible")
+    }
+  })
+})
+
+describe('publicKey', () => {
+  it("exposes the vendor's public key from its own credentials (never an environment variable)", () => {
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials })
+    expect(gw.publicKey).toBe('pk_sandbox_xyz')
+  })
+
+  it('is null when the vendor credentials carry no public key', () => {
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials: { secret_key: 'sk', environment: 'sandbox' } })
+    expect(gw.publicKey).toBeNull()
   })
 })
 

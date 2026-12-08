@@ -20,6 +20,21 @@ export class UnexpectedGatewayStatusError extends Error {
 
 export class FedaPayApiError extends Error {
   name = 'FedaPayApiError'
+  constructor(
+    message: string,
+    readonly status?: number,
+    /** Names of the fields FedaPay rejected — never their values. */
+    readonly errorFields: readonly string[] = [],
+  ) {
+    super(message)
+  }
+}
+
+// FedaPay answers HTTP 400 with errors.merchant_reference when the reference
+// was already used on this account (confirmed live, 8 Dec 2026). Classified so
+// the caller never retries with the same reference and never records a row.
+export class DuplicateMerchantReferenceError extends FedaPayApiError {
+  name = 'DuplicateMerchantReferenceError'
 }
 
 export class UnsupportedCurrencyDivisorError extends Error {
@@ -95,35 +110,65 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
 
     const res = await fetchImpl(`${baseUrl}${path}`, { ...init, headers })
     if (!res.ok) {
-      // Status only — never the request headers or response body.
-      throw new FedaPayApiError(`FedaPay ${init.method ?? 'GET'} ${path.split('?')[0]} failed: HTTP ${res.status}`)
+      // Status and rejected field NAMES only — the body may echo payment
+      // tokens or customer data, so it never reaches a message or a log.
+      const errorFields = await res
+        .json()
+        .then((b: unknown) => {
+          const errors = (b as { errors?: unknown } | null)?.errors
+          return errors && typeof errors === 'object' ? Object.keys(errors) : []
+        })
+        .catch(() => [])
+      throw new FedaPayApiError(
+        `FedaPay ${init.method ?? 'GET'} ${path.split('?')[0]} failed: HTTP ${res.status}`,
+        res.status,
+        errorFields,
+      )
     }
     return res.json()
   }
 
   return {
     name: GATEWAY_NAME,
+    publicKey: credentials.public_key ?? null,
 
     async initiatePayment(params: InitiateParams): Promise<PaymentInitResult> {
-      const body = await request('/transactions', {
-        method: 'POST',
-        body: JSON.stringify({
-          description: params.description,
-          amount: params.money.amount,
-          currency: { iso: params.money.currency },
-          callback_url: params.callbackUrl,
-          // Our transactions.id — confirmed against the live API: echoed back
-          // on create and GET, and unique per FedaPay account (a second create
-          // with the same value is rejected with HTTP 400), so a retried
-          // initiation can never open a second payment for the same attempt.
-          merchant_reference: params.transactionId,
-          customer: {
-            email: params.customer.email,
-            firstname: params.customer.firstName,
-            lastname: params.customer.lastName,
-          },
-        }),
-      })
+      const { email, firstName, lastName, phone } = params.customer
+      let body: unknown
+      try {
+        body = await request('/transactions', {
+          method: 'POST',
+          body: JSON.stringify({
+            // Amount and description come from our database only: the widget is
+            // opened with transaction.id alone, so these are what the buyer sees.
+            description: params.description,
+            amount: params.money.amount,
+            currency: { iso: params.money.currency },
+            ...(params.callbackUrl ? { callback_url: params.callbackUrl } : {}),
+            // Our transactions.id — echoed back on create and GET, and unique
+            // per FedaPay account (a reused value is rejected with HTTP 400), so
+            // a retried initiation can never open a second payment for one attempt.
+            merchant_reference: params.transactionId,
+            // Prefilled in the widget (8 Dec 2026): e-mail and phone are shown
+            // and editable, names are no longer asked when provided.
+            customer: {
+              email,
+              ...(firstName ? { firstname: firstName } : {}),
+              ...(lastName ? { lastname: lastName } : {}),
+              ...(phone ? { phone_number: { number: phone.number, country: phone.country } } : {}),
+            },
+          }),
+        })
+      } catch (err) {
+        if (err instanceof FedaPayApiError && err.status === 400 && err.errorFields.includes('merchant_reference')) {
+          throw new DuplicateMerchantReferenceError(
+            'FedaPay rejected a merchant_reference already used on this account (HTTP 400)',
+            400,
+            err.errorFields,
+          )
+        }
+        throw err
+      }
 
       const parsed = TransactionEnvelopeSchema.safeParse(body)
       if (!parsed.success) throw new FedaPayApiError('Unexpected FedaPay create-transaction response shape')
@@ -132,6 +177,8 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
       if (tx.merchant_reference !== params.transactionId) {
         throw new FedaPayApiError('FedaPay create-transaction echoed an unexpected merchant_reference')
       }
+      // payment_token is only ever returned here (the GET answers null): it is
+      // handed to the caller in memory and must go no further.
       return {
         externalId: String(tx.id),
         paymentUrl: tx.payment_url,
@@ -164,6 +211,9 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
         )
       }
 
+      // `amount` is the product price; the buyer is debited amount + fees
+      // (amount_debited). SioPay neither computes nor shows fees, so the price
+      // is checked against `amount` only — never amount_debited.
       const money: Money = { amount: tx.amount, currency: tx.currency.iso }
       const expected: Money = { amount: Number(local.amount), currency: local.currency }
 
@@ -183,6 +233,8 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
         return null
       }
 
+      // last_error_code is read only on failure: FedaPay leaves "API_ERROR" on
+      // approved transactions (seen live, 8 Dec 2026).
       if (status === 'failed') {
         return { status, money, failureReason: normalizeFedaPayFailureReason(tx.last_error_code ?? tx.status) }
       }

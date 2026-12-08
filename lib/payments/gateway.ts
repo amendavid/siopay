@@ -18,9 +18,10 @@ export interface InitiateParams {
     email: string
     firstName?: string
     lastName?: string
+    phone?: { number: string; country: string }
   }
-  /** Where the gateway sends the buyer back after payment. */
-  callbackUrl: string
+  /** Where the gateway sends the buyer back after payment (redirect strategy only). */
+  callbackUrl?: string
 }
 
 export interface PaymentInitResult {
@@ -28,6 +29,8 @@ export interface PaymentInitResult {
   externalId: string
   /** Hosted payment URL or token, depending on the gateway. */
   paymentUrl: string | null
+  // Bearer-like secret for this one payment: lives only in the request that
+  // created it — never stored, logged, or sent to the browser.
   paymentToken: string | null
 }
 
@@ -39,6 +42,8 @@ export type NormalizedStatus =
 export interface PaymentGateway {
   /** Registry key, matches gateways.code and the [gateway] URL segment. */
   readonly name: string
+  /** The vendor's own browser-safe key for the widget, from its credentials; null if absent. */
+  readonly publicKey: string | null
   initiatePayment(params: InitiateParams): Promise<PaymentInitResult>
   /**
    * Authenticated status lookup — the same call serves webhook and polling.
