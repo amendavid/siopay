@@ -57,6 +57,7 @@ function fakeGateway(): FakeGateway {
   fake.gateway = {
     name: 'fake',
     publicKey: PUBLIC_KEY,
+    environment: 'sandbox',
     async initiatePayment(params) {
       fake.initiateCalls.push(params)
       // Let a concurrent caller reach the same point before this one returns.

@@ -462,6 +462,14 @@ describe('publicKey', () => {
     expect(gw.publicKey).toBe('pk_sandbox_xyz')
   })
 
+  it.each(['live', 'sandbox'] as const)(
+    "exposes the widget environment from the vendor's own credentials (%s), never guessed by the browser",
+    (environment) => {
+      const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials: { ...credentials, environment } })
+      expect(gw.environment).toBe(environment)
+    },
+  )
+
   it('is null when the vendor credentials carry no public key', () => {
     const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials: { secret_key: 'sk', environment: 'sandbox' } })
     expect(gw.publicKey).toBeNull()

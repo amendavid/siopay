@@ -131,6 +131,7 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
   return {
     name: GATEWAY_NAME,
     publicKey: credentials.public_key ?? null,
+    environment: credentials.environment,
 
     async initiatePayment(params: InitiateParams): Promise<PaymentInitResult> {
       const { email, firstName, lastName, phone } = params.customer

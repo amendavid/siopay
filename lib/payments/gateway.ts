@@ -44,6 +44,8 @@ export interface PaymentGateway {
   readonly name: string
   /** The vendor's own browser-safe key for the widget, from its credentials; null if absent. */
   readonly publicKey: string | null
+  /** Environment of the vendor's credentials; the browser widget must use the same one. */
+  readonly environment: 'live' | 'sandbox'
   initiatePayment(params: InitiateParams): Promise<PaymentInitResult>
   /**
    * Authenticated status lookup — the same call serves webhook and polling.
