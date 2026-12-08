@@ -46,6 +46,7 @@ const FedaPayTransactionSchema = z.object({
   status: z.string(),
   amount: z.number(),
   last_error_code: z.string().nullable(),
+  merchant_reference: z.string().nullable(),
   payment_token: z.string().nullable(),
   payment_url: z.string().nullable(),
 })
@@ -111,6 +112,11 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
           amount: params.money.amount,
           currency: { iso: params.money.currency },
           callback_url: params.callbackUrl,
+          // Our transactions.id — confirmed against the live API: echoed back
+          // on create and GET, and unique per FedaPay account (a second create
+          // with the same value is rejected with HTTP 400), so a retried
+          // initiation can never open a second payment for the same attempt.
+          merchant_reference: params.transactionId,
           customer: {
             email: params.customer.email,
             firstname: params.customer.firstName,
@@ -123,6 +129,9 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
       if (!parsed.success) throw new FedaPayApiError('Unexpected FedaPay create-transaction response shape')
 
       const tx = parsed.data['v1/transaction']
+      if (tx.merchant_reference !== params.transactionId) {
+        throw new FedaPayApiError('FedaPay create-transaction echoed an unexpected merchant_reference')
+      }
       return {
         externalId: String(tx.id),
         paymentUrl: tx.payment_url,

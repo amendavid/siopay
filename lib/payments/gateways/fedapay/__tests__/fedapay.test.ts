@@ -290,6 +290,68 @@ describe('getTransactionStatus', () => {
 })
 
 // ---------------------------------------------------------------------------
+// initiatePayment — request shape confirmed against the live API
+// ---------------------------------------------------------------------------
+describe('initiatePayment', () => {
+  const params = {
+    transactionId: '00000000-0000-4000-8000-000000000001',
+    money: { amount: 100, currency: 'XOF' },
+    description: 'Test offer',
+    customer: { email: 'buyer@example.test', firstName: 'Ada', lastName: 'L' },
+    callbackUrl: 'https://example.test/callback',
+  }
+
+  function createResponse() {
+    const body = fedapayResponse({ status: 'pending' })
+    const tx = body['v1/transaction'] as Record<string, unknown>
+    delete tx.currency // the create response has no embedded currency
+    tx.merchant_reference = params.transactionId
+    tx.payment_token = 'tok_test'
+    tx.payment_url = 'https://process.fedapay.com/tok_test'
+    return body
+  }
+
+  it('POSTs /transactions with our transactions.id as merchant_reference', async () => {
+    const fetchMock = mockFetchOk(createResponse())
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
+    await gw.initiatePayment(params)
+
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    expect(url).toBe('https://sandbox-api.fedapay.com/v1/transactions')
+    expect(init.method).toBe('POST')
+    expect(JSON.parse(init.body as string)).toMatchObject({
+      amount: 100,
+      currency: { iso: 'XOF' },
+      merchant_reference: params.transactionId,
+    })
+  })
+
+  it('returns the FedaPay id as externalId, with payment url and token', async () => {
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: mockFetchOk(createResponse()) })
+    expect(await gw.initiatePayment(params)).toEqual({
+      externalId: '123456',
+      paymentUrl: 'https://process.fedapay.com/tok_test',
+      paymentToken: 'tok_test',
+    })
+  })
+
+  it('merchant_reference echoed back differently → throws, never trusted', async () => {
+    const body = createResponse()
+    ;(body['v1/transaction'] as Record<string, unknown>).merchant_reference = 'someone-else'
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: mockFetchOk(body) })
+    await expect(gw.initiatePayment(params)).rejects.toThrow()
+  })
+
+  it('duplicate merchant_reference (HTTP 400 from FedaPay) → throws, no second payment created', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({ message: 'La création de la transaction a échoué', errors: { merchant_reference: ["n'est pas disponible"] } }), { status: 400 }),
+    )
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
+    await expect(gw.initiatePayment(params)).rejects.toThrow(/HTTP 400/)
+  })
+})
+
+// ---------------------------------------------------------------------------
 // Credentials — read exclusively from gateway_credentials via encrypt.ts
 // ---------------------------------------------------------------------------
 describe('loadFedaPayGateway', () => {
