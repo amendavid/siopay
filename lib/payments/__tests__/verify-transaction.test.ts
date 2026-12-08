@@ -6,6 +6,7 @@ import { TransactionStatus } from '../types'
 vi.mock('@/lib/payments/idempotence', () => ({
   findTransactionByExternalId: vi.fn(),
   writeTransactionStatus: vi.fn(),
+  listSucceededAttempts: vi.fn(),
 }))
 
 // Mock Sentry to avoid initialisation errors in test env.
@@ -19,7 +20,9 @@ const mockMarkSession = vi.mocked(markSessionSucceeded)
 import {
   findTransactionByExternalId,
   writeTransactionStatus,
+  listSucceededAttempts,
 } from '@/lib/payments/idempotence'
+const mockListSucceeded = vi.mocked(listSucceededAttempts)
 
 const mockFind = vi.mocked(findTransactionByExternalId)
 const mockWrite = vi.mocked(writeTransactionStatus)
@@ -230,14 +233,14 @@ describe('verifyAndFetchStatus — redundant status is a no-op', () => {
 })
 
 describe('verifyAndFetchStatus — checkout session sync', () => {
-  it('succeeded → markSessionSucceeded(session_id, transaction id)', async () => {
+  it('succeeded → markSessionSucceeded(session_id)', async () => {
     const ref = uniq()
     mockFind.mockResolvedValue(makeTx(TransactionStatus.processing, ref))
     mockProvider.getTransactionStatus.mockResolvedValue({ status: 'succeeded' })
     mockWrite.mockResolvedValue(TransactionStatus.succeeded)
 
     await verifyAndFetchStatus(ref, mockProvider, 0)
-    expect(mockMarkSession).toHaveBeenCalledWith('sess-1', 'tx-1')
+    expect(mockMarkSession).toHaveBeenCalledWith('sess-1')
   })
 
   it('failed → session untouched', async () => {
@@ -260,5 +263,59 @@ describe('verifyAndFetchStatus — checkout session sync', () => {
     const result = await verifyAndFetchStatus(ref, mockProvider, 0)
     expect(result?.newStatus).toBe(TransactionStatus.succeeded)
     expect(Sentry.captureException).toHaveBeenCalled()
+  })
+})
+
+describe('verifyAndFetchStatus — several successful attempts on one session', () => {
+  function succeedOnSession(ref: string) {
+    mockFind.mockResolvedValue(makeTx(TransactionStatus.processing, ref))
+    mockProvider.getTransactionStatus.mockResolvedValue({ status: 'succeeded' })
+    mockWrite.mockResolvedValue(TransactionStatus.succeeded)
+  }
+
+  it('first success: session moves to reussie, no double-payment report', async () => {
+    const ref = uniq()
+    succeedOnSession(ref)
+    mockMarkSession.mockResolvedValueOnce({ status: 'reussie', alreadySucceeded: false })
+
+    await verifyAndFetchStatus(ref, mockProvider, 0)
+
+    expect(Sentry.captureMessage).not.toHaveBeenCalled()
+    expect(mockListSucceeded).not.toHaveBeenCalled()
+  })
+
+  it('second success on a session already reussie: recorded, then reported with session id, our ids and external ids', async () => {
+    const ref = uniq()
+    succeedOnSession(ref)
+    mockMarkSession.mockResolvedValueOnce({ status: 'reussie', alreadySucceeded: true })
+    mockListSucceeded.mockResolvedValueOnce([
+      { id: 'tx-0', external_id: 'ref-first' },
+      { id: 'tx-1', external_id: ref },
+    ])
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    const result = await verifyAndFetchStatus(ref, mockProvider, 0)
+
+    expect(result?.newStatus).toBe(TransactionStatus.succeeded)
+    const fields = { sessionId: 'sess-1', transactionIds: ['tx-0', 'tx-1'], externalIds: ['ref-first', ref] }
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(expect.any(String), { level: 'warning', extra: fields })
+    expect(warn).toHaveBeenCalledWith(JSON.stringify({ event: 'double_payment_on_session', ...fields }))
+    warn.mockRestore()
+  })
+
+  it('listing the successful attempts fails: still reported, with the current attempt ids', async () => {
+    const ref = uniq()
+    succeedOnSession(ref)
+    mockMarkSession.mockResolvedValueOnce({ status: 'reussie', alreadySucceeded: true })
+    mockListSucceeded.mockRejectedValueOnce(new Error('db down'))
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    await verifyAndFetchStatus(ref, mockProvider, 0)
+
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(expect.any(String), {
+      level: 'warning',
+      extra: { sessionId: 'sess-1', transactionIds: ['tx-1'], externalIds: [ref] },
+    })
+    warn.mockRestore()
   })
 })

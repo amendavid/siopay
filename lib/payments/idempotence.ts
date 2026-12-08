@@ -36,6 +36,19 @@ export async function findTransactionByExternalId(
   return data as TransactionRow | null
 }
 
+/** Ids of every successful attempt of a session, oldest first. */
+export async function listSucceededAttempts(sessionId: string): Promise<{ id: string; external_id: string }[]> {
+  const db = createServerClient()
+  const { data, error } = await db
+    .from('transactions')
+    .select('id, external_id')
+    .eq('session_id', sessionId)
+    .eq('payment_status', 'succeeded')
+    .order('created_at')
+  if (error) throw error
+  return data
+}
+
 /**
  * Validates that `event` is a legal transition from `expectedCurrentStatus`,
  * then performs a compare-and-swap write on payment_status.

@@ -1,5 +1,5 @@
 import * as Sentry from '@sentry/nextjs'
-import { findTransactionByExternalId, writeTransactionStatus, type TransactionRow } from './idempotence'
+import { findTransactionByExternalId, listSucceededAttempts, writeTransactionStatus, type TransactionRow } from './idempotence'
 import { markSessionSucceeded } from './session-status'
 import type { TransactionEvent } from './transaction-state-machine'
 import { TransactionStatus, type FailureReason } from './types'
@@ -141,6 +141,28 @@ export async function applyGatewayStatus(tx: TransactionRow, gatewayResult: Gate
 }
 
 /**
+ * Several attempts of one session succeeded: every payment is already
+ * recorded (a session carries several attempts, none is ever blocked), the
+ * session went to reussie once. The buyer may have paid twice — reported with
+ * every id needed to reconcile, never the gateway payloads.
+ */
+async function reportDoublePayment(tx: TransactionRow): Promise<void> {
+  let attempts: { id: string; external_id: string }[]
+  try {
+    attempts = await listSucceededAttempts(tx.session_id)
+  } catch {
+    attempts = [{ id: tx.id, external_id: tx.external_id }]
+  }
+  const fields = {
+    sessionId: tx.session_id,
+    transactionIds: attempts.map((a) => a.id),
+    externalIds: attempts.map((a) => a.external_id),
+  }
+  console.warn(JSON.stringify({ event: 'double_payment_on_session', ...fields }))
+  Sentry.captureMessage('Several successful attempts on one checkout session', { level: 'warning', extra: fields })
+}
+
+/**
  * A payment landing on an attempt we had already closed (expired) is recorded
  * — the buyer did pay — but never silently: the session may hold another
  * attempt, so a human must be able to spot a possible double charge. Ids and
@@ -160,7 +182,8 @@ async function syncSession(result: VerifyResult): Promise<VerifyResult> {
   if (result.newStatus !== TransactionStatus.succeeded) return result
 
   try {
-    await markSessionSucceeded(result.transaction.session_id, result.transaction.id)
+    const session = await markSessionSucceeded(result.transaction.session_id)
+    if (session.alreadySucceeded) await reportDoublePayment(result.transaction)
   } catch (err) {
     // The transaction is already succeeded — never undo it; alert instead.
     Sentry.captureException(err, {

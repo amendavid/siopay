@@ -1,4 +1,3 @@
-import * as Sentry from '@sentry/nextjs'
 import { createServerClient } from '@/lib/db/client'
 import { transitionSession, type SessionEvent } from './session-state-machine'
 import { SessionStatus } from './types'
@@ -36,22 +35,17 @@ async function readSessionStatus(sessionId: string): Promise<SessionStatus> {
  * Only called on success: a failed attempt never moves the session, it stays
  * `ouverte` so the buyer can retry within the same session.
  */
-export async function markSessionSucceeded(sessionId: string, transactionId: string): Promise<SessionStatus> {
+export async function markSessionSucceeded(sessionId: string): Promise<{ status: SessionStatus; alreadySucceeded: boolean }> {
   const db = createServerClient()
 
   for (let attempt = 0; attempt < 2; attempt++) {
     const current = await readSessionStatus(sessionId)
     const event = successEventFor(current)
 
-    if (!event) {
-      // A second successful attempt on an already-successful session means
-      // the buyer was charged twice — never silent.
-      Sentry.captureMessage('Successful transaction on an already reussie checkout session', {
-        level: 'warning',
-        extra: { sessionId, transactionId },
-      })
-      return current
-    }
+    // Already reussie: the session is closed once and only once. A further
+    // successful attempt is a possible double charge, reported by the caller
+    // (which knows every attempt involved) — never silent, never a 2nd write.
+    if (!event) return { status: current, alreadySucceeded: true }
 
     const next = transitionSession(current, event)
     if (next instanceof Error) throw next
@@ -64,7 +58,7 @@ export async function markSessionSucceeded(sessionId: string, transactionId: str
       .select('id')
 
     if (error) throw error
-    if (data && data.length > 0) return next
+    if (data && data.length > 0) return { status: next, alreadySucceeded: false }
     // CAS missed: another writer moved the session — re-read and retry once.
   }
 
