@@ -176,7 +176,7 @@ vitest.config.ts
 
 ---
 
-### S4 — Première passerelle bout en bout · repère 28 sept
+### S4 — Première passerelle bout en bout · repère 21 déc
 
 **Objectif de la semaine :** un vrai paiement arrive en base via une passerelle réelle.
 
@@ -244,7 +244,7 @@ middleware.ts                              ← enrichi avec rate limiting
 
 ---
 
-### S5 — Seconde passerelle & normalisation · repère 5 oct
+### S5 — Seconde passerelle & normalisation · repère 28 déc
 
 **Objectif de la semaine :** le noyau est agnostique passerelle, deux implémentations prouvées.
 
@@ -277,10 +277,11 @@ tests/fixtures/paydunya/
 - [ ] `failure_reason` normalisé sur les deux : `insufficient_balance`, `operator_timeout`, `user_cancelled`, `invalid_number`, `unknown`
 - [ ] Le code métier ne sait pas quelle passerelle est utilisée
 - [ ] Tests des deux intégrations passant en CI avec fixtures réelles
+- [ ] **Canal MTN Cameroun (XAF) vérifié contre la vraie API PayDunya** *(à discuter en début de S5, pas avant)* : même vérification que les canaux XOF déjà prévus (diviseur de devise, forme du payload, fiabilité du canal). Sert à décider si le Cameroun entre dans le scope V1 via PayDunya seul (MTN uniquement, sans Orange Money) ou reste hors scope tant qu'une couverture complète n'est pas disponible. Le garde-fou `div ≠ 1` posé en S4 côté FedaPay devra avoir son équivalent côté PayDunya.
 
 ---
 
-## ✅ JALON 1 · repère 5 octobre
+## ✅ JALON 1 · repère 28 décembre
 
 > **Condition de passage :** tous les critères de S1 à S5 cochés.
 
@@ -293,7 +294,7 @@ tests/fixtures/paydunya/
 
 ## CHECKPOINT 2 — Vendable
 
-### S6 — Offres & livrables fichier · repère 12 oct
+### S6 — Offres & livrables fichier · repère 4 jan
 
 **Objectif de la semaine :** un vendeur peut créer une offre et livrer automatiquement un fichier.
 
@@ -337,7 +338,7 @@ lib/deliveries/file.ts
 
 ---
 
-### S7 — Checkout & liens de paiement · repère 19 oct
+### S7 — Checkout & liens de paiement · repère 11 jan
 
 **Objectif de la semaine :** un acheteur peut payer depuis un lien partagé.
 
@@ -381,7 +382,7 @@ components/checkout/
 
 ---
 
-### S8 — Page de vente · repère 26 oct
+### S8 — Page de vente · repère 18 jan
 
 **Objectif de la semaine :** un vendeur peut créer une page de vente sans toucher au CSS.
 
@@ -421,7 +422,7 @@ lib/actions/sales-pages.ts
 
 ---
 
-### S9 — Livraison plateformes tierces · repère 2 nov
+### S9 — Livraison plateformes tierces · repère 25 jan
 
 **Objectif de la semaine :** livraison automatique sur Systeme.io et Skool, retry durable via Inngest.
 
@@ -474,7 +475,7 @@ lib/crypto/encrypt.ts                          ← réutilisé
 
 ---
 
-## ✅ JALON 2 · repère 2 novembre
+## ✅ JALON 2 · repère 25 janvier
 
 > **Condition de passage :** tous les critères de S6 à S9 cochés.
 
@@ -486,7 +487,7 @@ lib/crypto/encrypt.ts                          ← réutilisé
 
 ## CHECKPOINT 3 — Pilotage
 
-### S10 — Jobs & infrastructure Inngest · repère 9 nov
+### S10 — Jobs & infrastructure Inngest · repère 1er fév
 
 **Objectif de la semaine :** Inngest (installé en S9) prend en charge les webhooks entrants ; infrastructure de jobs complète et vérifiable.
 
@@ -516,7 +517,7 @@ app/api/inngest/route.ts                  ← enrichi (nouvelles fonctions enreg
 
 ---
 
-### S11 — Fiche client timeline · repère 16 nov
+### S11 — Fiche client timeline · repère 8 fév
 
 **Objectif de la semaine :** le différenciateur principal — vue complète du parcours d'un client.
 
@@ -553,7 +554,7 @@ components/timeline/
 
 ---
 
-### S12 — Page Revenue · repère 23 nov
+### S12 — Page Revenue · repère 15 fév
 
 **Objectif de la semaine :** le vendeur comprend où il perd des conversions.
 
@@ -582,7 +583,7 @@ components/analytics/
 
 ---
 
-### S13 — Webhook sortant · repère 30 nov
+### S13 — Webhook sortant · repère 22 fév
 
 **Objectif de la semaine :** le vendeur peut brancher ses outils (Make, n8n).
 
@@ -615,7 +616,7 @@ app/(dashboard)/settings/webhooks/
 
 ---
 
-## ✅ JALON 3 · repère 30 novembre
+## ✅ JALON 3 · repère 22 février
 
 > **Condition de passage :** tous les critères de S10 à S13 cochés.
 
@@ -627,7 +628,7 @@ app/(dashboard)/settings/webhooks/
 
 ## CHECKPOINT 4 — Automatisations
 
-### S14 — Moteur & premier playbook · repère 7 déc
+### S14 — Moteur & premier playbook · repère 1er mars
 
 **Objectif de la semaine :** les relances tournent sur le canal email.
 
@@ -671,7 +672,7 @@ app/api/ses/sns/route.ts
 
 ---
 
-### S15 — Playbooks & crédits · repère 14 déc
+### S15 — Playbooks & crédits · repère 8 mars
 
 **Objectif de la semaine :** trois playbooks actifs, modèle économique en base.
 
@@ -709,7 +710,7 @@ lib/billing/credits.ts
 
 ---
 
-### S16 — Attribution · repère 21 déc
+### S16 — Attribution · repère 15 mars
 
 **Objectif de la semaine :** chaque relance est tracée jusqu'à la conversion qu'elle produit.
 
@@ -741,7 +742,7 @@ app/(dashboard)/customers/[id]/page.tsx    ← enrichi
 
 ---
 
-## ✅ JALON 4 · repère 21 décembre
+## ✅ JALON 4 · repère 15 mars
 
 > **Condition de passage :** tous les critères de S14 à S16 cochés.
 
@@ -752,7 +753,7 @@ app/(dashboard)/customers/[id]/page.tsx    ← enrichi
 
 ## CHECKPOINT 5 — Durcissement
 
-### S17 — Tests & sécurité · repère 28 déc
+### S17 — Tests & sécurité · repère 22 mars
 
 **Objectif de la semaine :** le produit est fiable, les surfaces d'attaque sont fermées.
 
@@ -792,7 +793,7 @@ next.config.ts                  ← headers de sécurité
 
 ---
 
-### S18 — Polish & démo · repère 4 jan
+### S18 — Polish & démo · repère 29 mars
 
 **Objectif de la semaine :** un inconnu peut acheter sans aide.
 
@@ -820,7 +821,7 @@ next.config.ts                  ← headers de sécurité
 
 ---
 
-## ✅ JALON FINAL · repère 4 janvier
+## ✅ JALON FINAL · repère début avril 2027
 
 > **Condition de passage :** tous les critères de S17 et S18 cochés.
 
@@ -831,6 +832,8 @@ next.config.ts                  ← headers de sécurité
 ---
 
 ## Grille de décision en cas de retard
+
+Repères des jalons : JALON 1 — 28 décembre · JALON 2 — 25 janvier · JALON 3 — 22 février · JALON 4 — 15 mars · JALON FINAL — début avril 2027.
 
 Leviers d'allègement, dans cet ordre :
 1. Passer de 3 playbooks à 1 (garder "abandon de checkout")
