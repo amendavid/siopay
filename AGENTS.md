@@ -21,8 +21,8 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
    - Jamais de token, clé ou objet de transaction brut dans les logs, Sentry, réponses.
    - Aucune clé de débit, aucun remboursement par SioPay.
    - Jamais de ligne de transaction avec `external_id` vide.
-   - Une méthode n'est activée qu'après un paiement réel prouvé.
 4. **Tout rapport** contient une section « Invariants touchés » et une section « NON FAIT / ÉCARTS ».
+5. **Origine des règles** : une règle n'entre dans `AGENTS.md` que si le prompt la présente comme une décision d'Amen.
 
 ---
 
@@ -198,7 +198,7 @@ Quand Supabase sera installé :
 - **Piège PostgREST : `count` est toujours `null` sur les mutations.** Sur une opération `.update()`, `.insert()` ou `.delete()`, l'option `{ count: 'exact', head: true }` passée à `.select()` ne peuple jamais `count` — la valeur revient systématiquement `null` (PostgREST ne renvoie le count que pour les requêtes GET, pas pour les mutations PATCH/POST/DELETE). **Conséquence :** un pattern comme `const { count } = await db.from('t').update(…).select('id', { count: 'exact', head: true }); return count > 0` est toujours faux, même quand la mutation a bien touché des lignes. **Pattern correct :** utiliser `.select('id')` sans `count` ni `head`, et vérifier `data.length > 0`. Ce bug a été découvert en S3 sur `writeTransactionStatus` — le CAS semblait toujours rater contre la vraie base alors que les tests unitaires mockés passaient.
 - Migrations via Supabase CLI (`supabase migration new <nom>`) — jamais de modification de schéma hors migration
 - **Aucune migration n'est créée ni appliquée sans autorisation explicite dans le prompt** ; sinon, proposer le SQL dans le rapport. Une migration déjà appliquée ne se modifie jamais (SQL) : on corrige par une nouvelle migration.
-- **Données de référence** (`gateways`, `payment_methods`, `processors`) : insérées uniquement par migration versionnée, jamais à la main (ni Studio, ni script, ni test qui les laisse en place).
+- **Données de référence** — référentiels (`countries`, `currencies`, `processors`, `payment_methods`, `gateways`) et **capacités** passerelle × méthode : insérées uniquement par migration versionnée, jamais à la main (ni Studio, ni script, ni test qui les laisse en place). La **politique admin** de capture et les **préférences vendeur** sont des données opérationnelles, modifiables à chaud sans migration.
 - Les secrets Supabase (service role key) ne sont accessibles que côté serveur, jamais exposés au client
 - **Toute table qui stocke un secret externe** (clé API d'une passerelle de paiement, jeton d'accès d'un outil tiers connecté, et toute future variante du même besoin) suit le même pattern : les champs du secret sont assemblés en un objet JSON structuré, puis chiffré **comme un bloc unique** dans une colonne `bytea` nommée `credentials_encrypted` — jamais une colonne en clair par type de clé (`api_key`, `secret_key`... en clair côté schéma). Chiffrement applicatif via `libsodium-wrappers` (`lib/crypto/encrypt.ts`), clé dans la variable d'environnement serveur `ENCRYPTION_KEY` (jamais en base, jamais versionnée — détails dans « Variables d'environnement »). RLS activée sans aucune policy pour `anon`/`authenticated` : accès exclusivement service role, y compris pour l'affichage dashboard des métadonnées non sensibles de la même table. Appliqué à ce jour à `gateway_credentials` et `integrations` — toute table future de ce type doit suivre ce même pattern sans qu'il faille le repréciser.
 
@@ -309,11 +309,23 @@ Le webhook n'est qu'un signal qui peut ne jamais arriver : chaque tentative acti
 
 - Corps attendu : un événement `{ name, entity }`. Le nom d'événement (`transaction.approved`, `transaction.declined`…) est confirmé par la documentation FedaPay ; **le chemin de l'id (`entity.id`) reste à confirmer par un vrai webhook reçu**. Seul l'id est extrait (`lib/payments/gateways/fedapay/webhook.ts`) ; un corps d'une autre forme est ignoré (200), le polling prend le relais.
 
+### Stratégie de capture (décisions d'Amen du 9 déc. 2026)
+
+- **Trois couches, pilotables sans code** :
+  - **Capacités** (fait technique, par migration) : pour chaque couple (passerelle, méthode), l'identifiant de la méthode chez la passerelle (ex. FedaPay `mtn_open`, unique par passerelle) et les stratégies possibles (`direct`, `widget`, `redirect`). Une méthode directe peut aussi passer par le widget ; une méthode indirecte ne peut **jamais** passer en direct.
+  - **Politique admin** (choix opérationnel) : stratégie retenue et activation, modifiables à chaud par l'admin. Chaque changement est journalisé automatiquement par trigger (qui, quand, avant, après, motif **facultatif**). Toujours bornée par les capacités, **garanti par la base** (clé étrangère vers les stratégies possibles).
+  - **Préférence vendeur** (par espace) : table prévue, vide en V1, prise en compte seulement si la politique admin l'autorise ; elle aussi bornée par les capacités.
+- **Une seule fonction décide** : `resolveCaptureStrategy(passerelle, méthode, espace)` = préférence vendeur autorisée → politique admin → widget si possible. Aucun nom de pays ou d'opérateur en dur.
+- **Stratégie figée** sur chaque transaction à sa création (`transactions.capture_strategy`). Réouverture, polling et webhook lisent la transaction, **jamais** la configuration du moment : une tentative créée en direct reste traitée en direct après un passage de la politique en widget.
+- **Désactiver une méthode** dans SioPay ne bloque que la capture directe. Le widget n'est pas restreint : il propose ce que la passerelle affiche.
+- **Capture directe** : la ligne est insérée **avant** la capture ; la capture (2e appel avec le `payment_token`) se fait dans la **même requête** que la création, le token restant en mémoire ; **aucune nouvelle tentative automatique** ; réponse au navigateur `{ awaitingConfirmation: true }` ; une réouverture d'une tentative directe ne capture **jamais** (elle répondrait par une seconde demande sur le téléphone).
+- **Paiement avec une autre méthode que celle initiée** (ex. MTN initié, Moov utilisé) : validé dès que l'`external_id` correspond et que le GET authentifié confirme le paiement, montant et devise toujours contrôlés.
+- **Méthode rapportée par la passerelle**, sur chaque transaction : texte brut facultatif tel que renvoyé, jamais modifié (`reported_payment_method_raw`) ; correspondance facultative vers notre méthode (`reported_payment_method_id`), résolue via l'identifiant de la table des capacités (même donnée qu'à l'envoi). Affichage : méthode reconnue → notre méthode (logo, stats) ; sinon texte brut ; sinon rien. Cette information ne sert **jamais** à valider un paiement ; un identifiant inconnu → avertissement Sentry (passerelle, identifiant, notre id), jamais une erreur. La méthode initiée (`payment_method_id`) reste distincte et inchangée.
+
 ### Décisions de principe
 
 - **PayDunya abandonné pour la V1** : instabilité, coupure d'API sans préavis, liste blanche d'IP incompatible avec un hébergement à IP dynamique. **FeexPay** est la 2e passerelle, à qualifier (API réelle) avant toute ligne de code en S5.
-- **Politique de capture par couple (passerelle, méthode)**, trois stratégies : `direct` (paiement initié par le serveur), `widget` (widget de la passerelle sur une transaction créée côté serveur), `redirect` (page hébergée de la passerelle). Le choix se fait par couple, jamais globalement par passerelle.
-- **Une méthode n'est activée qu'après un paiement réel prouvé** sur ce couple (passerelle, méthode).
+- **Stratégie de capture par couple (passerelle, méthode)**, trois stratégies : `direct` (paiement initié par le serveur), `widget` (widget de la passerelle sur une transaction créée côté serveur), `redirect` (page hébergée de la passerelle). Détail des trois couches et de la résolution : « Stratégie de capture » ci-dessus.
 
 ---
 
