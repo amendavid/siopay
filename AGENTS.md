@@ -198,6 +198,7 @@ Quand Supabase sera installé :
 - **Piège PostgREST : `count` est toujours `null` sur les mutations.** Sur une opération `.update()`, `.insert()` ou `.delete()`, l'option `{ count: 'exact', head: true }` passée à `.select()` ne peuple jamais `count` — la valeur revient systématiquement `null` (PostgREST ne renvoie le count que pour les requêtes GET, pas pour les mutations PATCH/POST/DELETE). **Conséquence :** un pattern comme `const { count } = await db.from('t').update(…).select('id', { count: 'exact', head: true }); return count > 0` est toujours faux, même quand la mutation a bien touché des lignes. **Pattern correct :** utiliser `.select('id')` sans `count` ni `head`, et vérifier `data.length > 0`. Ce bug a été découvert en S3 sur `writeTransactionStatus` — le CAS semblait toujours rater contre la vraie base alors que les tests unitaires mockés passaient.
 - Migrations via Supabase CLI (`supabase migration new <nom>`) — jamais de modification de schéma hors migration
 - **Aucune migration n'est créée ni appliquée sans autorisation explicite dans le prompt** ; sinon, proposer le SQL dans le rapport. Une migration déjà appliquée ne se modifie jamais (SQL) : on corrige par une nouvelle migration.
+- **Données de référence** (`gateways`, `payment_methods`, `processors`) : insérées uniquement par migration versionnée, jamais à la main (ni Studio, ni script, ni test qui les laisse en place).
 - Les secrets Supabase (service role key) ne sont accessibles que côté serveur, jamais exposés au client
 - **Toute table qui stocke un secret externe** (clé API d'une passerelle de paiement, jeton d'accès d'un outil tiers connecté, et toute future variante du même besoin) suit le même pattern : les champs du secret sont assemblés en un objet JSON structuré, puis chiffré **comme un bloc unique** dans une colonne `bytea` nommée `credentials_encrypted` — jamais une colonne en clair par type de clé (`api_key`, `secret_key`... en clair côté schéma). Chiffrement applicatif via `libsodium-wrappers` (`lib/crypto/encrypt.ts`), clé dans la variable d'environnement serveur `ENCRYPTION_KEY` (jamais en base, jamais versionnée — détails dans « Variables d'environnement »). RLS activée sans aucune policy pour `anon`/`authenticated` : accès exclusivement service role, y compris pour l'affichage dashboard des métadonnées non sensibles de la même table. Appliqué à ce jour à `gateway_credentials` et `integrations` — toute table future de ce type doit suivre ce même pattern sans qu'il faille le repréciser.
 
@@ -290,6 +291,23 @@ Règles applicables à chaque contribution :
 10. **Côté navigateur** : comparer `reason` aux constantes `FedaPay.CHECKOUT_COMPLETED` / `FedaPay.DIALOG_DISMISSED`, jamais aux chaînes en dur.
 11. **`getTransactionStatus`** : compare le prix à `amount` (jamais `amount_debited`) et la devise ; lit `last_error_code` **uniquement** si le statut est un échec ; ne journalise jamais l'objet passerelle brut (ids, statut, code d'erreur classé seulement).
 12. **Aucun frais calculé ni affiché par SioPay** : pas de pourcentage, pas de calcul de frais ; les frais acheteur sont ceux que la passerelle affiche elle-même.
+
+### Polling autonome (S4)
+
+Le webhook n'est qu'un signal qui peut ne jamais arriver : chaque tentative active est re-vérifiée côté serveur (`lib/payments/polling.ts`, `POST /api/cron/poll-payments`), sans dépendre du navigateur ni du webhook.
+
+- **Déclencheur** : pg_cron + pg_net (Supabase), un appel par minute. **Activé seulement à la fusion de S4 dans `main`** (`cron.schedule` n'est pas lancé avant). Inngest le remplacera en S10 en appelant les mêmes fonctions (`pollDueAttempts` / `pollAttempt`), sans nouvelle conception.
+- **Secret jamais versionné** : la valeur vit dans le Vault Supabase (lu par pg_cron par son nom) et dans la variable Vercel `CRON_SECRET` ; aucune migration ni fichier du dépôt ne la contient. L'endpoint la compare en temps constant ; secret absent ou faux → 401.
+- **Cadence tenue en base, pas en mémoire** : `transactions.next_poll_at` / `poll_count` (migration 0031). Avant son GET, une exécution **réserve** la tentative en repoussant `next_poll_at` par compare-and-swap (`.select('id')` + `data.length`, jamais `count`) ; une exécution concurrente obtient 0 ligne et passe. L'anti-rafale en mémoire (`recentChecks`) n'est pas la cadence du polling.
+- **N = 7** vérifications à ~1, 2, 3, 5, 10, 15, 30 min après la création ; un GET en échec (passerelle injoignable) **compte** dans N. Une échéance dépassée (déclencheur en panne) est replanifiée à partir de maintenant, jamais dans le passé.
+- **Arrêt** : dès un statut définitif ; sinon, au 7e essai, `pending`/`processing` → `expired`. Une tentative `expired` n'est plus jamais sélectionnée : **seul un webhook tardif** peut la débloquer (`late_webhook_*`).
+- **Toutes les tentatives actives de toutes les sessions** sont vérifiées, pas seulement la plus récente d'une session.
+- **Sentry Crons** : **un seul moniteur au total**, slug `poll-payments` (quota du forfait gratuit : 1), check-in **en production seulement** (`VERCEL_ENV === 'production'`) — jamais depuis un serveur local, une préversion ou un test. Alerte si l'échéance due la plus ancienne a plus de 10 min de retard (log `payment_polling_late` + Sentry).
+- **L'expiration des sessions** passera par le même endpoint et le même moniteur, jamais par un second moniteur.
+
+### Webhook FedaPay : format
+
+- Corps attendu : un événement `{ name, entity }`. Le nom d'événement (`transaction.approved`, `transaction.declined`…) est confirmé par la documentation FedaPay ; **le chemin de l'id (`entity.id`) reste à confirmer par un vrai webhook reçu**. Seul l'id est extrait (`lib/payments/gateways/fedapay/webhook.ts`) ; un corps d'une autre forme est ignoré (200), le polling prend le relais.
 
 ### Décisions de principe
 
