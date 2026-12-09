@@ -520,6 +520,183 @@ export type Database = {
           },
         ]
       }
+      gateway_method_policies: {
+        Row: {
+          allow_vendor_preference: boolean
+          change_reason: string | null
+          changed_by: string | null
+          created_at: string
+          gateway_code: string
+          id: string
+          is_enabled: boolean
+          payment_method_id: string
+          strategy: string
+          updated_at: string
+        }
+        Insert: {
+          allow_vendor_preference?: boolean
+          change_reason?: string | null
+          changed_by?: string | null
+          created_at?: string
+          gateway_code: string
+          id?: string
+          is_enabled?: boolean
+          payment_method_id: string
+          strategy: string
+          updated_at?: string
+        }
+        Update: {
+          allow_vendor_preference?: boolean
+          change_reason?: string | null
+          changed_by?: string | null
+          created_at?: string
+          gateway_code?: string
+          id?: string
+          is_enabled?: boolean
+          payment_method_id?: string
+          strategy?: string
+          updated_at?: string
+        }
+        Relationships: []
+      }
+      gateway_method_policy_changes: {
+        Row: {
+          change_reason: string | null
+          changed_at: string
+          changed_by: string
+          created_at: string
+          gateway_code: string
+          id: string
+          new_allow_vendor_preference: boolean | null
+          new_is_enabled: boolean | null
+          new_strategy: string | null
+          old_allow_vendor_preference: boolean | null
+          old_is_enabled: boolean | null
+          old_strategy: string | null
+          operation: string
+          payment_method_id: string
+          policy_id: string
+        }
+        Insert: {
+          change_reason?: string | null
+          changed_at?: string
+          changed_by: string
+          created_at?: string
+          gateway_code: string
+          id?: string
+          new_allow_vendor_preference?: boolean | null
+          new_is_enabled?: boolean | null
+          new_strategy?: string | null
+          old_allow_vendor_preference?: boolean | null
+          old_is_enabled?: boolean | null
+          old_strategy?: string | null
+          operation: string
+          payment_method_id: string
+          policy_id: string
+        }
+        Update: {
+          change_reason?: string | null
+          changed_at?: string
+          changed_by?: string
+          created_at?: string
+          gateway_code?: string
+          id?: string
+          new_allow_vendor_preference?: boolean | null
+          new_is_enabled?: boolean | null
+          new_strategy?: string | null
+          old_allow_vendor_preference?: boolean | null
+          old_is_enabled?: boolean | null
+          old_strategy?: string | null
+          operation?: string
+          payment_method_id?: string
+          policy_id?: string
+        }
+        Relationships: []
+      }
+      gateway_method_strategies: {
+        Row: {
+          created_at: string
+          gateway_code: string
+          id: string
+          payment_method_id: string
+          strategy: string
+          updated_at: string
+        }
+        Insert: {
+          created_at?: string
+          gateway_code: string
+          id?: string
+          payment_method_id: string
+          strategy: string
+          updated_at?: string
+        }
+        Update: {
+          created_at?: string
+          gateway_code?: string
+          id?: string
+          payment_method_id?: string
+          strategy?: string
+          updated_at?: string
+        }
+        Relationships: []
+      }
+      gateway_methods: {
+        Row: {
+          created_at: string
+          gateway_code: string
+          gateway_method_code: string
+          id: string
+          payment_method_id: string
+          updated_at: string
+        }
+        Insert: {
+          created_at?: string
+          gateway_code: string
+          gateway_method_code: string
+          id?: string
+          payment_method_id: string
+          updated_at?: string
+        }
+        Update: {
+          created_at?: string
+          gateway_code?: string
+          gateway_method_code?: string
+          id?: string
+          payment_method_id?: string
+          updated_at?: string
+        }
+        Relationships: []
+      }
+      space_gateway_method_preferences: {
+        Row: {
+          created_at: string
+          gateway_code: string
+          id: string
+          payment_method_id: string
+          space_id: string
+          strategy: string
+          updated_at: string
+        }
+        Insert: {
+          created_at?: string
+          gateway_code: string
+          id?: string
+          payment_method_id: string
+          space_id: string
+          strategy: string
+          updated_at?: string
+        }
+        Update: {
+          created_at?: string
+          gateway_code?: string
+          id?: string
+          payment_method_id?: string
+          space_id?: string
+          strategy?: string
+          updated_at?: string
+        }
+        Relationships: []
+      }
       gateways: {
         Row: {
           code: string
@@ -1097,6 +1274,7 @@ export type Database = {
         Row: {
           amount: number
           attempt_key: string | null
+          capture_strategy: string | null
           created_at: string
           currency: string
           external_id: string
@@ -1108,6 +1286,8 @@ export type Database = {
           payment_status: string
           poll_count: number
           processor_code: string | null
+          reported_payment_method_id: string | null
+          reported_payment_method_raw: string | null
           session_id: string
           space_id: string
           updated_at: string
@@ -1115,6 +1295,7 @@ export type Database = {
         Insert: {
           amount: number
           attempt_key?: string | null
+          capture_strategy?: string | null
           created_at?: string
           currency: string
           external_id: string
@@ -1126,6 +1307,8 @@ export type Database = {
           payment_status?: string
           poll_count?: number
           processor_code?: string | null
+          reported_payment_method_id?: string | null
+          reported_payment_method_raw?: string | null
           session_id: string
           space_id: string
           updated_at?: string
@@ -1133,6 +1316,7 @@ export type Database = {
         Update: {
           amount?: number
           attempt_key?: string | null
+          capture_strategy?: string | null
           created_at?: string
           currency?: string
           external_id?: string
@@ -1144,6 +1328,8 @@ export type Database = {
           payment_status?: string
           poll_count?: number
           processor_code?: string | null
+          reported_payment_method_id?: string | null
+          reported_payment_method_raw?: string | null
           session_id?: string
           space_id?: string
           updated_at?: string
