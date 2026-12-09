@@ -1,5 +1,6 @@
 import { createServerClient } from '@/lib/db/client'
 import { transitionTransaction, type TransactionEvent } from './transaction-state-machine'
+import type { CaptureStrategy } from './capture-strategy'
 import type { FailureReason, TransactionStatus } from './types'
 
 export interface TransactionRow {
@@ -11,6 +12,8 @@ export interface TransactionRow {
   payment_status: TransactionStatus
   amount: number
   currency: string
+  /** Frozen at creation; reopen, polling and webhook read it, never the config. */
+  capture_strategy?: string | null
 }
 
 /**
@@ -114,6 +117,10 @@ export async function upsertTransaction(payload: {
   id?: string
   /** Intent key of the "Pay" click that created this attempt (unique per session, 0030). */
   attempt_key?: string | null
+  /** Strategy frozen on the attempt at creation (decision of 9 Dec). */
+  capture_strategy?: CaptureStrategy | null
+  /** Method the buyer chose (initiated); the gateway-reported one is stored apart. */
+  payment_method_id?: string | null
   session_id: string
   space_id: string
   external_id: string
@@ -139,6 +146,8 @@ export async function upsertTransaction(payload: {
       {
         ...(payload.id ? { id: payload.id } : {}),
         ...(payload.attempt_key ? { attempt_key: payload.attempt_key } : {}),
+        ...(payload.capture_strategy ? { capture_strategy: payload.capture_strategy } : {}),
+        ...(payload.payment_method_id ? { payment_method_id: payload.payment_method_id } : {}),
         session_id: payload.session_id,
         space_id: payload.space_id,
         external_id: payload.external_id,

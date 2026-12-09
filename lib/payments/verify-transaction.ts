@@ -1,14 +1,19 @@
 import * as Sentry from '@sentry/nextjs'
 import { findTransactionByExternalId, listSucceededAttempts, writeTransactionStatus, type TransactionRow } from './idempotence'
+import { recordReportedMethod } from './reported-method'
 import { markSessionSucceeded } from './session-status'
 import type { TransactionEvent } from './transaction-state-machine'
 import { TransactionStatus, type FailureReason } from './types'
 
 // A failed status always carries its normalized reason — writeTransactionStatus
 // writes both columns in the same UPDATE.
-export type GatewayStatus =
+export type GatewayStatus = (
   | { status: 'processing' | 'succeeded' }
   | { status: 'failed'; failureReason: FailureReason }
+) & {
+  /** Raw method identifier reported by the gateway — informational, never validates. */
+  reportedMethod?: string
+}
 
 export interface GatewayStatusProvider {
   getTransactionStatus(externalId: string): Promise<GatewayStatus | null>
@@ -99,6 +104,14 @@ export async function verifyAndFetchStatus(
  * status is always written the same way whatever triggered the GET.
  */
 export async function applyGatewayStatus(tx: TransactionRow, gatewayResult: GatewayStatus): Promise<VerifyResult | null> {
+  // The reported method is stored whatever the status does, and never
+  // influences it: a failure to store it must not block the payment.
+  try {
+    await recordReportedMethod(tx, gatewayResult.reportedMethod)
+  } catch (err) {
+    Sentry.captureException(err, { extra: { transactionId: tx.id, externalId: tx.external_id } })
+  }
+
   const writeOptions = gatewayResult.status === 'failed' ? { failureReason: gatewayResult.failureReason } : {}
   const scope = tx.gateway_credential_id ?? undefined
 

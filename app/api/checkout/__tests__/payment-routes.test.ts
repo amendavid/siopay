@@ -11,6 +11,7 @@ import {
   reopenPayment,
   startNewAttempt,
   onWidgetClosed,
+  CaptureFailedError,
   PaymentUnavailableError,
   SessionClosedError,
   SessionNotFoundError,
@@ -72,6 +73,20 @@ describe.each(actions)('POST payment/$name — shared answers', ({ route, mock, 
     expect(await res.json()).toEqual({ alreadyPaid: true })
   })
 
+  it('direct capture sent → { awaitingConfirmation: true } only (no id, no token)', async () => {
+    mock.mockResolvedValue({ kind: 'awaiting_confirmation' })
+    const res = await route(post(body), ctx())
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ awaitingConfirmation: true })
+  })
+
+  it('direct capture request failed → 502 capture_failed (the UI offers a new attempt; nothing retried)', async () => {
+    mock.mockRejectedValue(new CaptureFailedError('tx-1', '114700955'))
+    const res = await route(post(body), ctx())
+    expect(res.status).toBe(502)
+    expect(await res.json()).toEqual({ error: 'capture_failed' })
+  })
+
   it('new attempt required → 409 with that code', async () => {
     mock.mockResolvedValue({ kind: 'new_attempt_required' })
     const res = await route(post(body), ctx())
@@ -123,7 +138,24 @@ describe('POST payment/attempts', () => {
   it('passes only the session id and the attempt_key on — never an amount, status or id from the browser', async () => {
     mockAttempt.mockResolvedValue(WIDGET)
     await attemptRoute(post({ attemptKey: ATTEMPT_KEY, amount: 5000, description: 'x', transactionId: 1, status: 'approved' }), ctx())
-    expect(mockAttempt).toHaveBeenCalledWith(SESSION_ID, ATTEMPT_KEY)
+    expect(mockAttempt).toHaveBeenCalledWith(SESSION_ID, ATTEMPT_KEY, {}, {})
+  })
+
+  it('passes the chosen method and phone on, nothing else', async () => {
+    mockAttempt.mockResolvedValue({ kind: 'awaiting_confirmation' })
+    const choice = { paymentMethodId: '6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', phone: { number: '+22966000001', country: 'BJ' } }
+    await attemptRoute(post({ attemptKey: ATTEMPT_KEY, ...choice, amount: 1, strategy: 'direct' }), ctx())
+    expect(mockAttempt).toHaveBeenCalledWith(SESSION_ID, ATTEMPT_KEY, {}, choice)
+  })
+
+  it.each([
+    ['payment method not a uuid', { paymentMethodId: 'mtn_open' }],
+    ['phone number with letters', { phone: { number: '+229abc', country: 'BJ' } }],
+    ['phone country not 2 letters', { phone: { number: '+22966000001', country: 'BEN' } }],
+  ])('%s → 400, no attempt', async (_label, extra) => {
+    const res = await attemptRoute(post({ attemptKey: ATTEMPT_KEY, ...extra }), ctx())
+    expect(res.status).toBe(400)
+    expect(mockAttempt).not.toHaveBeenCalled()
   })
 
   it.each([

@@ -1,13 +1,23 @@
 import { z } from 'zod'
-import { startNewAttempt } from '@/lib/payments/checkout-payment'
+import { startNewAttempt, type AttemptChoice } from '@/lib/payments/checkout-payment'
 import { paymentErrorResponse, paymentResponse } from '@/lib/payments/checkout-response'
 import { checkRateLimit } from '@/lib/rate-limit'
 
 const RATE_LIMIT = { windowMs: 60_000, max: 20 }
 const SessionId = z.uuid()
-// Only the click's intent key is read from the body; anything else the
-// browser sends (amount, status, ids) is ignored.
-const Body = z.object({ attemptKey: z.uuid() })
+// Only these fields are read from the body; anything else the browser sends
+// (amount, status, strategy, ids) is ignored. The capture strategy is decided
+// server-side (resolveCaptureStrategy), never by the browser.
+const Body = z.object({
+  attemptKey: z.uuid(),
+  paymentMethodId: z.uuid().optional(),
+  phone: z
+    .object({
+      number: z.string().regex(/^\+?[0-9]{6,15}$/),
+      country: z.string().regex(/^[A-Za-z]{2}$/),
+    })
+    .optional(),
+})
 
 /**
  * NEW ATTEMPT for one "Pay" click. The browser generates attemptKey per click
@@ -21,10 +31,19 @@ export async function POST(request: Request, { params }: { params: Promise<{ ses
   if (!sessionId.success) return Response.json({ error: 'invalid_session' }, { status: 400 })
 
   const body = Body.safeParse(await request.json().catch(() => null))
-  if (!body.success) return Response.json({ error: 'invalid_attempt_key' }, { status: 400 })
+  if (!body.success) {
+    const keyInvalid = body.error.issues.some((issue) => issue.path.length === 0 || issue.path[0] === 'attemptKey')
+    return Response.json({ error: keyInvalid ? 'invalid_attempt_key' : 'invalid_payment_choice' }, { status: 400 })
+  }
+
+  const { attemptKey, paymentMethodId, phone } = body.data
+  const choice: AttemptChoice = {
+    ...(paymentMethodId ? { paymentMethodId } : {}),
+    ...(phone ? { phone } : {}),
+  }
 
   try {
-    return paymentResponse(await startNewAttempt(sessionId.data, body.data.attemptKey))
+    return paymentResponse(await startNewAttempt(sessionId.data, attemptKey, {}, choice))
   } catch (err) {
     return paymentErrorResponse(err)
   }
