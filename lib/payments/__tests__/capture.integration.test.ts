@@ -19,7 +19,8 @@ vi.mock('@sentry/nextjs', () => ({ captureException: vi.fn(), captureMessage: vi
 import * as Sentry from '@sentry/nextjs'
 
 import { resolveCaptureStrategy } from '../capture-strategy'
-import { startNewAttempt, reopenPayment, AttemptNotRecordedError, CaptureFailedError } from '../checkout-payment'
+import { startNewAttempt, reopenPayment, AttemptNotRecordedError, CaptureRejectedError, InvalidPhoneError } from '../checkout-payment'
+import { FedaPayApiError } from '../gateways/fedapay'
 import { upsertTransaction } from '../idempotence'
 import { verifyAndFetchStatus } from '../verify-transaction'
 import type { DirectCaptureParams, InitiateParams, NormalizedStatus, PaymentGateway } from '../gateway'
@@ -297,21 +298,71 @@ describe.skipIf(SKIP)('capture strategy — real DB, simulated gateway', () => {
       expect(emitted(result)).not.toContain(PAYMENT_TOKEN)
     })
 
-    it('capture fails → CaptureFailedError, never retried, attempt kept for polling, reported with ids only', async () => {
+    it('clear refusal (gateway 4xx) → CaptureRejectedError: nothing was sent, a new attempt is possible at once', async () => {
       const sess = await openSession()
-      captureError = new TypeError('fetch failed')
+      captureError = new FedaPayApiError('FedaPay POST /transactions/x failed: HTTP 422', 422, ['phone_number'])
 
       const err = await startNewAttempt(sess, randomUUID(), deps, direct(m.direct)).catch((e: unknown) => e)
 
-      expect(err).toBeInstanceOf(CaptureFailedError)
+      expect(err).toBeInstanceOf(CaptureRejectedError)
       expect(captureCalls).toHaveLength(1)
       const [row] = await rows(sess)
       expect(row).toMatchObject({ payment_status: 'pending', capture_strategy: 'direct' })
       expect(Sentry.captureException).toHaveBeenCalledWith(
         expect.anything(),
-        expect.objectContaining({ extra: expect.objectContaining({ transactionId: row.id, externalId: row.external_id }) }),
+        expect.objectContaining({ extra: expect.objectContaining({ transactionId: row.id, externalId: row.external_id, outcome: 'rejected' }) }),
       )
       expect(emitted(err, String(err))).not.toContain(PAYMENT_TOKEN)
+
+      captureError = null
+      expect(await startNewAttempt(sess, randomUUID(), deps, direct(m.direct))).toEqual({ kind: 'awaiting_confirmation' })
+      expect(captureCalls).toHaveLength(2)
+    })
+
+    it.each([
+      ['timeout', () => new DOMException('The operation was aborted due to timeout', 'TimeoutError')],
+      ['network error', () => new TypeError('fetch failed')],
+      ['gateway 5xx', () => new FedaPayApiError('FedaPay POST /transactions/x failed: HTTP 503', 503)],
+      ['unreadable response', () => new SyntaxError('Unexpected token < in JSON')],
+    ])('uncertain outcome (%s) → "check your phone", attempt pending, never captured again', async (_label, makeError) => {
+      const sess = await openSession()
+      captureError = makeError()
+
+      const result = await startNewAttempt(sess, randomUUID(), deps, direct(m.direct))
+
+      expect(result).toEqual({ kind: 'awaiting_confirmation' })
+      const [row] = await rows(sess)
+      expect(row).toMatchObject({ payment_status: 'pending', capture_strategy: 'direct' })
+      expect(await reopenPayment(sess, deps)).toEqual({ kind: 'awaiting_confirmation' })
+      expect(captureCalls).toHaveLength(1)
+      expect(Sentry.captureException).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ level: 'warning', extra: expect.objectContaining({ transactionId: row.id, externalId: row.external_id, outcome: 'uncertain' }) }),
+      )
+      expect(emitted(result)).not.toContain(PAYMENT_TOKEN)
+    })
+
+    it.each([
+      ['phone missing', { paymentMethodId: 'DIRECT' }],
+      ['number malformed', { paymentMethodId: 'DIRECT', phone: { number: '66-00-00', country: 'BJ' } }],
+      ['country unknown to our reference data', { paymentMethodId: 'DIRECT', phone: { number: '+33612345678', country: 'FR' } }],
+      ['country not a code', { paymentMethodId: 'DIRECT', phone: { number: '+22966000001', country: 'Benin' } }],
+    ])('direct capture with %s → InvalidPhoneError before any gateway call', async (_label, choice) => {
+      const sess = await openSession()
+
+      const err = await startNewAttempt(sess, randomUUID(), deps, { ...choice, paymentMethodId: m.direct }).catch((e: unknown) => e)
+
+      expect(err).toBeInstanceOf(InvalidPhoneError)
+      expect(initiateCalls).toHaveLength(0)
+      expect(captureCalls).toHaveLength(0)
+      expect(await rows(sess)).toEqual([])
+    })
+
+    it('the widget requires neither phone nor country (method resolved to widget, no phone given)', async () => {
+      await setPolicy(m.direct, { strategy: 'widget' })
+      const sess = await openSession()
+      expect(await startNewAttempt(sess, randomUUID(), deps, { paymentMethodId: m.direct })).toMatchObject({ kind: 'widget' })
+      expect(initiateCalls[0].customer.phone).toBeUndefined()
     })
 
     it('insert fails (session closed meanwhile) → the capture is NEVER sent', async () => {

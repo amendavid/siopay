@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import * as Sentry from '@sentry/nextjs'
 import { createServerClient } from '@/lib/db/client'
+import { classifyCaptureError } from './capture-outcome'
 import { resolveCaptureStrategy, type ResolvedCapture } from './capture-strategy'
 import type { PaymentGateway } from './gateway'
 import { loadGateway as loadRegisteredGateway } from './gateways'
@@ -37,19 +38,27 @@ export class AttemptNotRecordedError extends Error {
 }
 
 /**
- * The direct capture request failed (nothing proves the phone was asked).
- * Never retried: the attempt stays pending, polling settles it, and the buyer
- * may start a new attempt. Ids only.
+ * The gateway clearly refused the direct capture (4xx): the request was NOT
+ * sent to the phone, so a new attempt can be offered at once. Never retried
+ * automatically; the attempt stays pending and polling settles it. Ids only.
  */
-export class CaptureFailedError extends Error {
-  name = 'CaptureFailedError'
+export class CaptureRejectedError extends Error {
+  name = 'CaptureRejectedError'
   constructor(
     readonly transactionId: string,
     readonly externalId: string,
   ) {
-    super(`Direct capture request failed for attempt ${transactionId} (gateway transaction ${externalId})`)
+    super(`Direct capture refused by the gateway for attempt ${transactionId} (gateway transaction ${externalId})`)
   }
 }
+
+/** Direct capture needs a valid phone number AND a country we know; refused before any gateway call. */
+export class InvalidPhoneError extends Error {
+  name = 'InvalidPhoneError'
+}
+
+const PHONE_NUMBER = /^\+?[0-9]{6,15}$/
+const COUNTRY_CODE = /^[A-Za-z]{2}$/
 
 /** What the buyer chose for a new attempt; no method means the gateway widget. */
 export interface AttemptChoice {
@@ -198,6 +207,10 @@ async function createAttempt(
   if (capture.strategy === 'widget' && !gateway.publicKey) {
     throw new PaymentUnavailableError('The vendor gateway has no public key for the widget')
   }
+  // Direct capture only: phone AND country, checked here before anything is
+  // created at the gateway. The country comes from the buyer and must exist
+  // in our reference data — never deduced from a dialing prefix.
+  const phone = capture.strategy === 'direct' ? await validDirectPhone(db, choice.phone) : choice.phone
 
   // Our id exists before the gateway call and is sent as merchant_reference
   // (a new one per attempt); the row is written only once the gateway
@@ -213,7 +226,7 @@ async function createAttempt(
       description: price.title,
       // Names are not stored on customers, and a phone number cannot be sent
       // without its country — only the e-mail is known for sure here.
-      customer: { email: customer.email, ...(choice.phone ? { phone: choice.phone } : {}) },
+      customer: { email: customer.email, ...(phone ? { phone } : {}) },
     })
     // The token lives in this request only (direct capture below); paymentUrl
     // is dropped. Neither is ever stored, logged or returned.
@@ -262,17 +275,26 @@ async function createAttempt(
     // no prompt is sent for an unrecorded attempt. One call, never retried:
     // a second one would ring the phone again.
     if (!paymentToken || !capture.gatewayMethodCode) {
+      // Nothing can have been sent: same answer as a clear refusal.
       Sentry.captureMessage('Direct capture impossible: no token or gateway method identifier', {
         level: 'error',
         extra: { transactionId, externalId, sessionId: session.id },
       })
-      throw new CaptureFailedError(transactionId, externalId)
+      throw new CaptureRejectedError(transactionId, externalId)
     }
     try {
-      await gateway.captureDirect({ externalId, paymentToken, gatewayMethodCode: capture.gatewayMethodCode, phone: choice.phone })
+      await gateway.captureDirect({ externalId, paymentToken, gatewayMethodCode: capture.gatewayMethodCode, phone })
     } catch (err) {
-      Sentry.captureException(err, { extra: { transactionId, externalId, sessionId: session.id } })
-      throw new CaptureFailedError(transactionId, externalId)
+      const outcome = classifyCaptureError(err)
+      const extra = { transactionId, externalId, sessionId: session.id, outcome }
+      if (outcome === 'rejected') {
+        Sentry.captureException(err, { extra })
+        throw new CaptureRejectedError(transactionId, externalId)
+      }
+      // Uncertain: the prompt may be on the phone. Telling the buyer to check
+      // it (rather than offering a new attempt) avoids a second prompt and a
+      // double payment; polling settles this attempt.
+      Sentry.captureException(err, { level: 'warning', extra })
     }
     return AWAITING_CONFIRMATION
   }
@@ -435,6 +457,17 @@ async function loadPrice(db: Db, paymentLinkId: string): Promise<{ amount: numbe
   const amount = validateAmount(Number(data.base_price_amount ?? data.offers.base_price_amount))
   if (amount instanceof Error) throw new PaymentUnavailableError('The payment link has no valid price')
   return { amount, currency: data.offers.base_price_currency, title: data.title }
+}
+
+async function validDirectPhone(db: Db, phone: AttemptChoice['phone']): Promise<{ number: string; country: string }> {
+  if (!phone) throw new InvalidPhoneError('A phone number and its country are required for a direct capture')
+  if (!PHONE_NUMBER.test(phone.number)) throw new InvalidPhoneError('Malformed phone number')
+  if (!COUNTRY_CODE.test(phone.country)) throw new InvalidPhoneError('Malformed country code')
+  const country = phone.country.toUpperCase()
+  const { data, error } = await db.from('countries').select('code').eq('code', country).maybeSingle()
+  if (error) throw error
+  if (!data) throw new InvalidPhoneError('Country not supported')
+  return { number: phone.number, country }
 }
 
 async function loadCustomer(db: Db, customerId: string): Promise<{ email: string }> {

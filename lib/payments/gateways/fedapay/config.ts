@@ -13,6 +13,10 @@ export const FEDAPAY_API_BASE_URLS = {
 // amounts in different units (see index.ts).
 export const FEDAPAY_SUPPORTED_CURRENCY_DIV = 1
 
+// Upper bound of the direct capture call. Past it, the outcome is uncertain
+// (the prompt may have been sent): never an endless wait, never a retry.
+export const FEDAPAY_CAPTURE_TIMEOUT_MS = 20_000
+
 // FedaPay transaction statuses (docs "Collects management"). `refunded` is
 // deliberately absent: no refund state in V1 (PRD §4) — it surfaces as an
 // UnexpectedGatewayStatusError, never silently mapped.

@@ -477,6 +477,13 @@ describe('captureDirect', () => {
     expect(new Headers(init.headers).get('Authorization')).toBe('Bearer sk_sandbox_abc')
   })
 
+  it('bounds the capture call with a timeout signal (a hung call is an uncertain outcome, never an endless wait)', async () => {
+    const fetchMock = mockFetchOk({})
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
+    await gw.captureDirect(capture)
+    expect((fetchMock.mock.calls[0][1] as RequestInit).signal).toBeInstanceOf(AbortSignal)
+  })
+
   it('omits phone_number when none is given', async () => {
     const fetchMock = mockFetchOk({})
     const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })

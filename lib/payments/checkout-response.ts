@@ -1,6 +1,7 @@
 import * as Sentry from '@sentry/nextjs'
 import {
-  CaptureFailedError,
+  CaptureRejectedError,
+  InvalidPhoneError,
   PaymentUnavailableError,
   SessionClosedError,
   SessionNotFoundError,
@@ -25,8 +26,10 @@ export function paymentErrorResponse(err: unknown): Response {
   if (err instanceof SessionNotFoundError) return Response.json({ error: 'session_not_found' }, { status: 404 })
   if (err instanceof SessionClosedError) return Response.json({ error: 'session_closed' }, { status: 409 })
   if (err instanceof PaymentUnavailableError) return Response.json({ error: 'payment_unavailable' }, { status: 503 })
-  // Already reported to Sentry with its ids where it happened; never retried.
-  if (err instanceof CaptureFailedError) return Response.json({ error: 'capture_failed' }, { status: 502 })
+  if (err instanceof InvalidPhoneError) return Response.json({ error: 'invalid_phone' }, { status: 400 })
+  // Clear refusal: nothing reached the phone, the UI may offer a new attempt
+  // at once. Already reported to Sentry with its ids; never retried.
+  if (err instanceof CaptureRejectedError) return Response.json({ error: 'capture_rejected' }, { status: 422 })
   Sentry.captureException(err)
   return Response.json({ error: 'payment_unavailable' }, { status: 500 })
 }

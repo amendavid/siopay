@@ -7,6 +7,7 @@ import type { DirectCaptureParams, InitiateParams, NormalizedStatus, PaymentGate
 import type { FailureReason, Money } from '@/lib/payments/types'
 import {
   FEDAPAY_API_BASE_URLS,
+  FEDAPAY_CAPTURE_TIMEOUT_MS,
   FEDAPAY_FAILURE_CODES,
   FEDAPAY_STATUS_MAP,
   FEDAPAY_SUPPORTED_CURRENCY_DIV,
@@ -199,6 +200,7 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
       // no retry here or upstream — a second call would ring the phone again.
       await request(`/transactions/${encodeURIComponent(gatewayMethodCode)}`, {
         method: 'POST',
+        signal: AbortSignal.timeout(FEDAPAY_CAPTURE_TIMEOUT_MS),
         body: JSON.stringify({
           token: paymentToken,
           ...(phone ? { phone_number: { number: phone.number, country: phone.country.toLowerCase() } } : {}),

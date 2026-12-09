@@ -11,7 +11,8 @@ import {
   reopenPayment,
   startNewAttempt,
   onWidgetClosed,
-  CaptureFailedError,
+  CaptureRejectedError,
+  InvalidPhoneError,
   PaymentUnavailableError,
   SessionClosedError,
   SessionNotFoundError,
@@ -80,11 +81,18 @@ describe.each(actions)('POST payment/$name — shared answers', ({ route, mock, 
     expect(await res.json()).toEqual({ awaitingConfirmation: true })
   })
 
-  it('direct capture request failed → 502 capture_failed (the UI offers a new attempt; nothing retried)', async () => {
-    mock.mockRejectedValue(new CaptureFailedError('tx-1', '114700955'))
+  it('direct capture clearly refused → 422 capture_rejected (nothing was sent: the UI offers a new attempt at once)', async () => {
+    mock.mockRejectedValue(new CaptureRejectedError('tx-1', '114700955'))
     const res = await route(post(body), ctx())
-    expect(res.status).toBe(502)
-    expect(await res.json()).toEqual({ error: 'capture_failed' })
+    expect(res.status).toBe(422)
+    expect(await res.json()).toEqual({ error: 'capture_rejected' })
+  })
+
+  it('phone or country invalid for a direct capture → 400 invalid_phone', async () => {
+    mock.mockRejectedValue(new InvalidPhoneError('x'))
+    const res = await route(post(body), ctx())
+    expect(res.status).toBe(400)
+    expect(await res.json()).toEqual({ error: 'invalid_phone' })
   })
 
   it('new attempt required → 409 with that code', async () => {
