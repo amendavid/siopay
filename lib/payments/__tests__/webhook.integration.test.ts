@@ -40,6 +40,9 @@ describe.skipIf(SKIP)('handleGatewayWebhook — real DB, simulated gateway', () 
     name: 'fake',
     publicKey: 'pk_test',
     environment: 'sandbox',
+    captureDirect: async () => {
+      throw new Error('direct capture is never called in this test')
+    },
     initiatePayment: async () => {
       throw new Error('never called by the webhook path')
     },

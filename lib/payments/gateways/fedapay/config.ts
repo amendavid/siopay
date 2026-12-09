@@ -30,6 +30,12 @@ export const FEDAPAY_STATUS_MAP: Readonly<Record<string, NormalizedStatus['statu
 // unmapped codes fall back to `unknown` and are reported to Sentry so real
 // codes (e.g. insufficient balance, from the S4 real-money retry test) can be
 // added here.
+//
+// À CONFIRMER EN RÉEL (session de test avec Amen) : cette correspondance est
+// tirée de la doc, elle-même contradictoire (solde insuffisant attribué tantôt
+// à canceled, tantôt à declined). Inchangée tant que les statuts et
+// last_error_code réels d'un solde insuffisant, d'un refus de PIN, d'une
+// demande expirée et d'un numéro invalide n'ont pas été observés.
 export const FEDAPAY_FAILURE_CODES: Readonly<Record<string, FailureReason>> = {
   declined: FailureReason.user_cancelled, // docs: voluntary or accidental interruption by the customer
   expired: FailureReason.operator_timeout,

@@ -298,6 +298,7 @@ describe('getTransactionStatus', () => {
     expect(await gw.getTransactionStatus('123456')).toEqual({
       status: 'succeeded',
       money: { amount: 100, currency: 'XOF' },
+      reportedMethod: 'mtn_open',
     })
     expect(Sentry.captureMessage).not.toHaveBeenCalled()
   })
@@ -311,7 +312,7 @@ describe('getTransactionStatus', () => {
   it('last_error_code is ignored when the status is approved (FedaPay sends API_ERROR on approved payments)', async () => {
     const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: mockFetchOk(approvedWithFees()) })
     const result = await gw.getTransactionStatus('123456')
-    expect(result).toEqual({ status: 'succeeded', money: { amount: 100, currency: 'XOF' } })
+    expect(result).toEqual({ status: 'succeeded', money: { amount: 100, currency: 'XOF' }, reportedMethod: 'mtn_open' })
     expect(result).not.toHaveProperty('failureReason')
     expect(Sentry.captureMessage).not.toHaveBeenCalled()
     expect(Sentry.captureException).not.toHaveBeenCalled()
@@ -453,6 +454,77 @@ describe('initiatePayment', () => {
       expect(text).not.toContain('tok_LEAK')
       expect(text).not.toContain("n'est pas disponible")
     }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// captureDirect — request shape from the docs ("send payment"); simulated
+// fetch only: a real call would ring a phone.
+// ---------------------------------------------------------------------------
+describe('captureDirect', () => {
+  const capture = { externalId: '123456', paymentToken: 'tok_SECRET_capture', gatewayMethodCode: 'mtn_open' }
+
+  it('POSTs /transactions/{mode} with the token, and the phone with a lowercase country', async () => {
+    const fetchMock = mockFetchOk({ message: 'ok' })
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
+
+    await gw.captureDirect({ ...capture, phone: { number: '+22966000001', country: 'BJ' } })
+
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    expect(url).toBe('https://sandbox-api.fedapay.com/v1/transactions/mtn_open')
+    expect(init.method).toBe('POST')
+    expect(JSON.parse(init.body as string)).toEqual({ token: 'tok_SECRET_capture', phone_number: { number: '+22966000001', country: 'bj' } })
+    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer sk_sandbox_abc')
+  })
+
+  it('omits phone_number when none is given', async () => {
+    const fetchMock = mockFetchOk({})
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
+    await gw.captureDirect(capture)
+    expect(JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string)).toEqual({ token: 'tok_SECRET_capture' })
+  })
+
+  it('encodes the mode in the path (never raw string interpolation)', async () => {
+    const fetchMock = mockFetchOk({})
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
+    await gw.captureDirect({ ...capture, gatewayMethodCode: '../payouts' })
+    expect(fetchMock.mock.calls[0][0]).toBe('https://sandbox-api.fedapay.com/v1/transactions/..%2Fpayouts')
+  })
+
+  it('HTTP error → throws once, never retried; the error carries neither the token, the key nor the body', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({ message: 'x', token: 'tok_SECRET_capture', errors: { phone_number: ['invalide'] } }), { status: 422 }),
+    )
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
+
+    const err = (await gw.captureDirect(capture).catch((e: Error) => e)) as FedaPayApiError
+
+    expect(err).toBeInstanceOf(FedaPayApiError)
+    expect(err.errorFields).toEqual(['phone_number'])
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const text = `${err.message} ${JSON.stringify(err)}`
+    for (const leaked of ['tok_SECRET_capture', 'sk_sandbox_abc', 'invalide']) expect(text).not.toContain(leaked)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Method reported by FedaPay on the GET (`mode`) — raw, never validated here
+// ---------------------------------------------------------------------------
+describe('reported payment method', () => {
+  function withMode(mode: string | null, status = 'approved') {
+    const body = fedapayResponse({ status })
+    ;(body['v1/transaction'] as Record<string, unknown>).mode = mode
+    return body
+  }
+
+  it('passes the raw mode through as reportedMethod', async () => {
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: mockFetchOk(withMode('moov')) })
+    expect(await gw.getTransactionStatus('123456')).toEqual({ status: 'succeeded', money: { amount: 100, currency: 'XOF' }, reportedMethod: 'moov' })
+  })
+
+  it('no mode reported → no reportedMethod', async () => {
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: mockFetchOk(withMode(null, 'pending')) })
+    expect(await gw.getTransactionStatus('123456')).toEqual({ status: 'processing', money: { amount: 100, currency: 'XOF' } })
   })
 })
 

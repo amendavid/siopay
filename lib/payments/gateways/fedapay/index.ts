@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { createServerClient } from '@/lib/db/client'
 import { decryptJson, fromBytea } from '@/lib/crypto/encrypt'
 import { findTransactionByExternalId } from '@/lib/payments/idempotence'
-import type { InitiateParams, NormalizedStatus, PaymentGateway, PaymentInitResult } from '@/lib/payments/gateway'
+import type { DirectCaptureParams, InitiateParams, NormalizedStatus, PaymentGateway, PaymentInitResult } from '@/lib/payments/gateway'
 import type { FailureReason, Money } from '@/lib/payments/types'
 import {
   FEDAPAY_API_BASE_URLS,
@@ -64,6 +64,8 @@ const FedaPayTransactionSchema = z.object({
   merchant_reference: z.string().nullable(),
   payment_token: z.string().nullable(),
   payment_url: z.string().nullable(),
+  // Method the buyer actually used, as FedaPay names it (e.g. mtn_open).
+  mode: z.string().nullable().optional(),
 })
 
 const TransactionEnvelopeSchema = z.object({ 'v1/transaction': FedaPayTransactionSchema })
@@ -73,6 +75,10 @@ const TransactionWithCurrencyEnvelopeSchema = z.object({
     currency: z.object({ iso: z.string(), div: z.number() }),
   }),
 })
+
+function reported(mode: string | null | undefined): { reportedMethod?: string } {
+  return mode ? { reportedMethod: mode } : {}
+}
 
 // ---------------------------------------------------------------------------
 // Mapping
@@ -187,6 +193,19 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
       }
     },
 
+    async captureDirect({ paymentToken, gatewayMethodCode, phone }: DirectCaptureParams): Promise<void> {
+      // Docs "send payment": POST /transactions/{mode} with the creation token.
+      // Errors keep field names only (request()), so the token never leaks;
+      // no retry here or upstream — a second call would ring the phone again.
+      await request(`/transactions/${encodeURIComponent(gatewayMethodCode)}`, {
+        method: 'POST',
+        body: JSON.stringify({
+          token: paymentToken,
+          ...(phone ? { phone_number: { number: phone.number, country: phone.country.toLowerCase() } } : {}),
+        }),
+      })
+    },
+
     async getTransactionStatus(externalId: string): Promise<NormalizedStatus | null> {
       // Expected amount, scoped to this credential. Unknown → no outbound call.
       const local = await findTransactionByExternalId(externalId, credentialId)
@@ -237,9 +256,9 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
       // last_error_code is read only on failure: FedaPay leaves "API_ERROR" on
       // approved transactions (seen live, 8 Dec 2026).
       if (status === 'failed') {
-        return { status, money, failureReason: normalizeFedaPayFailureReason(tx.last_error_code ?? tx.status) }
+        return { status, money, failureReason: normalizeFedaPayFailureReason(tx.last_error_code ?? tx.status), ...reported(tx.mode) }
       }
-      return { status, money }
+      return { status, money, ...reported(tx.mode) }
     },
 
     normalizeFailureReason: normalizeFedaPayFailureReason,

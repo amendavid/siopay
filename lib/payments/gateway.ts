@@ -34,10 +34,23 @@ export interface PaymentInitResult {
   paymentToken: string | null
 }
 
+/**
+ * `reportedMethod`: the payment method identifier the gateway reports, raw
+ * (FedaPay: `mode`). Informational only — never used to validate a payment.
+ */
 export type NormalizedStatus =
-  | { status: 'processing'; money: Money }
-  | { status: 'succeeded'; money: Money }
-  | { status: 'failed'; money: Money; failureReason: FailureReason }
+  | { status: 'processing'; money: Money; reportedMethod?: string }
+  | { status: 'succeeded'; money: Money; reportedMethod?: string }
+  | { status: 'failed'; money: Money; failureReason: FailureReason; reportedMethod?: string }
+
+export interface DirectCaptureParams {
+  externalId: string
+  /** From initiatePayment, in memory within the same request — never stored. */
+  paymentToken: string
+  /** The method's identifier at the gateway (gateway_methods.gateway_method_code). */
+  gatewayMethodCode: string
+  phone?: { number: string; country: string }
+}
 
 export interface PaymentGateway {
   /** Registry key, matches gateways.code and the [gateway] URL segment. */
@@ -47,6 +60,11 @@ export interface PaymentGateway {
   /** Environment of the vendor's credentials; the browser widget must use the same one. */
   readonly environment: 'live' | 'sandbox'
   initiatePayment(params: InitiateParams): Promise<PaymentInitResult>
+  /**
+   * Direct capture: asks the buyer's phone to confirm the payment. Sends a
+   * real prompt — called once per attempt, never retried, never on reopen.
+   */
+  captureDirect(params: DirectCaptureParams): Promise<void>
   /**
    * Authenticated status lookup — the same call serves webhook and polling.
    * Returns null when no trustworthy status can be produced (unknown reference,
