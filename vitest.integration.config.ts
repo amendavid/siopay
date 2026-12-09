@@ -6,6 +6,8 @@ export default defineConfig({
     environment: 'node',
     include: ['**/*.integration.test.ts'],
     testTimeout: 30_000,
+    // Refuses production or an unknown target before any test file runs.
+    setupFiles: ['./test/integration-setup.ts'],
   },
   resolve: {
     alias: {
