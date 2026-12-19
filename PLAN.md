@@ -7,6 +7,19 @@
 
 ---
 
+## Décisions transverses (déc. 2026)
+
+Résumé ; le détail et les règles d'application sont dans `AGENTS.md` (« Paiements : règles prouvées », « Stratégie de capture », « Base de données (Supabase) »).
+
+- **Une session porte plusieurs tentatives** ; une nouvelle tentative n'est jamais bloquée, même si une précédente est en attente ; rouvrir ≠ réessayer ; le double paiement est **détecté et signalé, jamais empêché** (décisions d'Amen des 8 et 9 déc.).
+- **Le webhook est un signal**, jamais une source de vérité : le statut vient toujours du GET authentifié (décision d'Amen du 20 sept., réaffirmée en déc.).
+- **Méthode payée différente de la méthode initiée** : paiement validé par le GET authentifié (montant et devise contrôlés) ; la méthode rapportée par la passerelle est seulement affichée, jamais utilisée pour valider (décision d'Amen du 9 déc.).
+- **Désactiver une méthode dans SioPay ne bloque que la capture directe** ; le widget propose ce que la passerelle affiche (décision d'Amen du 9 déc.).
+- **Aucun frais calculé ni affiché par SioPay** : les frais acheteur sont ceux que la passerelle affiche elle-même (décision d'Amen du 8 déc.).
+- **Tests d'intégration et migrations via les branches Supabase**, jamais sur la production (décision d'Amen du 9 déc.).
+
+---
+
 ## CHECKPOINT 1 — Noyau monétaire
 
 ### S1 — Fondations · repère 7 sept
@@ -115,7 +128,7 @@ lib/crypto/encrypt.ts          ← chiffrement/déchiffrement credentials
 
 1. **Framework de test** — installer Vitest + `@vitest/coverage-v8`. Config dans `vitest.config.ts`. Ajouter `"test": "vitest"` dans `package.json`. CI GitHub Actions : `.github/workflows/ci.yml` qui lance `npm test` sur chaque push.
 
-2. **Types & contrats** — `lib/payments/types.ts` : enum `TransactionStatus` (pending, processing, succeeded, failed, abandoned, refunded), enum `FailureReason`, type `PaymentWebhookPayload`. Ces types sont le contrat de l'interface gateway — écrire les tests dessus avant le code.
+2. **Types & contrats** — `lib/payments/types.ts` : enum `TransactionStatus` (pending, processing, succeeded, failed, abandoned, refunded) *(remplacé le 20 sept : le code livré en S3 a `pending, processing, succeeded, failed, expired` — ni `abandoned` ni `refunded`, voir point 3)*, enum `FailureReason`, type `PaymentWebhookPayload`. Ces types sont le contrat de l'interface gateway — écrire les tests dessus avant le code.
 
 3. **Deux machines à états** — `lib/payments/session-state-machine.ts` et `lib/payments/transaction-state-machine.ts` :
    - `checkout_sessions.status` : `ouverte` → `reussie` / `abandonnee` / `expiree`, avec réouverture `expiree`/`abandonnee` → `reussie` uniquement si une transaction `succeeded` arrive en retard
@@ -137,16 +150,16 @@ lib/crypto/encrypt.ts          ← chiffrement/déchiffrement credentials
    - Vérifier que `currency` est une devise connue (depuis la config, jamais une constante inline)
    - Champ inattendu ou mal typé → loguer et rejeter, jamais absorber silencieusement
 
-7. **Route webhook** — `app/api/webhooks/[gateway]/route.ts` (placeholder) : orchestre vérification de signature *(abandonné le 20 sept : le webhook est un signal, voir PRD « Fiabilité du noyau de paiement »)* → idempotence → machine à états → insertion en base → **émission des events `payment_succeeded`/`payment_failed`** (via `logEvent`, point 8) avec `transaction_id` systématiquement renseigné. Le code du gateway est délégué à S4.
+7. **Route webhook** — `app/api/webhooks/[gateway]/route.ts` (placeholder) : orchestre vérification de signature *(abandonné le 20 sept : le webhook est un signal, voir PRD « Fiabilité du noyau de paiement »)* → idempotence → machine à états → insertion en base *(remplacé le 8 déc : la ligne de transaction est insérée à l'initiation, avec les deux identifiants ; le webhook ne crée jamais de ligne, il met à jour une référence connue — `AGENTS.md`, « Ordre d'initiation »)* → **émission des events `payment_succeeded`/`payment_failed`** (via `logEvent`, point 8) avec `transaction_id` systématiquement renseigné. Le code du gateway est délégué à S4.
 
 8. **Registre de types d'événements** — `lib/analytics/events.ts` : union TypeScript `EventType` (`checkout_started`, `checkout_step_completed`, `payment_attempted`, `payment_succeeded`, `payment_failed` pour l'instant — **pas `page_view`**, retiré de `events` lors de la relecture d'ensemble, le trafic de page vit dans `daily_visit_counts`/`visit_dedup` — liste appelée à grossir au fil du plan, jamais un `check` en base, voir `docs/schema-design-notes.md`). Fonction `logEvent(type: EventType, ...)` comme point d'entrée unique pour écrire dans `events` — premier type écrit en dur dans le code (`payment_succeeded`/`payment_failed`, point 7), donc le registre se construit ici plutôt que d'être différé : tout code ultérieur qui logue un événement (S7 checkout, S8 page de vente, S9 livraison, S13 webhooks sortants, S15 automatisations) passe par cette union, jamais une chaîne libre.
 
 **Modules concernés :**
 ```
 lib/payments/types.ts
-lib/payments/state-machine.ts
+lib/payments/state-machine.ts             ← (remplacé le 20 sept : session-state-machine.ts + transaction-state-machine.ts)
 lib/payments/idempotence.ts
-lib/payments/webhook-verification.ts
+lib/payments/webhook-verification.ts      ← (remplacé le 20 sept : verify-transaction.ts, pas de vérification de signature)
 lib/payments/validation.ts
 lib/analytics/events.ts
 app/api/webhooks/[gateway]/route.ts
@@ -156,7 +169,7 @@ vitest.config.ts
 
 **Critères de validation :**
 - [x] Vitest installé, CI GitHub Actions en place, `npm test` passe sur chaque push
-- [x] Machine à états : transitions valides `pending → processing → succeeded / failed / abandoned / refunded`
+- [x] Machine à états : transitions valides `pending → processing → succeeded / failed / abandoned / refunded` *(remplacé le 20 sept : `succeeded / failed / expired`, cf. point 3 et le critère « aucune transition vers un statut de remboursement » ci-dessous)*
 - [x] Transitions invalides rejetées avec erreur typée
 - [x] Idempotence par `external_id` : même payload webhook envoyé 3× = une seule transaction
 - [x] Désordre géré : webhook `succeeded` reçu avant `processing` traité correctement
@@ -170,9 +183,9 @@ vitest.config.ts
 - [x] `logEvent` typé (`EventType`) en place, réutilisable par les semaines suivantes
 - [ ] **Test automatisé dédié** : tout event `payment_succeeded` ou `payment_failed` créé par la route webhook porte un `transaction_id` non nul — cette table alimente directement la timeline client (PRD §13, différenciateur principal), un événement de paiement sans tentative associée casserait la reconstruction de la timeline silencieusement
 - [ ] Tests automatisés couvrant tous ces cas, passant en CI
-- [x] Test d'intégration `upsertTransaction` concurrent (3× `Promise.all`) — volontairement hors CI : requiert un accès réseau à la base distante et un cleanup transactionnel ; même statut que les tests en argent réel de S4. À lancer manuellement via `npm run test:integration` avant chaque merge touchant `idempotence.ts`.
+- [x] Test d'intégration `upsertTransaction` concurrent (3× `Promise.all`) — volontairement hors CI : requiert un accès réseau à la base distante et un cleanup transactionnel ; même statut que les tests en argent réel de S4. À lancer manuellement via `npm run test:integration` avant chaque merge touchant `idempotence.ts`. *(remplacé le 9 déc : plus aucun test d'intégration sur la base de production ; ils tournent sur la branche Supabase de la PR, job CI `integration`, et refusent de démarrer contre la production — décision d'Amen, `AGENTS.md` « Environnements »)*
 
-> **Note :** la décision de garder ce test hors CI sera reconsidérée si un projet Supabase de staging séparé est mis en place — pas prévu dans le plan actuel, juste une piste à retenir.
+> **Note :** la décision de garder ce test hors CI sera reconsidérée si un projet Supabase de staging séparé est mis en place — pas prévu dans le plan actuel, juste une piste à retenir. *(remplacé le 9 déc : décision d'Amen — branches Supabase, une branche de prévisualisation par PR, au lieu d'un projet de staging)*
 
 ---
 
@@ -184,62 +197,64 @@ vitest.config.ts
 
 **Ordre de réalisation :**
 
-1. **Interface PaymentGateway** — `lib/payments/gateway.ts` :
-   ```ts
-   interface PaymentGateway {
-     name: string
-     initiatePayment(params: InitiateParams): Promise<PaymentInitResult>
-     verifyWebhookSignature(payload: string, sig: string, secret: string): boolean // (abandonné le 20 sept : le webhook est un signal, voir PRD « Fiabilité du noyau de paiement »)
-     parseWebhookPayload(raw: unknown): NormalizedWebhookPayload
-     normalizeFailureReason(rawCode: string): FailureReason
-   }
-   ```
-   Le code métier n'importe jamais une implémentation directement — il reçoit l'interface.
+1. **Interface PaymentGateway** — la source de vérité est `lib/payments/gateway.ts` (le contrat n'est pas recopié ici, pour ne jamais diverger du code). Le code métier n'importe jamais une implémentation directement : il reçoit l'interface. Pas de vérification de signature de webhook (abandonnée le 20 sept).
 
-2. **Chiffrement des credentials** — `lib/crypto/encrypt.ts` : chiffrement au niveau applicatif avec `libsodium-wrappers`, clé de chiffrement en variable d'environnement serveur (`ENCRYPTION_KEY`), jamais en base ni versionnée. Un secret dont la forme varie selon le fournisseur (clé API simple, couple public/privé...) se stocke comme un JSON structuré multi-clés, chiffré comme un bloc unique (`bytea`) — jamais des colonnes en clair par type de clé. Documenter l'algorithme réel utilisé par `libsodium-wrappers` (AES-256-GCM si configuré explicitement ainsi, sinon XSalsa20-Poly1305 par défaut) — ne pas supposer, vérifier et écrire ce qui est réellement implémenté. Ce module est réutilisé tel quel en S9 pour la table `integrations`, sans modification.
+2. **Chiffrement des credentials** — `lib/crypto/encrypt.ts` : chiffrement au niveau applicatif avec `libsodium-wrappers`, clé de chiffrement en variable d'environnement serveur (`ENCRYPTION_KEY`), jamais en base ni versionnée. Un secret dont la forme varie selon le fournisseur (clé API simple, couple public/privé...) se stocke comme un JSON structuré multi-clés, chiffré comme un bloc unique (`bytea`) — jamais des colonnes en clair par type de clé. Ce module est réutilisé tel quel en S9 pour la table `integrations`, sans modification.
 
-3. **Implémentation FedaPay** — `lib/payments/gateways/fedapay/index.ts` :
+3. **Implémentation FedaPay** — `lib/payments/gateways/fedapay/` :
    - Implémenter l'interface complète
    - Adapter les codes de statut et d'erreur vers le vocabulaire interne
    - Les credentials sont lus depuis les `gateway_credentials` chiffrées, jamais depuis les variables d'environnement directement
+   - Ordre d'initiation, règles du widget et de la capture directe : `AGENTS.md`, « Paiements : règles prouvées »
 
-4. **Polling minimal** — `lib/payments/polling.ts` : sans Inngest (qui n'arrive qu'en S9-S10), un mécanisme simple qui réinterroge le statut à intervalles espacés, un nombre de tentatives borné, et laisse `payment_status = expired` si aucune réponse définitive à la fin. Sera remplacé par une fonction Inngest en S9-S10 — pas une nouvelle conception à ce moment-là, juste un changement d'exécution.
+4. **Stratégie de capture** (décision d'Amen du 9 déc.) — `direct` / `widget` / `redirect` par couple (passerelle, méthode), en trois couches : capacités par migration, politique admin modifiable à chaud et journalisée, préférence vendeur (prévue, vide en V1). Une seule fonction décide (`resolveCaptureStrategy`) et la stratégie est figée sur chaque transaction à sa création. Détail : `AGENTS.md`, « Stratégie de capture ».
 
-5. **Registre des gateways** — `lib/payments/gateways/index.ts` : map `{ [name]: GatewayImpl }` pour que le webhook handler résolve la bonne implémentation depuis le paramètre d'URL `[gateway]`.
+5. **Polling autonome** — `lib/payments/polling.ts` + `POST /api/cron/poll-payments`, déclenché par pg_cron + pg_net (Supabase) une fois par minute. Cadence tenue en base (`transactions.next_poll_at`, `poll_count`), pas en mémoire : N = 7 vérifications à ~1, 2, 3, 5, 10, 15 et 30 min après la création, puis `pending`/`processing` → `expired`. **Activé à la fusion de S4 dans `main`**, pas avant. Inngest le remplacera en S10 en appelant les mêmes fonctions — un changement d'exécution, pas une nouvelle conception.
 
-6. **Widget inline** — intégration dans un placeholder de checkout (le checkout complet vient en S7). Pour l'instant, une page de test suffisante pour déclencher un vrai paiement.
+6. **Registre des gateways** — `lib/payments/gateways/index.ts` : map `{ [name]: GatewayImpl }` pour que le webhook handler résolve la bonne implémentation depuis le paramètre d'URL `[gateway]`.
 
-7. **Flag `is_test`** — booléen sur `transactions`. Les transactions avec `is_test = true` sont exclues de toutes les stats et agrégations.
+7. **Page de test** — `app/test-checkout` (le checkout complet vient en S7), désactivée sauf `ENABLE_TEST_CHECKOUT=1` et jamais en production : identité (e-mail, téléphone, pays), puis capture directe pour les méthodes que `resolveCaptureStrategy` met en direct, widget FedaPay sinon. Suffisante pour déclencher un vrai paiement.
 
-8. **Test en argent réel** — déclencher un paiement de faible montant, vérifier l'enregistrement en base, provoquer un échec et vérifier la `failure_reason`.
+8. **Flag `is_test`** — porté par `checkout_sessions` (migration 0017), pas par `transactions` : une transaction est de test parce que sa session l'est, elle en hérite via `session_id`. Les sessions avec `is_test = true` et leurs transactions sont exclues de toutes les stats et agrégations.
 
-9. **Vérification Sentry** — contrôler dans le dashboard Sentry qu'aucune donnée sensible n'est loggée.
+9. **Test en argent réel** — déclencher un paiement de faible montant, vérifier l'enregistrement en base, provoquer un échec et vérifier la `failure_reason`.
 
-10. **Rate limiting basique** — `lib/rate-limit.ts` : compteur en mémoire par IP, appliqué dans `middleware.ts` sur les routes `/api/webhooks/*` et `/c/[slug]`. Pas de dépendance externe — un `Map` avec TTL côté serveur suffit pour cette protection initiale. En S17, ce module sera remplacé par `@upstash/ratelimit` pour une protection généralisée et persistante.
+10. **Vérification Sentry** — contrôler dans le dashboard Sentry qu'aucune donnée sensible n'est loggée.
+
+11. **Rate limiting basique** — `lib/rate-limit.ts` : compteur en mémoire par IP, appliqué sur `/api/webhooks/*`, les routes de paiement du checkout et `/c/[slug]`. Pas de dépendance externe — un `Map` avec TTL côté serveur suffit pour cette protection initiale. En S17, ce module sera remplacé par `@upstash/ratelimit` pour une protection généralisée et persistante.
 
 **Modules concernés :**
 ```
-lib/payments/gateway.ts                    ← interface
-lib/crypto/encrypt.ts                      ← chiffrement/déchiffrement credentials (nouveau, déplacé depuis S2)
-lib/payments/gateways/fedapay/index.ts     ← implémentation FedaPay
-lib/payments/gateways/index.ts             ← registre
-app/api/webhooks/[gateway]/route.ts        ← complété avec FedaPay
-app/test-checkout/page.tsx                 ← page de test temporaire (supprimée en S7)
-lib/rate-limit.ts                          ← rate limiting basique (remplacé en S17)
-middleware.ts                              ← enrichi avec rate limiting
+lib/payments/gateway.ts                         ← interface (source de vérité)
+lib/crypto/encrypt.ts                           ← chiffrement/déchiffrement credentials
+lib/payments/gateways/fedapay/                  ← implémentation FedaPay
+lib/payments/gateways/index.ts                  ← registre
+lib/payments/checkout-payment.ts                ← initiation, réouverture, nouvelle tentative, capture directe
+lib/payments/capture-strategy.ts                ← resolveCaptureStrategy
+lib/payments/capture-outcome.ts                 ← classifyCaptureError
+lib/payments/polling.ts                         ← polling autonome
+app/api/checkout/[sessionId]/payment/           ← attempts, reopen, closed
+app/api/cron/poll-payments/route.ts             ← déclenché par pg_cron
+app/api/webhooks/[gateway]/route.ts             ← complété avec FedaPay
+app/test-checkout/                              ← page de test temporaire (supprimée en S7)
+lib/rate-limit.ts                               ← rate limiting basique (remplacé en S17)
 ```
 
 **Critères de validation :**
-- [ ] Interface `PaymentGateway` abstraite, conçue pour N fournisseurs
-- [ ] FedaPay implémentant cette interface
-- [ ] Widget inline intégré + webhook en filet de sécurité
-- [ ] `lib/crypto/encrypt.ts` écrit et testé, algorithme réel documenté ; `gateway_credentials.credentials_encrypted` lue exclusivement via ce module, jamais depuis une variable d'environnement en dur
-- [ ] **Un vrai paiement de 100 FCFA effectué et enregistré correctement**, avec sa checkout_session liée (status: reussie, closed_at posé)
-- [ ] **Un scénario de retry réel testé** : premier essai échoué (solde insuffisant, volontaire), la session reste `ouverte`, un deuxième essai dans la MÊME session réussit — la session passe alors à `reussie`. Deux transactions liées à une seule session, jamais deux sessions distinctes pour un même parcours d'achat non abandonné.
-- [ ] Flag `is_test` fonctionnel, transactions de test exclues des stats
-- [ ] Un échec réel provoqué et correctement enregistré avec sa `failure_reason`
-- [ ] Polling minimal fonctionnel : une transaction sans webhook reçu finit par passer à `expired` après le nombre de tentatives prévu
-- [ ] Aucune donnée sensible en clair dans les logs Sentry
+- [ ] Abstraction `PaymentGateway` écrite (conçue pour 2+ fournisseurs)
+- [ ] FedaPay implémente cette interface
+- [x] `lib/crypto/encrypt.ts` écrit et testé ; credentials lus exclusivement via ce module (prouvé le 8 déc. : 14 tests, recherche brute)
+- [x] Politique de capture par (passerelle, méthode) : direct / widget / redirect (9 déc. : migrations 0034-0037, tests d'intégration)
+- [x] Mode de capture pilotable sans code : capacités par migration, politique admin à chaud et journalisée, bornée par les capacités, stratégie figée sur chaque transaction ; préférence vendeur prévue, vide en V1 (9 déc.)
+- [ ] Ordre d'initiation : id en mémoire → appel passerelle (montant de notre base, `merchant_reference` = notre id) → ligne avec les deux identifiants ; crash testé et alerté
+- [ ] Capture directe prouvée par un paiement réel de 100 FCFA sur MTN Bénin
+- [ ] Widget ouvert sur la transaction créée côté serveur (`transaction.id` seul, jamais `amount`), confirmé par GET authentifié
+- [ ] Un vrai paiement de 100 FCFA enregistré, session `reussie` et `closed_at` posé
+- [ ] Retry réel : échec volontaire (solde insuffisant) puis réussite dans la MÊME session, deux transactions pour une session
+- [ ] Polling minimal en place (actif après fusion)
+- [ ] Flag `is_test` fonctionnel, sessions de test exclues des stats
+- [ ] Échec réel provoqué, avec `failure_reason` normalisé
+- [ ] Aucune donnée sensible dans les logs (contrôle final dans Sentry)
 - [ ] Rate limiting basique actif sur `/api/webhooks/*` et `/c/[slug]`
 
 ---
@@ -248,36 +263,47 @@ middleware.ts                              ← enrichi avec rate limiting
 
 **Objectif de la semaine :** le noyau est agnostique passerelle, deux implémentations prouvées.
 
-**Passerelle : PayDunya.** Le compte marchand est ouvert.
+**Passerelle : FeexPay.** PayDunya est abandonné pour la V1 (décision d'Amen du 8 déc. : instabilité, coupure d'API sans préavis, liste blanche d'IP incompatible avec un hébergement à IP dynamique).
 
 **Ordre de réalisation :**
 
-1. **Implémentation PayDunya** — `lib/payments/gateways/paydunya/index.ts` : même interface, zéro modification du noyau. Si une modification du noyau est tentée pour accueillir PayDunya, c'est un signal d'alarme.
+1. **Qualification de FeexPay, AVANT toute ligne de code** (contre l'API réelle, aucune hypothèse de documentation) :
+   - appels API acceptés depuis un serveur sans IP fixe ;
+   - GET authentifié du statut d'une transaction ;
+   - clés limitées à l'encaissement (aucun droit de débit ni de remboursement) ;
+   - référence marchande fournie par nous et retrouvable ;
+   - capacités de capture de chaque méthode documentées (`direct` / `widget` / `redirect`), pour les inscrire par migration ;
+   - support qui répond à une question technique concrète.
 
-2. **Normalisation unifiée des `failure_reason`** — `lib/payments/failure-reasons.ts` : chaque gateway expose une table de mapping `{ [rawCode]: FailureReason }`. La normalisation est testée indépendamment.
+   **Si la qualification échoue** (décision d'Amen du 19 déc.) : V1 avec FedaPay seule, et abstraction prouvée par une passerelle factice de contrat (implémentation de test de `PaymentGateway`, exercée par les mêmes tests que FedaPay).
 
-3. **Mapping des statuts** — vérifier que les statuts renvoyés par les deux gateways se mapent tous vers `pending | processing | succeeded | failed`. Documenter les codes bruts dans un commentaire dans chaque implémentation.
+2. **Implémentation FeexPay** — `lib/payments/gateways/feexpay/` : même interface, zéro modification du noyau. Si une modification du noyau est tentée pour accueillir FeexPay, c'est un signal d'alarme.
 
-4. **Fixtures de test** — capturer des payloads réels (succès + chaque type d'échec) pour FedaPay et PayDunya et les stocker dans `tests/fixtures/fedapay/` et `tests/fixtures/paydunya/`. Ces fixtures alimentent les tests sans rejouer de vrais paiements.
+3. **Normalisation unifiée des `failure_reason`** — `lib/payments/failure-reasons.ts` : chaque gateway expose une table de mapping `{ [rawCode]: FailureReason }`. La normalisation est testée indépendamment.
 
-5. **Tests CI** — tests des deux adapters avec fixtures, tests du mapping `failure_reason` sur les deux gateways, passant en CI.
+4. **Mapping des statuts** — vérifier que les statuts renvoyés par les deux gateways se mappent tous vers `pending | processing | succeeded | failed | expired`. Documenter les codes bruts dans un commentaire dans chaque implémentation.
+
+5. **Fixtures de test** — capturer des réponses réelles (succès + chaque type d'échec) pour FedaPay et FeexPay et les stocker dans `tests/fixtures/fedapay/` et `tests/fixtures/feexpay/`. Ces fixtures alimentent les tests sans rejouer de vrais paiements.
+
+6. **Tests CI** — tests des deux adapters avec fixtures, tests du mapping `failure_reason` sur les deux gateways, passant en CI.
 
 **Modules concernés :**
 ```
-lib/payments/gateways/paydunya/index.ts
+lib/payments/gateways/feexpay/
 lib/payments/failure-reasons.ts
 tests/fixtures/fedapay/
-tests/fixtures/paydunya/
+tests/fixtures/feexpay/
 ```
 
 **Critères de validation :**
-- [ ] PayDunya implémentant `PaymentGateway` sans modifier le noyau
-- [ ] Un paiement réel testé sur PayDunya
+- [ ] **Qualification de FeexPay réussie avant tout code** : serveur sans IP fixe accepté, GET authentifié du statut, clés limitées à l'encaissement, référence marchande fournie par nous, capacités de capture de chaque méthode documentées, support qui répond à une question technique concrète — sinon, levier ci-dessus (FedaPay seule + passerelle factice de contrat)
+- [ ] FeexPay implémentant `PaymentGateway` sans modifier le noyau
+- [ ] Un paiement réel testé sur FeexPay
 - [ ] Mapping des statuts unifié entre les deux gateways
 - [ ] `failure_reason` normalisé sur les deux : `insufficient_balance`, `operator_timeout`, `user_cancelled`, `invalid_number`, `unknown`
 - [ ] Le code métier ne sait pas quelle passerelle est utilisée
 - [ ] Tests des deux intégrations passant en CI avec fixtures réelles
-- [ ] **Canal MTN Cameroun (XAF) vérifié contre la vraie API PayDunya** *(à discuter en début de S5, pas avant)* : même vérification que les canaux XOF déjà prévus (diviseur de devise, forme du payload, fiabilité du canal). Sert à décider si le Cameroun entre dans le scope V1 via PayDunya seul (MTN uniquement, sans Orange Money) ou reste hors scope tant qu'une couverture complète n'est pas disponible. Le garde-fou `div ≠ 1` posé en S4 côté FedaPay devra avoir son équivalent côté PayDunya.
+- [ ] **Couverture XAF (Congo Brazzaville, Cameroun…) évaluée comme critère de choix de la passerelle**, sans engagement de scope V1 (décision d'Amen du 19 déc.)
 
 ---
 
@@ -351,7 +377,7 @@ lib/deliveries/file.ts
 3. **Étapes du checkout (4 étapes) :**
    - Étape 1 — Résumé : titre, description, montant avec devise, mention paiement direct au vendeur
    - Étape 2 — Identité acheteur : téléphone (obligatoire), email (conditionnel selon livraison), résolution `customer_id`
-   - Étape 3 — Paiement : widget gateway inline ou redirection
+   - Étape 3 — Paiement : capture directe, widget de la passerelle ou redirection, selon `resolveCaptureStrategy` (décision d'Amen du 9 déc.)
    - Étape 4 — Confirmation : statut du paiement, prochaine étape
 
 4. **Tracking événements** — `checkout_started` à l'étape 1 ; `checkout_step_completed` avec numéro d'étape à chaque progression.
@@ -379,6 +405,7 @@ components/checkout/
 - [ ] `checkout_started` et `checkout_step_completed` loggés correctement
 - [ ] Abandon détecté et enregistré avec l'étape d'abandon
 - [ ] Testé sur mobile bas de gamme, connexion lente
+- [ ] Message sur le checkout indiquant que le montant débité peut différer du prix affiché (frais de passerelle) ; aucun calcul ni affichage de pourcentage (décision d'Amen du 8 déc.)
 
 ---
 
@@ -591,7 +618,7 @@ components/analytics/
 
 1. **Configuration dans le dashboard** — `app/(dashboard)/settings/webhooks/page.tsx` : URL de destination, génération d'un secret HMAC. Secret affiché une seule fois, stocké hashé.
 
-2. **Constructeur de payload** — `lib/webhooks/outgoing.ts` : payload normalisé pour `payment_succeeded`, `payment_failed`, `refund_issued`. Signature HMAC-SHA256 dans le header `X-SioPay-Signature`. Aucune donnée sensible dans le payload.
+2. **Constructeur de payload** — `lib/webhooks/outgoing.ts` : payload normalisé pour `payment_succeeded`, `payment_failed`. Signature HMAC-SHA256 dans le header `X-SioPay-Signature`. Aucune donnée sensible dans le payload.
 
 3. **Fonction Inngest de livraison** — `inngest/functions/webhook-delivery.ts` : `step.run` pour l'envoi HTTP, retry avec backoff sur 5xx/timeout, abandon après N tentatives.
 
