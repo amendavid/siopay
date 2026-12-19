@@ -2,8 +2,10 @@ import type { Metadata } from 'next'
 import { notFound } from 'next/navigation'
 import { IdentityForm } from '@/components/test-checkout/IdentityForm'
 import { PaymentStep } from '@/components/test-checkout/PaymentStep'
+import { GatewayKeysForm } from '@/components/test-checkout/GatewayKeysForm'
 import { isTestCheckoutEnabled, listCountries, loadTestCheckout } from '@/lib/checkout/test-checkout'
-import { startTestSession } from './actions'
+import { loadTestGatewayKeysStatus } from '@/lib/checkout/test-gateway-keys'
+import { saveTestKeys, startTestSession } from './actions'
 
 // S4 test page, removed in S7. Off unless ENABLE_TEST_CHECKOUT=1, never on the
 // production deployment.
@@ -32,7 +34,16 @@ export default async function TestCheckoutPage({
         <p className="text-ink-700">Cette session de paiement est close.</p>
       )
   } else if (typeof link === 'string' && UUID.test(link)) {
-    content = <IdentityForm paymentLinkId={link} countries={await listCountries()} action={startTestSession} />
+    const [countries, keys] = await Promise.all([listCountries(), loadTestGatewayKeysStatus(link)])
+    content = (
+      <>
+        <IdentityForm paymentLinkId={link} countries={countries} action={startTestSession} />
+        <section className="flex flex-col gap-4 border-t border-ink-300 pt-6">
+          <h2 className="text-sm font-semibold text-ink-900">Clés FedaPay du vendeur de test</h2>
+          <GatewayKeysForm paymentLinkId={link} savedAt={keys?.savedAt ?? null} action={saveTestKeys} />
+        </section>
+      </>
+    )
   } else {
     content = <p className="text-ink-700">Ajoutez ?link=&lt;id du lien de paiement&gt; à l&apos;adresse.</p>
   }

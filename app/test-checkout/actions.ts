@@ -4,6 +4,9 @@ import * as Sentry from '@sentry/nextjs'
 import { redirect } from 'next/navigation'
 import type { IdentityFormState } from '@/components/test-checkout/IdentityForm'
 import { isTestCheckoutEnabled, parseIdentity, startTestCheckoutSession, TestCheckoutError } from '@/lib/checkout/test-checkout'
+import { parseGatewayKeys, saveTestGatewayKeys } from '@/lib/checkout/test-gateway-keys'
+import { EncryptionKeyError } from '@/lib/crypto/encrypt'
+import type { GatewayKeysFormState } from '@/components/test-checkout/GatewayKeysForm'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -36,4 +39,41 @@ export async function startTestSession(_state: IdentityFormState, formData: Form
     return { error: 'Impossible de démarrer la session de paiement.' }
   }
   redirect(`/test-checkout?session=${sessionId}`)
+}
+
+const KEY_FIELD_ERRORS = {
+  publicKey: 'Clé publique invalide.',
+  secretKey: 'Clé secrète invalide.',
+  environment: 'Environnement invalide.',
+} as const
+
+/**
+ * Vendor keys form: encrypts and stores the test vendor's FedaPay keys. The
+ * answer only ever carries the save time; errors never carry a key.
+ */
+export async function saveTestKeys(_state: GatewayKeysFormState, formData: FormData): Promise<GatewayKeysFormState> {
+  if (!isTestCheckoutEnabled()) return { error: 'Page de test désactivée.', savedAt: null }
+
+  const link = String(formData.get('link') ?? '')
+  if (!UUID.test(link)) return { error: 'Lien de paiement invalide.', savedAt: null }
+
+  const parsed = parseGatewayKeys({
+    publicKey: String(formData.get('publicKey') ?? ''),
+    secretKey: String(formData.get('secretKey') ?? ''),
+    environment: String(formData.get('environment') ?? ''),
+  })
+  if (!parsed.ok) return { error: KEY_FIELD_ERRORS[parsed.field], savedAt: null }
+
+  try {
+    const { savedAt } = await saveTestGatewayKeys(link, parsed.keys)
+    return { error: null, savedAt }
+  } catch (err) {
+    if (err instanceof TestCheckoutError) return { error: 'Lien de paiement inconnu, ou une autre passerelle est déjà la passerelle par défaut.', savedAt: null }
+    if (err instanceof EncryptionKeyError) return { error: 'ENCRYPTION_KEY absente ou invalide sur ce déploiement.', savedAt: null }
+    // Name and code only: never the original error object, whose details could
+    // echo the written row.
+    const code = typeof err === 'object' && err !== null && 'code' in err ? String(err.code) : null
+    Sentry.captureException(new Error(`saveTestKeys failed: ${err instanceof Error ? err.name : 'unknown'}${code ? ` (${code})` : ''}`))
+    return { error: 'Impossible d’enregistrer les clés.', savedAt: null }
+  }
 }
