@@ -19,7 +19,7 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
    - Le webhook est un déclencheur non fiable ; le statut vient du GET authentifié sur l'`external_id` connu de notre base.
    - Le montant vient toujours de notre base, jamais du navigateur ; comparaison sur `amount`, jamais `amount_debited`.
    - Jamais de token, clé ou objet de transaction brut dans les logs, Sentry, réponses.
-   - Aucune clé de débit, aucun remboursement par SioPay.
+   - SioPay n'appelle jamais un endpoint de débit, de transfert sortant ni de remboursement, sur aucune passerelle ; il ne fait que créer des encaissements et lire leur statut. On ne peut pas garantir que la clé d'un vendeur ne permet pas de débiter. (décision d'Amen du 19 déc.)
    - Jamais de ligne de transaction avec `external_id` vide.
 4. **Tout rapport** contient une section « Invariants touchés » et une section « NON FAIT / ÉCARTS ».
 5. **Origine des règles** : une règle n'entre dans `AGENTS.md` que si le prompt la présente comme une décision d'Amen.
@@ -197,6 +197,7 @@ Quand Supabase sera installé :
 - Isolation vendeur via RLS : les tables métier (`customers`, `offers`, `payment_links`, `sales_pages`, `checkout_sessions`, `transactions`, `events`, `deliveries`, `gateway_credentials`, `integrations`...) se rattachent à `space_id`, pas directement à un compte — `space_id` remonte à `spaces.account_id → accounts.user_id = auth.uid()` via la fonction `private.user_owns_space(space_id)` (voir `docs/schema-design-notes.md`). `accounts` elle-même est la seule table dont la policy compare directement `user_id = auth.uid()`, sans intermédiaire. **RLS couvre la lecture, pas l'écriture** : toutes les policies sont `for select` — aucune `for all`/`with check`. Aucun client navigateur n'écrit en authentifié direct (architecture à deux clients : `createServerClient()` service role côté serveur, `createBrowserClient()` anon côté client, sans client "navigateur authentifié en écriture") ; toute écriture passe par le service role depuis une Server Action, avec l'ownership vérifié côté application avant l'appel — RLS n'est ici qu'un filet de sécurité en lecture contre une fuite accidentelle, pas le mécanisme d'accès primaire.
 - **Piège PostgREST : `count` est toujours `null` sur les mutations.** Sur une opération `.update()`, `.insert()` ou `.delete()`, l'option `{ count: 'exact', head: true }` passée à `.select()` ne peuple jamais `count` — la valeur revient systématiquement `null` (PostgREST ne renvoie le count que pour les requêtes GET, pas pour les mutations PATCH/POST/DELETE). **Conséquence :** un pattern comme `const { count } = await db.from('t').update(…).select('id', { count: 'exact', head: true }); return count > 0` est toujours faux, même quand la mutation a bien touché des lignes. **Pattern correct :** utiliser `.select('id')` sans `count` ni `head`, et vérifier `data.length > 0`. Ce bug a été découvert en S3 sur `writeTransactionStatus` — le CAS semblait toujours rater contre la vraie base alors que les tests unitaires mockés passaient.
 - Migrations via Supabase CLI (`supabase migration new <nom>`) — jamais de modification de schéma hors migration
+- **`supabase/config.toml`** (décision d'Amen du 19 déc.) : reporté juste avant la fusion de S4 ; Amen autorisera alors la lecture des réglages de production pour le construire. D'ici là, les branches de prévisualisation tournent avec les réglages par défaut de la CLI.
 - `lib/db/types.ts` est toujours généré par `supabase gen types typescript --linked`, jamais écrit à la main ; si la génération échoue, s'arrêter et le signaler.
 - **Aucune migration n'est créée ni appliquée sans autorisation explicite dans le prompt** ; sinon, proposer le SQL dans le rapport. Une migration déjà appliquée ne se modifie jamais (SQL) : on corrige par une nouvelle migration.
 - **Données de référence** — référentiels (`countries`, `currencies`, `processors`, `payment_methods`, `gateways`) et **capacités** passerelle × méthode : insérées uniquement par migration versionnée, jamais à la main (ni Studio, ni script, ni test qui les laisse en place). La **politique admin** de capture et les **préférences vendeur** sont des données opérationnelles, modifiables à chaud sans migration.
@@ -253,7 +254,7 @@ Règles applicables à chaque contribution :
 3. **Idempotence sur le noyau de paiement** — un même webhook reçu plusieurs fois ne crée qu'une seule transaction
 4. **Isolation des données vendeurs** — RLS en BDD, vérification d'ownership dans chaque server action qui touche une ressource
 5. **Validation à l'entrée** — parser et valider tout ce qui vient de l'extérieur (formulaires, webhooks, params URL) ; faire confiance au code interne
-6. **Pas de commission** — aucun code ne doit initier un débit depuis les clés API d'un vendeur ; les clés servent uniquement à encaisser
+6. **Pas de commission** — SioPay n'appelle jamais un endpoint de débit, de transfert sortant ni de remboursement, sur aucune passerelle ; il ne fait que créer des encaissements et lire leur statut. On ne peut pas garantir que la clé d'un vendeur ne permet pas de débiter. (décision d'Amen du 19 déc.)
 7. **SioPay ne détient jamais de fonds** — toute feature qui ferait transiter de l'argent par SioPay est interdite (PRD §4)
 
 ---
@@ -332,6 +333,14 @@ Le webhook n'est qu'un signal qui peut ne jamais arriver : chaque tentative acti
 - **Future interface admin de la politique** : renseigner `changed_by` (qui) et `change_reason` (motif facultatif) **dans le même UPDATE** que le changement ; le trigger les recopie dans `gateway_method_policy_changes` puis les remet à null (sans `changed_by`, le journal retient le rôle Postgres). **Jamais d'upsert** sur `gateway_method_policies` : son INSERT spéculatif déclencherait le trigger et journaliserait une fausse « insertion » ; faire un UPDATE, puis un INSERT seulement si aucune ligne n'existe.
 - **Méthode rapportée par la passerelle**, sur chaque transaction : texte brut facultatif tel que renvoyé, jamais modifié (`reported_payment_method_raw`) ; correspondance facultative vers notre méthode (`reported_payment_method_id`), résolue via l'identifiant de la table des capacités (même donnée qu'à l'envoi). Affichage : méthode reconnue → notre méthode (logo, stats) ; sinon texte brut ; sinon rien. Cette information ne sert **jamais** à valider un paiement ; un identifiant inconnu → avertissement Sentry (passerelle, identifiant, notre id), jamais une erreur. La méthode initiée (`payment_method_id`) reste distincte et inchangée.
 
+- **Règles de capture générales** (décision d'Amen du 19 déc.), selon le parcours de la méthode chez la passerelle :
+  - **Direct** : on capture (2e appel), la demande arrive sur le téléphone de l'acheteur.
+  - **Checkout** : le 2e appel renvoie un lien, vers lequel on redirige l'acheteur.
+  - **OTP** : on s'arrête au 1er lien et on redirige l'acheteur.
+  - Checkout et OTP passent par le **widget** quand la passerelle en a un (FedaPay), sinon par **redirection** (FeexPay, aux dernières nouvelles).
+  - **Carte bancaire** : toujours en redirection, proposée seulement si le vendeur déclare qu'elle est active sur son compte de passerelle. Pas pour S4/S5.
+- **Notre identifiant chez la passerelle** (décision d'Amen du 19 déc.) : il passe par le paramètre dédié de la passerelle (ex. FedaPay `merchant_reference`) ou, à défaut, en custom data. La donnée sûre reste la référence de la passerelle (`external_id`), seule garantie dans le webhook.
+
 ### Décisions de principe
 
 - **2e passerelle : ordre FeexPay → PayDunya → FedaPay + passerelle factice de contrat** (décision d'Amen du 19 déc.). **FeexPay** est prioritaire, à qualifier (API réelle) avant toute ligne de code en S5. PayDunya, écarté le 8 déc. (instabilité, coupure d'API sans préavis, liste blanche d'IP), a levé l'obligation d'IP fixe (réponse de son support) : si FeexPay échoue à la qualification, PayDunya devient le repli, soumis à la **même grille** (dont un vrai appel API depuis Vercel, sans démarche préalable). FedaPay seule + passerelle factice de contrat n'est plus que le **dernier recours**. PayDunya reste une piste d'intégration après la V1.
@@ -374,7 +383,7 @@ Le webhook n'est qu'un signal qui peut ne jamais arriver : chaque tentative acti
 - Introduire une détention de fonds, même transitoire
 - Modifier les fichiers `components/ui/` autrement qu'avec `npx shadcn add`
 - Utiliser `runtime = 'edge'` — rester sur Node.js (Fluid Compute Vercel)
-- Consommer les clés API de passerelle d'un vendeur pour autre chose qu'initier un paiement
+- Consommer les clés API de passerelle d'un vendeur pour autre chose que créer un encaissement et lire son statut (jamais de débit, de transfert sortant ni de remboursement — décision d'Amen du 19 déc.)
 - Désactiver RLS sur une table Supabase
 - Commiter `.env.sentry-build-plugin` ou tout fichier contenant un secret
 
