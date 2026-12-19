@@ -263,7 +263,7 @@ lib/rate-limit.ts                               ← rate limiting basique (rempl
 
 **Objectif de la semaine :** le noyau est agnostique passerelle, deux implémentations prouvées.
 
-**Passerelle : FeexPay.** PayDunya est abandonné pour la V1 (décision d'Amen du 8 déc. : instabilité, coupure d'API sans préavis, liste blanche d'IP incompatible avec un hébergement à IP dynamique).
+**Passerelle : FeexPay**, prioritaire. Ordre de repli (décision d'Amen du 19 déc.) : **FeexPay → PayDunya → FedaPay + passerelle factice de contrat**. PayDunya avait été écarté le 8 déc. (instabilité, coupure d'API sans préavis, liste blanche d'IP incompatible avec un hébergement à IP dynamique) ; son support a depuis levé l'obligation d'IP fixe, il redevient donc le repli, soumis à la même grille de qualification. PayDunya reste aussi une piste d'intégration après la V1.
 
 **Ordre de réalisation :**
 
@@ -275,35 +275,35 @@ lib/rate-limit.ts                               ← rate limiting basique (rempl
    - capacités de capture de chaque méthode documentées (`direct` / `widget` / `redirect`), pour les inscrire par migration ;
    - support qui répond à une question technique concrète.
 
-   **Si la qualification échoue** (décision d'Amen du 19 déc.) : V1 avec FedaPay seule, et abstraction prouvée par une passerelle factice de contrat (implémentation de test de `PaymentGateway`, exercée par les mêmes tests que FedaPay).
+   **Si FeexPay échoue à la qualification** (décision d'Amen du 19 déc.) : PayDunya devient la 2e passerelle, qualifiée par la **même grille**, dont un vrai appel API depuis Vercel, sans démarche préalable (pas de déclaration d'IP). **Dernier recours seulement** (repli décidé par Amen le 8 déc., rétrogradé le 19 déc.) : V1 avec FedaPay seule, et abstraction prouvée par une passerelle factice de contrat (implémentation de test de `PaymentGateway`, exercée par les mêmes tests que FedaPay).
 
-2. **Implémentation FeexPay** — `lib/payments/gateways/feexpay/` : même interface, zéro modification du noyau. Si une modification du noyau est tentée pour accueillir FeexPay, c'est un signal d'alarme.
+2. **Implémentation de la passerelle qualifiée** (FeexPay, ou PayDunya en repli) — `lib/payments/gateways/<passerelle>/` : même interface, zéro modification du noyau. Si une modification du noyau est tentée pour l'accueillir, c'est un signal d'alarme.
 
 3. **Normalisation unifiée des `failure_reason`** — `lib/payments/failure-reasons.ts` : chaque gateway expose une table de mapping `{ [rawCode]: FailureReason }`. La normalisation est testée indépendamment.
 
 4. **Mapping des statuts** — vérifier que les statuts renvoyés par les deux gateways se mappent tous vers `pending | processing | succeeded | failed | expired`. Documenter les codes bruts dans un commentaire dans chaque implémentation.
 
-5. **Fixtures de test** — capturer des réponses réelles (succès + chaque type d'échec) pour FedaPay et FeexPay et les stocker dans `tests/fixtures/fedapay/` et `tests/fixtures/feexpay/`. Ces fixtures alimentent les tests sans rejouer de vrais paiements.
+5. **Fixtures de test** — capturer des réponses réelles (succès + chaque type d'échec) pour FedaPay et la 2e passerelle et les stocker dans `tests/fixtures/fedapay/` et `tests/fixtures/<passerelle>/`. Ces fixtures alimentent les tests sans rejouer de vrais paiements.
 
 6. **Tests CI** — tests des deux adapters avec fixtures, tests du mapping `failure_reason` sur les deux gateways, passant en CI.
 
 **Modules concernés :**
 ```
-lib/payments/gateways/feexpay/
+lib/payments/gateways/<passerelle>/      ← feexpay, ou paydunya en repli
 lib/payments/failure-reasons.ts
 tests/fixtures/fedapay/
-tests/fixtures/feexpay/
+tests/fixtures/<passerelle>/
 ```
 
 **Critères de validation :**
-- [ ] **Qualification de FeexPay réussie avant tout code** : serveur sans IP fixe accepté, GET authentifié du statut, clés limitées à l'encaissement, référence marchande fournie par nous, capacités de capture de chaque méthode documentées, support qui répond à une question technique concrète — sinon, levier ci-dessus (FedaPay seule + passerelle factice de contrat)
-- [ ] FeexPay implémentant `PaymentGateway` sans modifier le noyau
-- [ ] Un paiement réel testé sur FeexPay
+- [ ] **Qualification de FeexPay réussie avant tout code** : serveur sans IP fixe accepté, GET authentifié du statut, clés limitées à l'encaissement, référence marchande fournie par nous, capacités de capture de chaque méthode documentées, support qui répond à une question technique concrète — sinon PayDunya, qualifié par la même grille (dont un vrai appel API depuis Vercel) ; en dernier recours seulement, FedaPay + passerelle factice de contrat
+- [ ] La passerelle qualifiée (FeexPay, ou PayDunya en repli) implémentant `PaymentGateway` sans modifier le noyau
+- [ ] Un paiement réel testé sur cette passerelle
 - [ ] Mapping des statuts unifié entre les deux gateways
 - [ ] `failure_reason` normalisé sur les deux : `insufficient_balance`, `operator_timeout`, `user_cancelled`, `invalid_number`, `unknown`
 - [ ] Le code métier ne sait pas quelle passerelle est utilisée
 - [ ] Tests des deux intégrations passant en CI avec fixtures réelles
-- [ ] **Couverture XAF (Congo Brazzaville, Cameroun…) évaluée comme critère de choix de la passerelle**, sans engagement de scope V1 (décision d'Amen du 19 déc.)
+- [ ] **Couverture XAF (Congo Brazzaville, Cameroun…) évaluée comme critère de choix de la passerelle**, sans engagement de scope V1 (décision d'Amen du 8 déc.)
 
 ---
 
@@ -314,7 +314,7 @@ tests/fixtures/feexpay/
 - [ ] Un paiement réel arrive en base
 - [ ] Sans double-comptage même en cas de rejeu
 - [ ] Avec sa cause d'échec normalisée
-- [ ] Sur deux passerelles interchangeables
+- [ ] Sur deux passerelles réelles interchangeables (FeexPay, ou PayDunya en repli) ; en dernier recours seulement, FedaPay + passerelle factice de contrat
 
 ---
 
@@ -382,7 +382,7 @@ lib/deliveries/file.ts
 
 4. **Tracking événements** — `checkout_started` à l'étape 1 ; `checkout_step_completed` avec numéro d'étape à chaque progression.
 
-5. **Détection d'abandon** — transaction `pending` depuis plus de N minutes sans transition = `abandoned`. Logique dans la state machine + requête Supabase périodique (job Inngest en S10).
+5. **Détection d'abandon** (décision d'Amen du 19 déc.) — l'abandon se détecte sur la **session**, jamais sur la tentative. C'est un statut marketing plus que technique : il dit au vendeur que le client, après une ou plusieurs tentatives dans une même session, a fini par renoncer à l'achat (`checkout_sessions.status = abandonnee`). Une tentative, elle, expire simplement (`expired`, point de vue de la passerelle, polling S4). **Règle exacte de détection à décider avec Amen au début de S7.**
 
 6. **Design** — `tabular-nums` sur tous les montants (`data-amount` ou classe `.tabular`), `font-sans` pour l'interface, `font-serif` pour le titre du produit et le montant total.
 
@@ -403,7 +403,7 @@ components/checkout/
 - [ ] Checkout 4 étapes fonctionnel sur mobile
 - [ ] Design conforme au design system, `tabular-nums` sur tous les montants
 - [ ] `checkout_started` et `checkout_step_completed` loggés correctement
-- [ ] Abandon détecté et enregistré avec l'étape d'abandon
+- [ ] Abandon détecté sur la session (règle décidée avec Amen en début de S7) et enregistré avec l'étape d'abandon
 - [ ] Testé sur mobile bas de gamme, connexion lente
 - [ ] Message sur le checkout indiquant que le montant débité peut différer du prix affiché (frais de passerelle) ; aucun calcul ni affichage de pourcentage (décision d'Amen du 8 déc.)
 
@@ -526,13 +526,16 @@ lib/crypto/encrypt.ts                          ← réutilisé
 
 3. **Vérification dashboard** — s'assurer que tous les jobs (livraison + webhooks) sont lisibles dans le dashboard Inngest : file d'attente, historique, échecs.
 
-4. **Nettoyage périodique `visit_dedup`** — `inngest/functions/visit-dedup-cleanup.ts` : fonction cron quotidienne qui supprime les lignes de plus de quelques jours. Cette table n'a d'utilité que pour répondre à "ce visiteur est-il déjà passé aujourd'hui" (`docs/schema-design-notes.md`) — contrairement à `events`/`transactions`, rien à conserver indéfiniment. Accumule depuis S8 sans purge (Inngest pas encore installé à ce moment) ; ce job résorbe le retard à son premier passage.
+4. **Polling des paiements** — Inngest remplace le **déclencheur** du polling S4 (pg_cron + pg_net) en appelant les mêmes fonctions (`pollDueAttempts` / `pollAttempt`) : la logique ne change pas (cadence en base, N = 7, réservation par compare-and-swap). Le job pg_cron est désactivé une fois la fonction Inngest en place.
+
+5. **Nettoyage périodique `visit_dedup`** — `inngest/functions/visit-dedup-cleanup.ts` : fonction cron quotidienne qui supprime les lignes de plus de quelques jours. Cette table n'a d'utilité que pour répondre à "ce visiteur est-il déjà passé aujourd'hui" (`docs/schema-design-notes.md`) — contrairement à `events`/`transactions`, rien à conserver indéfiniment. Accumule depuis S8 sans purge (Inngest pas encore installé à ce moment) ; ce job résorbe le retard à son premier passage.
 
 **Modules concernés :**
 ```
 inngest/functions/webhook-retry.ts        ← nouveau
 inngest/functions/health-check.ts         ← nouveau
 inngest/functions/visit-dedup-cleanup.ts  ← nouveau
+inngest/functions/poll-payments.ts        ← nouveau (déclencheur seul, logique dans lib/payments/polling.ts)
 app/api/inngest/route.ts                  ← enrichi (nouvelles fonctions enregistrées)
 ```
 
@@ -540,6 +543,7 @@ app/api/inngest/route.ts                  ← enrichi (nouvelles fonctions enreg
 - [ ] Retry des webhooks entrants géré par Inngest (`webhook-retry.ts`)
 - [ ] Job différé testé avec délai d'1 minute (`health-check.ts`)
 - [ ] Dashboard Inngest lisible : jobs livraison + webhooks, file d'attente, échecs visibles
+- [ ] Polling des paiements déclenché par Inngest (même logique qu'en S4), job pg_cron désactivé
 - [ ] Purge quotidienne de `visit_dedup` active (`visit-dedup-cleanup.ts`), lignes de plus de quelques jours supprimées
 
 ---

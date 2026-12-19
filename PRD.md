@@ -18,7 +18,7 @@ Ce n'est pas un simple outil d'encaissement. C'est un système de vente complet 
 
 ## 2. Le contexte : vendre en ligne en Afrique
 
-SioPay est conçu pour le marché africain, en commençant par l'Afrique de l'Ouest francophone (Bénin, Sénégal, Côte d'Ivoire, Togo, Burkina Faso...). La zone XAF (Cameroun, Congo Brazzaville…) n'est pas dans le scope V1 : sa couverture est évaluée comme un critère de choix de la passerelle, sans engagement (décision d'Amen du 19 déc.).
+SioPay est conçu pour le marché africain, en commençant par l'Afrique de l'Ouest francophone (Bénin, Sénégal, Côte d'Ivoire, Togo, Burkina Faso...). La zone XAF (Cameroun, Congo Brazzaville…) n'est pas dans le scope V1 : sa couverture est évaluée comme un critère de choix de la passerelle, sans engagement (décision d'Amen du 8 déc.).
 
 **Le produit n'est pas limité par la langue, mais par les passerelles qu'il supporte.** Les besoins d'un vendeur digital sont les mêmes au Nigeria, au Ghana ou au Kenya qu'au Bénin : encaisser en Mobile Money, livrer automatiquement, relancer les acheteurs qui n'ont pas converti, comprendre pourquoi les paiements échouent. Ajouter le support d'un agrégateur anglophone ouvre immédiatement ces marchés — les pages de vente, le checkout et les automatisations restent identiques.
 
