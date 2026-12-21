@@ -44,7 +44,7 @@ export async function startTestSession(_state: IdentityFormState, formData: Form
 const KEY_FIELD_ERRORS = {
   publicKey: 'Clé publique invalide.',
   secretKey: 'Clé secrète invalide.',
-  environment: 'Environnement invalide.',
+  sandbox: 'Clés sandbox refusées : SioPay fonctionne uniquement en live.',
 } as const
 
 /**
@@ -60,7 +60,6 @@ export async function saveTestKeys(_state: GatewayKeysFormState, formData: FormD
   const parsed = parseGatewayKeys({
     publicKey: String(formData.get('publicKey') ?? ''),
     secretKey: String(formData.get('secretKey') ?? ''),
-    environment: String(formData.get('environment') ?? ''),
   })
   if (!parsed.ok) return { error: KEY_FIELD_ERRORS[parsed.field], savedAt: null }
 

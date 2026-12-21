@@ -3,7 +3,8 @@ import * as Sentry from '@sentry/nextjs'
 import { createServerClient } from '@/lib/db/client'
 import { classifyCaptureError } from './capture-outcome'
 import { resolveCaptureStrategy, type ResolvedCapture } from './capture-strategy'
-import type { PaymentGateway } from './gateway'
+import { normalizePhoneNumber, phoneForGateway, type CountryPhoneRules } from '@/lib/phone'
+import { gatewayRefusalOf, type GatewayRefusal, type PaymentGateway } from './gateway'
 import { loadGateway as loadRegisteredGateway } from './gateways'
 import { upsertTransaction, type TransactionRow } from './idempotence'
 import { SessionStatus, TransactionStatus } from './types'
@@ -44,11 +45,34 @@ export class AttemptNotRecordedError extends Error {
  */
 export class CaptureRejectedError extends Error {
   name = 'CaptureRejectedError'
+  /** What the gateway said — TEST sessions only (decision of 21 Dec), null otherwise. Not enumerable. */
+  declare readonly testDiagnostic: GatewayRefusal | null
   constructor(
     readonly transactionId: string,
     readonly externalId: string,
+    testDiagnostic: GatewayRefusal | null = null,
   ) {
     super(`Direct capture refused by the gateway for attempt ${transactionId} (gateway transaction ${externalId})`)
+    Object.defineProperty(this, 'testDiagnostic', { value: testDiagnostic, enumerable: false })
+  }
+}
+
+/**
+ * The gateway clearly refused to CREATE the payment (4xx): nothing exists at
+ * the gateway, no row is written, a new attempt (new reference) can be offered
+ * at once. The classified gateway error is kept as `cause`.
+ */
+export class InitiationRejectedError extends Error {
+  name = 'InitiationRejectedError'
+  /** What the gateway said — TEST sessions only (decision of 21 Dec), null otherwise. Not enumerable. */
+  declare readonly testDiagnostic: GatewayRefusal | null
+  constructor(
+    readonly transactionId: string,
+    testDiagnostic: GatewayRefusal | null,
+    options?: { cause?: unknown },
+  ) {
+    super(`Payment creation refused by the gateway for attempt ${transactionId}`, options)
+    Object.defineProperty(this, 'testDiagnostic', { value: testDiagnostic, enumerable: false })
   }
 }
 
@@ -57,7 +81,6 @@ export class InvalidPhoneError extends Error {
   name = 'InvalidPhoneError'
 }
 
-const PHONE_NUMBER = /^\+?[0-9]{6,15}$/
 const COUNTRY_CODE = /^[A-Za-z]{2}$/
 
 /** What the buyer chose for a new attempt; no method means the gateway widget. */
@@ -69,8 +92,10 @@ export interface AttemptChoice {
 // What the browser may receive. The widget is opened with the gateway
 // transaction id ALONE: passed an amount, the FedaPay widget ignores the id
 // and tries to create its own transaction (proven live, 8 Dec 2026). The
-// environment comes from the vendor's credentials, never guessed client-side.
-export type WidgetResult = { kind: 'widget'; transactionId: string; publicKey: string; environment: 'live' | 'sandbox' }
+// environment is always live, fixed here by the server (decision of 21 Dec:
+// SioPay never builds for a gateway test mode).
+export const WIDGET_ENVIRONMENT = 'live'
+export type WidgetResult = { kind: 'widget'; transactionId: string; publicKey: string; environment: typeof WIDGET_ENVIRONMENT }
 export type PaymentResult =
   | WidgetResult
   | { kind: 'awaiting_confirmation' }
@@ -209,8 +234,11 @@ async function createAttempt(
   }
   // Direct capture only: phone AND country, checked here before anything is
   // created at the gateway. The country comes from the buyer and must exist
-  // in our reference data — never deduced from a dialing prefix.
-  const phone = capture.strategy === 'direct' ? await validDirectPhone(db, choice.phone) : choice.phone
+  // in our reference data — never deduced from a dialing prefix. The number
+  // is normalized with the country's rules, then shaped for this gateway
+  // just before the calls (decision of 21 Dec; every rule is data, 0038).
+  const prepared = capture.strategy === 'direct' ? await validDirectPhone(db, choice.phone) : await optionalPhone(db, choice.phone)
+  const phone = prepared ? await phoneForThisGateway(db, credential.gateway, prepared) : undefined
 
   // Our id exists before the gateway call and is sent as merchant_reference
   // (a new one per attempt); the row is written only once the gateway
@@ -236,6 +264,12 @@ async function createAttempt(
     // Includes a duplicate merchant_reference: surfaced, never retried with
     // the same reference, and no row is written.
     Sentry.captureException(err, { extra: { transactionId, sessionId: session.id } })
+    // A clear refusal (4xx, same rule as for the capture): nothing exists at
+    // the gateway, the next attempt gets a new reference.
+    if (classifyCaptureError(err) === 'rejected') {
+      reportGatewayRefusal('create', err, { transactionId, externalId: null, sessionId: session.id })
+      throw new InitiationRejectedError(transactionId, session.is_test ? gatewayRefusalOf(err) : null, { cause: err })
+    }
     throw err
   }
 
@@ -289,7 +323,8 @@ async function createAttempt(
       const extra = { transactionId, externalId, sessionId: session.id, outcome }
       if (outcome === 'rejected') {
         Sentry.captureException(err, { extra })
-        throw new CaptureRejectedError(transactionId, externalId)
+        reportGatewayRefusal('capture', err, { transactionId, externalId, sessionId: session.id })
+        throw new CaptureRejectedError(transactionId, externalId, session.is_test ? gatewayRefusalOf(err) : null)
       }
       // Uncertain: the prompt may be on the phone. Telling the buyer to check
       // it (rather than offering a new attempt) avoids a second prompt and a
@@ -318,6 +353,31 @@ export async function onWidgetClosed(sessionId: string, deps: Partial<CheckoutPa
 
   const gateway = await gatewayFor(db, latest, resolved)
   await verifyAndFetchStatus(latest.external_id, gateway)
+}
+
+/**
+ * A gateway clearly refused a request (decision of 21 Dec): one structured
+ * server log, in every environment — HTTP status, the gateway's code and the
+ * NAMES of the contested fields, with our ids. Never the gateway's message,
+ * a phone number, a key or a token.
+ */
+function reportGatewayRefusal(
+  step: 'create' | 'capture',
+  err: unknown,
+  ids: { transactionId: string; externalId: string | null; sessionId: string },
+): void {
+  const refusal = gatewayRefusalOf(err)
+  const status = (err as { status?: unknown } | null)?.status
+  console.warn(
+    JSON.stringify({
+      event: 'gateway_request_refused',
+      step,
+      httpStatus: refusal?.httpStatus ?? (typeof status === 'number' ? status : null),
+      gatewayErrorCode: refusal?.code ?? null,
+      fields: refusal?.fields.map((field) => field.name) ?? [],
+      ...ids,
+    }),
+  )
 }
 
 /**
@@ -351,7 +411,7 @@ function stillPayable(gateway: PaymentGateway, row: TransactionRow): PaymentResu
 
 function widget(gateway: PaymentGateway, externalId: string): WidgetResult {
   if (!gateway.publicKey) throw new PaymentUnavailableError('The vendor gateway has no public key for the widget')
-  return { kind: 'widget', transactionId: externalId, publicKey: gateway.publicKey, environment: gateway.environment }
+  return { kind: 'widget', transactionId: externalId, publicKey: gateway.publicKey, environment: WIDGET_ENVIRONMENT }
 }
 
 function isSameClickConflict(err: unknown): boolean {
@@ -370,6 +430,7 @@ interface SessionRow {
   space_id: string
   customer_id: string
   payment_link_id: string
+  is_test: boolean
 }
 
 function assertPayable(session: SessionRow): void {
@@ -380,7 +441,7 @@ function assertPayable(session: SessionRow): void {
 async function loadSession(db: Db, sessionId: string): Promise<SessionRow> {
   const { data, error } = await db
     .from('checkout_sessions')
-    .select('id, status, expires_at, space_id, customer_id, payment_link_id')
+    .select('id, status, expires_at, space_id, customer_id, payment_link_id, is_test')
     .eq('id', sessionId)
     .maybeSingle()
   if (error) throw error
@@ -459,15 +520,50 @@ async function loadPrice(db: Db, paymentLinkId: string): Promise<{ amount: numbe
   return { amount, currency: data.offers.base_price_currency, title: data.title }
 }
 
-async function validDirectPhone(db: Db, phone: AttemptChoice['phone']): Promise<{ number: string; country: string }> {
+interface PreparedPhone {
+  number: string
+  country: string
+  rules: CountryPhoneRules
+}
+
+async function validDirectPhone(db: Db, phone: AttemptChoice['phone']): Promise<PreparedPhone> {
   if (!phone) throw new InvalidPhoneError('A phone number and its country are required for a direct capture')
-  if (!PHONE_NUMBER.test(phone.number)) throw new InvalidPhoneError('Malformed phone number')
   if (!COUNTRY_CODE.test(phone.country)) throw new InvalidPhoneError('Malformed country code')
   const country = phone.country.toUpperCase()
-  const { data, error } = await db.from('countries').select('code').eq('code', country).maybeSingle()
+  const { data, error } = await db
+    .from('countries')
+    .select('code, phone_dial_code, phone_number_length, phone_legacy_number_length, phone_legacy_prefix')
+    .eq('code', country)
+    .maybeSingle()
   if (error) throw error
   if (!data) throw new InvalidPhoneError('Country not supported')
-  return { number: phone.number, country }
+  const rules: CountryPhoneRules = {
+    dialCode: data.phone_dial_code,
+    numberLength: data.phone_number_length,
+    legacyNumberLength: data.phone_legacy_number_length,
+    legacyPrefix: data.phone_legacy_prefix,
+  }
+  const normalized = normalizePhoneNumber(phone.number, rules)
+  if (!normalized.ok) throw new InvalidPhoneError('Malformed phone number')
+  return { number: normalized.number, country, rules }
+}
+
+/** Widget: the phone only prefills the gateway form — dropped, never blocking, when it does not fit. */
+async function optionalPhone(db: Db, phone: AttemptChoice['phone']): Promise<PreparedPhone | undefined> {
+  if (!phone) return undefined
+  try {
+    return await validDirectPhone(db, phone)
+  } catch (err) {
+    if (err instanceof InvalidPhoneError) return undefined
+    throw err
+  }
+}
+
+/** The number as this gateway accepts it in direct collection (gateways.direct_phone_keeps_national_prefix). */
+async function phoneForThisGateway(db: Db, gatewayCode: string, phone: PreparedPhone): Promise<{ number: string; country: string }> {
+  const { data, error } = await db.from('gateways').select('direct_phone_keeps_national_prefix').eq('code', gatewayCode).single()
+  if (error) throw error
+  return { number: phoneForGateway(phone.number, phone.rules, { keepsNationalPrefix: data.direct_phone_keeps_national_prefix }), country: phone.country }
 }
 
 async function loadCustomer(db: Db, customerId: string): Promise<{ email: string }> {

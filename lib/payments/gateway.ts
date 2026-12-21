@@ -52,13 +52,32 @@ export interface DirectCaptureParams {
   phone?: { number: string; country: string }
 }
 
+/**
+ * What a gateway said when it refused a request (4xx), secrets masked.
+ * Shown on the TEST PAGE only (decision of 21 Dec) — never in the real
+ * checkout, never logged: its messages may quote buyer data. Logs keep the
+ * status, the code and the field NAMES.
+ */
+export interface GatewayRefusal {
+  httpStatus: number
+  /** The gateway's own error code, when it sends one. */
+  code: string | null
+  message: string | null
+  fields: { name: string; messages: string[] }[]
+}
+
+/** The refusal a gateway error carries, if any (gateway errors expose it as `refusal`). */
+export function gatewayRefusalOf(err: unknown): GatewayRefusal | null {
+  if (!err || typeof err !== 'object' || !('refusal' in err)) return null
+  const refusal = err.refusal
+  return refusal && typeof refusal === 'object' && 'httpStatus' in refusal ? (refusal as GatewayRefusal) : null
+}
+
 export interface PaymentGateway {
   /** Registry key, matches gateways.code and the [gateway] URL segment. */
   readonly name: string
   /** The vendor's own browser-safe key for the widget, from its credentials; null if absent. */
   readonly publicKey: string | null
-  /** Environment of the vendor's credentials; the browser widget must use the same one. */
-  readonly environment: 'live' | 'sandbox'
   initiatePayment(params: InitiateParams): Promise<PaymentInitResult>
   /**
    * Direct capture: asks the buyer's phone to confirm the payment. Sends a

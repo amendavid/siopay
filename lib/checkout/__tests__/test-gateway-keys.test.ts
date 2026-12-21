@@ -37,7 +37,7 @@ import { TestCheckoutError } from '../test-checkout'
 
 const LINK = '0b1c2d3e-4f50-4617-8899-aabbccddeeff'
 const SPACE = '1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d'
-const KEYS = { publicKey: 'pk_sandbox_GUARD_public', secretKey: 'sk_sandbox_GUARD_secret', environment: 'sandbox' as const }
+const KEYS = { publicKey: 'pk_live_GUARD_public', secretKey: 'sk_live_GUARD_secret' }
 const SAVED_AT = '2026-12-19T15:20:00.000Z'
 
 const opsOf = (table: string, op: string) =>
@@ -62,24 +62,24 @@ function expectNoKeyInConsole() {
 }
 
 describe('parseGatewayKeys — the vendor keys form', () => {
-  it('trims both keys and keeps the environment', () => {
-    expect(parseGatewayKeys({ publicKey: ` ${KEYS.publicKey} `, secretKey: `${KEYS.secretKey}\n`, environment: 'sandbox' })).toEqual({ ok: true, keys: KEYS })
+  it('trims both keys; no environment anywhere (live only, decision of 21 Dec)', () => {
+    expect(parseGatewayKeys({ publicKey: ` ${KEYS.publicKey} `, secretKey: `${KEYS.secretKey}\n` })).toEqual({ ok: true, keys: KEYS })
   })
 
   it.each([
-    ['public key missing', { publicKey: '', secretKey: 'sk', environment: 'live' }, 'publicKey'],
-    ['public key with inner spaces', { publicKey: 'pk live', secretKey: 'sk', environment: 'live' }, 'publicKey'],
-    ['secret key missing', { publicKey: 'pk', secretKey: '  ', environment: 'live' }, 'secretKey'],
-    ['secret key with inner spaces', { publicKey: 'pk', secretKey: 'sk x', environment: 'live' }, 'secretKey'],
-    ['environment missing', { publicKey: 'pk', secretKey: 'sk', environment: '' }, 'environment'],
-    ['environment unknown', { publicKey: 'pk', secretKey: 'sk', environment: 'prod' }, 'environment'],
+    ['public key missing', { publicKey: '', secretKey: 'sk_live_x' }, 'publicKey'],
+    ['public key with inner spaces', { publicKey: 'pk live', secretKey: 'sk_live_x' }, 'publicKey'],
+    ['secret key missing', { publicKey: 'pk_live_x', secretKey: '  ' }, 'secretKey'],
+    ['secret key with inner spaces', { publicKey: 'pk_live_x', secretKey: 'sk x' }, 'secretKey'],
+    ['sandbox public key (documented prefix pk_sandbox_)', { publicKey: 'pk_sandbox_x', secretKey: 'sk_live_x' }, 'sandbox'],
+    ['sandbox secret key (documented prefix sk_sandbox_)', { publicKey: 'pk_live_x', secretKey: 'sk_sandbox_x' }, 'sandbox'],
   ])('%s → refused on that field', (_label, raw, field) => {
     expect(parseGatewayKeys(raw)).toEqual({ ok: false, field })
   })
 })
 
 describe('saveTestGatewayKeys — encrypted with lib/crypto/encrypt.ts, never returned', () => {
-  it('no default credential yet → INSERT of one encrypted block (secret_key, public_key, environment), default, currency of the offer', async () => {
+  it('no default credential yet → INSERT of one encrypted block (secret_key, public_key), default, currency of the offer', async () => {
     answers.payment_links = [{ data: { space_id: SPACE, offers: { base_price_currency: 'XOF' } }, error: null }]
     answers.gateway_credentials = [{ data: null, error: null }, { data: { updated_at: SAVED_AT }, error: null }]
 
@@ -93,7 +93,7 @@ describe('saveTestGatewayKeys — encrypted with lib/crypto/encrypt.ts, never re
     const stored = String(row.credentials_encrypted)
     expect(stored).not.toContain(KEYS.secretKey)
     expect(stored).not.toContain(Buffer.from(KEYS.secretKey).toString('hex'))
-    expect(await decryptJson(fromBytea(stored))).toEqual({ secret_key: KEYS.secretKey, public_key: KEYS.publicKey, environment: 'sandbox' })
+    expect(await decryptJson(fromBytea(stored))).toEqual({ secret_key: KEYS.secretKey, public_key: KEYS.publicKey })
     // Only the save time comes back, and only updated_at is read back.
     expect(JSON.stringify(result)).not.toContain('GUARD')
     expect(opsOf('gateway_credentials', 'select').flat()).not.toContain('credentials_encrypted')
@@ -104,14 +104,14 @@ describe('saveTestGatewayKeys — encrypted with lib/crypto/encrypt.ts, never re
     answers.payment_links = [{ data: { space_id: SPACE, offers: { base_price_currency: 'XOF' } }, error: null }]
     answers.gateway_credentials = [{ data: { id: 'cred-1', gateway: 'fedapay' }, error: null }, { data: { updated_at: SAVED_AT }, error: null }]
 
-    const result = await saveTestGatewayKeys(LINK, { ...KEYS, environment: 'live' })
+    const result = await saveTestGatewayKeys(LINK, KEYS)
 
     expect(result).toEqual({ savedAt: SAVED_AT })
     expect(opsOf('gateway_credentials', 'insert')).toHaveLength(0)
     const [changes] = opsOf('gateway_credentials', 'update')[0] as [Record<string, unknown>]
     expect(Object.keys(changes).sort()).toEqual(['credentials_encrypted', 'status'])
     expect(changes.status).toBe('active')
-    expect(await decryptJson(fromBytea(String(changes.credentials_encrypted)))).toMatchObject({ environment: 'live' })
+    expect(await decryptJson(fromBytea(String(changes.credentials_encrypted)))).toEqual({ secret_key: KEYS.secretKey, public_key: KEYS.publicKey })
     expect(opsOf('gateway_credentials', 'eq')).toContainEqual(['id', 'cred-1'])
     expectNoKeyInConsole()
   })

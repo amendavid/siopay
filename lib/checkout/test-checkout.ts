@@ -147,12 +147,16 @@ export async function loadTestCheckout(sessionId: string): Promise<TestCheckoutV
     .maybeSingle()
   if (credentialError) throw credentialError
 
+  // Only the methods of the country the buyer chose at step 1 (decision of
+  // 21 Dec), from our data (payment_methods.country_code) — no country is
+  // named here. The widget ("Autre moyen de paiement") is always offered.
   const directChoices: TestCheckoutView['directChoices'] = []
-  if (credential) {
+  if (credential && typeof country === 'string') {
     const { data: methods, error: methodsError } = await db
       .from('gateway_methods')
-      .select('payment_method_id, payment_methods!inner(name)')
+      .select('payment_method_id, payment_methods!inner(name, country_code)')
       .eq('gateway_code', credential.gateway)
+      .eq('payment_methods.country_code', country)
     if (methodsError) throw methodsError
     for (const method of methods) {
       const resolved = await resolveCaptureStrategy(credential.gateway, method.payment_method_id, session.space_id)

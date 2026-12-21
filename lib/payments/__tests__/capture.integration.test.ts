@@ -19,17 +19,20 @@ vi.mock('@sentry/nextjs', () => ({ captureException: vi.fn(), captureMessage: vi
 import * as Sentry from '@sentry/nextjs'
 
 import { resolveCaptureStrategy } from '../capture-strategy'
-import { startNewAttempt, reopenPayment, AttemptNotRecordedError, CaptureRejectedError, InvalidPhoneError } from '../checkout-payment'
+import { startNewAttempt, reopenPayment, AttemptNotRecordedError, CaptureRejectedError, InitiationRejectedError, InvalidPhoneError } from '../checkout-payment'
 import { FedaPayApiError } from '../gateways/fedapay'
 import { upsertTransaction } from '../idempotence'
 import { verifyAndFetchStatus } from '../verify-transaction'
-import type { DirectCaptureParams, InitiateParams, NormalizedStatus, PaymentGateway } from '../gateway'
+import type { DirectCaptureParams, GatewayRefusal, InitiateParams, NormalizedStatus, PaymentGateway } from '../gateway'
 import { FailureReason } from '../types'
 
 const SKIP = !process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY
 const PAYMENT_TOKEN = 'tok_GUARD_capture_never_leaves'
 const MONEY = { amount: 100, currency: 'XOF' }
 const PHONE = { number: '+22966000001', country: 'BJ' }
+// The same number, normalized from the country rules of migration 0038:
+// dialing code removed, old 8-digit format completed with its prefix.
+const NORMALIZED = { number: '0166000001', country: 'BJ' }
 
 describe.skipIf(SKIP)('capture strategy — real DB, simulated gateway', () => {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -56,7 +59,6 @@ describe.skipIf(SKIP)('capture strategy — real DB, simulated gateway', () => {
   const fake: PaymentGateway = {
     name: 'fake',
     publicKey: 'pk_test',
-    environment: 'sandbox',
     async initiatePayment(params) {
       initiateCalls.push(params)
       await new Promise((r) => setTimeout(r, 50))
@@ -185,12 +187,12 @@ describe.skipIf(SKIP)('capture strategy — real DB, simulated gateway', () => {
     if (insertError) throw insertError
   }
 
-  async function openSession(): Promise<string> {
+  async function openSession(opts: { isTest?: boolean } = {}): Promise<string> {
     const tag = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     const { data: cust } = await db.from('customers').insert({ space_id: spaceId, email: `b-${tag}@integration.test` }).select('id').single()
     const { data: sess, error } = await db
       .from('checkout_sessions')
-      .insert({ payment_link_id: paymentLinkId, customer_id: cust.id, expires_at: new Date(Date.now() + 3_600_000).toISOString() })
+      .insert({ payment_link_id: paymentLinkId, customer_id: cust.id, expires_at: new Date(Date.now() + 3_600_000).toISOString(), is_test: opts.isTest ?? false })
       .select('id').single()
     if (error) throw error
     sessionIds.push(sess.id)
@@ -292,9 +294,9 @@ describe.skipIf(SKIP)('capture strategy — real DB, simulated gateway', () => {
       expect(captureCalls).toHaveLength(1)
       expect(rowsAtCapture).toEqual([1])
       const [row] = await rows(sess)
-      expect(captureCalls[0]).toEqual({ externalId: row.external_id, paymentToken: PAYMENT_TOKEN, gatewayMethodCode: code.direct, phone: PHONE })
+      expect(captureCalls[0]).toEqual({ externalId: row.external_id, paymentToken: PAYMENT_TOKEN, gatewayMethodCode: code.direct, phone: NORMALIZED })
       expect(row).toMatchObject({ capture_strategy: 'direct', payment_method_id: m.direct, payment_status: 'pending' })
-      expect(initiateCalls[0].customer.phone).toEqual(PHONE)
+      expect(initiateCalls[0].customer.phone).toEqual(NORMALIZED)
       expect(emitted(result)).not.toContain(PAYMENT_TOKEN)
     })
 
@@ -317,6 +319,104 @@ describe.skipIf(SKIP)('capture strategy — real DB, simulated gateway', () => {
       captureError = null
       expect(await startNewAttempt(sess, randomUUID(), deps, direct(m.direct))).toEqual({ kind: 'awaiting_confirmation' })
       expect(captureCalls).toHaveLength(2)
+    })
+
+    // --- refusal made visible (decisions of 21 Dec) -------------------------
+    const REFUSAL: GatewayRefusal = {
+      httpStatus: 422,
+      code: 'invalid_phone',
+      message: 'Le numéro 0166000001 est invalide',
+      fields: [{ name: 'phone_number', messages: ['Le numéro 0166000001 est invalide'] }],
+    }
+    const refused = () => new FedaPayApiError('FedaPay POST /transactions/x failed: HTTP 422', 422, ['phone_number'], REFUSAL)
+    const refusalLogs = () =>
+      consoleSpies
+        .flatMap((spy) => spy.mock.calls)
+        .map(([line]) => String(line))
+        .filter((line) => line.includes('gateway_request_refused'))
+        .map((line) => JSON.parse(line))
+
+    it('clear capture refusal → one structured server log: HTTP status, gateway code, field NAMES, our id and external_id — never the phone, the message or the token', async () => {
+      const sess = await openSession()
+      captureError = refused()
+
+      await startNewAttempt(sess, randomUUID(), deps, direct(m.direct)).catch(() => undefined)
+
+      const [row] = await rows(sess)
+      expect(refusalLogs()).toEqual([
+        { event: 'gateway_request_refused', step: 'capture', httpStatus: 422, gatewayErrorCode: 'invalid_phone', fields: ['phone_number'], transactionId: row.id, externalId: row.external_id, sessionId: sess },
+      ])
+      const everything = emitted()
+      for (const leaked of ['0166000001', '66000001', 'est invalide', PAYMENT_TOKEN]) expect(everything).not.toContain(leaked)
+    })
+
+    it('real checkout session → the refusal is NOT exposed (no diagnostic on the error)', async () => {
+      const sess = await openSession()
+      captureError = refused()
+      const err = (await startNewAttempt(sess, randomUUID(), deps, direct(m.direct)).catch((e: unknown) => e)) as CaptureRejectedError
+      expect(err).toBeInstanceOf(CaptureRejectedError)
+      expect(err.testDiagnostic).toBeNull()
+    })
+
+    it('TEST session (is_test) → the masked refusal travels with the error, for the test page only', async () => {
+      const sess = await openSession({ isTest: true })
+      captureError = refused()
+      const err = (await startNewAttempt(sess, randomUUID(), deps, direct(m.direct)).catch((e: unknown) => e)) as CaptureRejectedError
+      expect(err.testDiagnostic).toEqual(REFUSAL)
+      expect(JSON.stringify(err)).not.toContain('est invalide')
+    })
+
+    it('creation refused (4xx) → InitiationRejectedError, no row, the same log (no external_id yet); diagnostic for a test session only', async () => {
+      const real = await openSession()
+      const test = await openSession({ isTest: true })
+      onInitiate = async () => {
+        throw refused()
+      }
+
+      const errReal = (await startNewAttempt(real, randomUUID(), deps, direct(m.direct)).catch((e: unknown) => e)) as InitiationRejectedError
+      const errTest = (await startNewAttempt(test, randomUUID(), deps, direct(m.direct)).catch((e: unknown) => e)) as InitiationRejectedError
+
+      expect(errReal).toBeInstanceOf(InitiationRejectedError)
+      expect(errReal.testDiagnostic).toBeNull()
+      expect(errTest.testDiagnostic).toEqual(REFUSAL)
+      expect(await rows(real)).toHaveLength(0)
+      expect(captureCalls).toHaveLength(0)
+      expect(refusalLogs()).toEqual([
+        expect.objectContaining({ step: 'create', httpStatus: 422, gatewayErrorCode: 'invalid_phone', fields: ['phone_number'], externalId: null, sessionId: real }),
+        expect.objectContaining({ step: 'create', sessionId: test }),
+      ])
+      expect(emitted()).not.toContain('est invalide')
+    })
+
+    // --- phone normalization (decision of 21 Dec, rules from migration 0038) -
+    it.each([
+      ['old 8-digit format → country prefix added', { number: '66000001', country: 'BJ' }],
+      ['10 digits already prefixed → unchanged', { number: '0166000001', country: 'BJ' }],
+      ['typed with the dialing code', { number: '+2290166000001', country: 'BJ' }],
+    ])('%s, before ANY gateway call', async (_label, phone) => {
+      const sess = await openSession()
+      await startNewAttempt(sess, randomUUID(), deps, { paymentMethodId: m.direct, phone })
+      expect(initiateCalls[0].customer.phone).toEqual(NORMALIZED)
+      expect(captureCalls[0].phone).toEqual(NORMALIZED)
+    })
+
+    it('gateway noted as NOT taking the national prefix in direct collection → prefix removed just before the calls', async () => {
+      await db.from('gateways').update({ direct_phone_keeps_national_prefix: false }).eq('code', gatewayCode)
+      try {
+        const sess = await openSession()
+        await startNewAttempt(sess, randomUUID(), deps, { paymentMethodId: m.direct, phone: { number: '0166000001', country: 'BJ' } })
+        expect(captureCalls[0].phone).toEqual({ number: '66000001', country: 'BJ' })
+        expect(initiateCalls[0].customer.phone).toEqual({ number: '66000001', country: 'BJ' })
+      } finally {
+        await db.from('gateways').update({ direct_phone_keeps_national_prefix: true }).eq('code', gatewayCode)
+      }
+    })
+
+    it('number that cannot match the country rules → InvalidPhoneError before any gateway call', async () => {
+      const sess = await openSession()
+      const err = await startNewAttempt(sess, randomUUID(), deps, { paymentMethodId: m.direct, phone: { number: '016600000', country: 'BJ' } }).catch((e: unknown) => e)
+      expect(err).toBeInstanceOf(InvalidPhoneError)
+      expect(initiateCalls).toHaveLength(0)
     })
 
     it.each([

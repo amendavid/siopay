@@ -14,7 +14,7 @@ import { decryptJson, fromBytea } from '@/lib/crypto/encrypt'
 import { saveTestGatewayKeys, loadTestGatewayKeysStatus } from '../test-gateway-keys'
 
 const SKIP = !process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY
-const KEYS = { publicKey: 'pk_sandbox_GUARD_integration_public', secretKey: 'sk_sandbox_GUARD_integration_secret', environment: 'sandbox' as const }
+const KEYS = { publicKey: 'pk_live_GUARD_integration_public', secretKey: 'sk_live_GUARD_integration_secret' }
 
 describe.skipIf(SKIP)('test page vendor keys — real DB', () => {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -70,18 +70,18 @@ describe.skipIf(SKIP)('test page vendor keys — real DB', () => {
     expect(rows[0]).toMatchObject({ gateway: 'fedapay', currency: 'XOF', is_default: true, status: 'active' })
     const stored: string = rows[0].credentials_encrypted
     expect(stored).not.toContain(Buffer.from(KEYS.secretKey).toString('hex'))
-    expect(await decryptJson(fromBytea(stored))).toEqual({ secret_key: KEYS.secretKey, public_key: KEYS.publicKey, environment: 'sandbox' })
+    expect(await decryptJson(fromBytea(stored))).toEqual({ secret_key: KEYS.secretKey, public_key: KEYS.publicKey })
 
     expect(await loadTestGatewayKeysStatus(linkId)).toEqual({ savedAt: result.savedAt })
   })
 
   it('second save (new keys) → the SAME row is updated, never a second credential', async () => {
     const { data: before } = await db.from('gateway_credentials').select('id').eq('space_id', spaceId).single()
-    await saveTestGatewayKeys(linkId, { ...KEYS, secretKey: 'sk_live_GUARD_integration_second', environment: 'live' })
+    await saveTestGatewayKeys(linkId, { ...KEYS, secretKey: 'sk_live_GUARD_integration_second' })
 
     const { data: rows } = await db.from('gateway_credentials').select('id, credentials_encrypted').eq('space_id', spaceId)
     expect(rows).toHaveLength(1)
     expect(rows[0].id).toBe(before.id)
-    expect(await decryptJson(fromBytea(rows[0].credentials_encrypted))).toMatchObject({ secret_key: 'sk_live_GUARD_integration_second', environment: 'live' })
+    expect(await decryptJson(fromBytea(rows[0].credentials_encrypted))).toEqual({ secret_key: 'sk_live_GUARD_integration_second', public_key: KEYS.publicKey })
   })
 })

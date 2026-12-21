@@ -13,10 +13,10 @@ afterEach(() => {
   delete window.FedaPay
 })
 
-const params = { transactionId: '114700955', publicKey: 'pk_live_vendor', environment: 'live' as const }
+const params = { transactionId: '114700955', publicKey: 'pk_live_vendor' }
 
 describe('openFedaPayWidget', () => {
-  it('opens the widget with the transaction id ALONE, the public key and the environment — never an amount or a description', async () => {
+  it('opens the widget with the transaction id ALONE, the public key and environment live — never an amount, a description or a sandbox', async () => {
     await openFedaPayWidget({ ...params, onClosed: vi.fn() })
 
     const options = init.mock.calls[0][0]

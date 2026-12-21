@@ -3,12 +3,13 @@ import { z } from 'zod'
 import { createServerClient } from '@/lib/db/client'
 import { decryptJson, fromBytea } from '@/lib/crypto/encrypt'
 import { findTransactionByExternalId } from '@/lib/payments/idempotence'
-import type { DirectCaptureParams, InitiateParams, NormalizedStatus, PaymentGateway, PaymentInitResult } from '@/lib/payments/gateway'
+import type { DirectCaptureParams, GatewayRefusal, InitiateParams, NormalizedStatus, PaymentGateway, PaymentInitResult } from '@/lib/payments/gateway'
 import type { FailureReason, Money } from '@/lib/payments/types'
 import {
-  FEDAPAY_API_BASE_URLS,
+  FEDAPAY_API_BASE_URL,
   FEDAPAY_CAPTURE_TIMEOUT_MS,
   FEDAPAY_FAILURE_CODES,
+  FEDAPAY_SANDBOX_KEY_PREFIXES,
   FEDAPAY_STATUS_MAP,
   FEDAPAY_SUPPORTED_CURRENCY_DIV,
 } from './config'
@@ -21,13 +22,52 @@ export class UnexpectedGatewayStatusError extends Error {
 
 export class FedaPayApiError extends Error {
   name = 'FedaPayApiError'
+  /**
+   * What FedaPay said, keys and token masked — for the test page only
+   * (decision of 21 Dec). Not enumerable: it never reaches a serialized error,
+   * a log or Sentry, since its messages may quote buyer data.
+   */
+  declare readonly refusal: GatewayRefusal | null
   constructor(
     message: string,
     readonly status?: number,
     /** Names of the fields FedaPay rejected — never their values. */
     readonly errorFields: readonly string[] = [],
+    refusal: GatewayRefusal | null = null,
   ) {
     super(message)
+    Object.defineProperty(this, 'refusal', { value: refusal, enumerable: false })
+  }
+}
+
+const MASK = '[masqué]'
+const KEY_PATTERN = /\b[ps]k_[A-Za-z0-9]+_[A-Za-z0-9_-]+/g
+const MAX_TEXT = 300
+const MAX_FIELDS = 20
+
+/** Gateway text with every known secret and anything key-shaped masked. */
+function masked(text: string, secrets: readonly string[]): string {
+  let out = text
+  for (const secret of secrets) if (secret) out = out.split(secret).join(MASK)
+  return out.replace(KEY_PATTERN, MASK).slice(0, MAX_TEXT)
+}
+
+/** FedaPay error body → diagnostic. The body shape is not documented: only `message`, `error_code`/`code` and `errors` are read. */
+function refusalFrom(status: number, body: unknown, secrets: readonly string[]): GatewayRefusal {
+  const b = body && typeof body === 'object' ? (body as Record<string, unknown>) : {}
+  const code = [b.error_code, b.code].find((v): v is string => typeof v === 'string') ?? null
+  const errors = b.errors && typeof b.errors === 'object' ? (b.errors as Record<string, unknown>) : {}
+  const fields = Object.entries(errors)
+    .slice(0, MAX_FIELDS)
+    .map(([name, value]) => ({
+      name,
+      messages: (Array.isArray(value) ? value : [value]).filter((m): m is string => typeof m === 'string').map((m) => masked(m, secrets)),
+    }))
+  return {
+    httpStatus: status,
+    code: code === null ? null : masked(code, secrets),
+    message: typeof b.message === 'string' ? masked(b.message, secrets) : null,
+    fields,
   }
 }
 
@@ -45,10 +85,12 @@ export class UnsupportedCurrencyDivisorError extends Error {
 // ---------------------------------------------------------------------------
 // Credentials — decrypted JSON block from gateway_credentials.credentials_encrypted
 // ---------------------------------------------------------------------------
+// Live keys only (decision of 21 Dec). A field stored by an earlier version
+// of the keys form is ignored (zod drops unknown keys).
+const isTestModeKey = (key: string) => FEDAPAY_SANDBOX_KEY_PREFIXES.some((prefix) => key.startsWith(prefix))
 const FedaPayCredentialsSchema = z.object({
-  secret_key: z.string().min(1),
-  public_key: z.string().min(1).optional(),
-  environment: z.enum(['live', 'sandbox']),
+  secret_key: z.string().min(1).refine((key) => !isTestModeKey(key)),
+  public_key: z.string().min(1).refine((key) => !isTestModeKey(key)).optional(),
 })
 export type FedaPayCredentials = z.infer<typeof FedaPayCredentialsSchema>
 
@@ -107,29 +149,25 @@ interface CreateOptions {
 }
 
 export function createFedaPayGateway({ credentialId, credentials, fetch: fetchImpl = fetch }: CreateOptions): PaymentGateway {
-  const baseUrl = FEDAPAY_API_BASE_URLS[credentials.environment]
-
-  async function request(path: string, init: RequestInit = {}): Promise<unknown> {
+  async function request(path: string, init: RequestInit = {}, secrets: readonly string[] = []): Promise<unknown> {
     const headers = new Headers(init.headers)
     headers.set('Authorization', `Bearer ${credentials.secret_key}`)
     headers.set('Accept', 'application/json')
     if (init.body) headers.set('Content-Type', 'application/json')
 
-    const res = await fetchImpl(`${baseUrl}${path}`, { ...init, headers })
+    const res = await fetchImpl(`${FEDAPAY_API_BASE_URL}${path}`, { ...init, headers })
     if (!res.ok) {
-      // Status and rejected field NAMES only — the body may echo payment
-      // tokens or customer data, so it never reaches a message or a log.
-      const errorFields = await res
-        .json()
-        .then((b: unknown) => {
-          const errors = (b as { errors?: unknown } | null)?.errors
-          return errors && typeof errors === 'object' ? Object.keys(errors) : []
-        })
-        .catch(() => [])
+      // The message and the enumerable fields carry the status and the
+      // rejected field NAMES only — the body may echo payment tokens or
+      // customer data. What FedaPay said goes to `refusal` (not enumerable),
+      // masked, for the test page.
+      const body: unknown = await res.json().catch(() => null)
+      const refusal = refusalFrom(res.status, body, [credentials.secret_key, credentials.public_key ?? '', ...secrets])
       throw new FedaPayApiError(
         `FedaPay ${init.method ?? 'GET'} ${path.split('?')[0]} failed: HTTP ${res.status}`,
         res.status,
-        errorFields,
+        refusal.fields.map((field) => field.name),
+        refusal,
       )
     }
     return res.json()
@@ -138,7 +176,6 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
   return {
     name: GATEWAY_NAME,
     publicKey: credentials.public_key ?? null,
-    environment: credentials.environment,
 
     async initiatePayment(params: InitiateParams): Promise<PaymentInitResult> {
       const { email, firstName, lastName, phone } = params.customer
@@ -173,6 +210,7 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
             'FedaPay rejected a merchant_reference already used on this account (HTTP 400)',
             400,
             err.errorFields,
+            err.refusal,
           )
         }
         throw err
@@ -198,14 +236,18 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
       // Docs "send payment": POST /transactions/{mode} with the creation token.
       // Errors keep field names only (request()), so the token never leaks;
       // no retry here or upstream — a second call would ring the phone again.
-      await request(`/transactions/${encodeURIComponent(gatewayMethodCode)}`, {
-        method: 'POST',
-        signal: AbortSignal.timeout(FEDAPAY_CAPTURE_TIMEOUT_MS),
-        body: JSON.stringify({
-          token: paymentToken,
-          ...(phone ? { phone_number: { number: phone.number, country: phone.country.toLowerCase() } } : {}),
-        }),
-      })
+      await request(
+        `/transactions/${encodeURIComponent(gatewayMethodCode)}`,
+        {
+          method: 'POST',
+          signal: AbortSignal.timeout(FEDAPAY_CAPTURE_TIMEOUT_MS),
+          body: JSON.stringify({
+            token: paymentToken,
+            ...(phone ? { phone_number: { number: phone.number, country: phone.country.toLowerCase() } } : {}),
+          }),
+        },
+        [paymentToken],
+      )
     },
 
     async getTransactionStatus(externalId: string): Promise<NormalizedStatus | null> {
@@ -290,8 +332,8 @@ export async function loadFedaPayGateway(
   const decrypted = await decryptJson(fromBytea(data.credentials_encrypted as string))
   const credentials = FedaPayCredentialsSchema.safeParse(decrypted)
   if (!credentials.success) {
-    // Field names only — never values.
-    throw new Error(`gateway_credentials ${gatewayCredentialId} has an invalid FedaPay credentials shape`)
+    // Field names only — never values. Test-mode (sandbox) keys land here too.
+    throw new Error(`gateway_credentials ${gatewayCredentialId} has invalid FedaPay credentials (shape, or not live keys)`)
   }
 
   return createFedaPayGateway({ credentialId: gatewayCredentialId, credentials: credentials.data, fetch: opts.fetch })

@@ -30,7 +30,7 @@ vi.mock('@/lib/db/client', () => ({
 }))
 
 const TEST_KEY = 'q7m2Vx0Yb3rK9pT1sW4uZ6cE8gH0jL2nP5qR7tV9xA0='
-const credentials = { secret_key: 'sk_sandbox_abc', public_key: 'pk_sandbox_xyz', environment: 'sandbox' as const }
+const credentials = { secret_key: 'sk_live_abc', public_key: 'pk_live_xyz' }
 
 // ---------------------------------------------------------------------------
 // Fixtures — shape of GET /v1/transactions/{id}?include=currency, copied from
@@ -172,26 +172,22 @@ describe('normalizeFedaPayFailureReason', () => {
 // getTransactionStatus
 // ---------------------------------------------------------------------------
 describe('getTransactionStatus', () => {
-  it('calls GET /transactions/{id}?include=currency on the sandbox host with Bearer secret key', async () => {
+  it('calls GET /transactions/{id}?include=currency on the live host with Bearer secret key', async () => {
     const fetchMock = mockFetchOk(fedapayResponse({ status: 'approved' }))
     const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
     await gw.getTransactionStatus('123456')
 
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
-    expect(url).toBe('https://sandbox-api.fedapay.com/v1/transactions/123456?include=currency')
+    expect(url).toBe('https://api.fedapay.com/v1/transactions/123456?include=currency')
     expect(init.method ?? 'GET').toBe('GET')
-    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer sk_sandbox_abc')
+    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer sk_live_abc')
   })
 
-  it('uses the live host when credentials.environment = live', async () => {
-    const fetchMock = mockFetchOk(fedapayResponse({ status: 'approved' }))
-    const gw = createFedaPayGateway({
-      credentialId: 'cred-1',
-      credentials: { ...credentials, environment: 'live' },
-      fetch: fetchMock,
-    })
-    await gw.getTransactionStatus('123456')
-    expect(fetchMock.mock.calls[0][0]).toBe('https://api.fedapay.com/v1/transactions/123456?include=currency')
+  it('live only (decision of 21 Dec): the module has no sandbox host and no environment choice', () => {
+    for (const file of ['index.ts', 'config.ts']) {
+      const source = readFileSync(resolve(__dirname, '..', file), 'utf8')
+      expect(source).not.toMatch(/sandbox-api|environment/)
+    }
   })
 
   it('approved with matching amount → succeeded with money', async () => {
@@ -333,7 +329,7 @@ describe('getTransactionStatus', () => {
     const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
     const err = await gw.getTransactionStatus('123456').catch((e: Error) => e)
     expect(err).toBeInstanceOf(Error)
-    expect(String(err)).not.toContain('sk_sandbox_abc')
+    expect(String(err)).not.toContain('sk_live_abc')
   })
 
   it('malformed response body → throws, never guessed', async () => {
@@ -370,7 +366,7 @@ describe('initiatePayment', () => {
     await gw.initiatePayment(params)
 
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
-    expect(url).toBe('https://sandbox-api.fedapay.com/v1/transactions')
+    expect(url).toBe('https://api.fedapay.com/v1/transactions')
     expect(init.method).toBe('POST')
     expect(JSON.parse(init.body as string)).toMatchObject({
       amount: 100,
@@ -450,7 +446,7 @@ describe('initiatePayment', () => {
       const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: vi.fn<typeof fetch>(async () => res) })
       const err = (await gw.initiatePayment(params).catch((e: Error) => e)) as Error
       const text = `${err.name} ${err.message} ${JSON.stringify(err)}`
-      expect(text).not.toContain('sk_sandbox_abc')
+      expect(text).not.toContain('sk_live_abc')
       expect(text).not.toContain('tok_LEAK')
       expect(text).not.toContain("n'est pas disponible")
     }
@@ -471,10 +467,10 @@ describe('captureDirect', () => {
     await gw.captureDirect({ ...capture, phone: { number: '+22966000001', country: 'BJ' } })
 
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
-    expect(url).toBe('https://sandbox-api.fedapay.com/v1/transactions/mtn_open')
+    expect(url).toBe('https://api.fedapay.com/v1/transactions/mtn_open')
     expect(init.method).toBe('POST')
     expect(JSON.parse(init.body as string)).toEqual({ token: 'tok_SECRET_capture', phone_number: { number: '+22966000001', country: 'bj' } })
-    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer sk_sandbox_abc')
+    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer sk_live_abc')
   })
 
   it('bounds the capture call with a timeout signal (a hung call is an uncertain outcome, never an endless wait)', async () => {
@@ -495,7 +491,7 @@ describe('captureDirect', () => {
     const fetchMock = mockFetchOk({})
     const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
     await gw.captureDirect({ ...capture, gatewayMethodCode: '../payouts' })
-    expect(fetchMock.mock.calls[0][0]).toBe('https://sandbox-api.fedapay.com/v1/transactions/..%2Fpayouts')
+    expect(fetchMock.mock.calls[0][0]).toBe('https://api.fedapay.com/v1/transactions/..%2Fpayouts')
   })
 
   it('HTTP error → throws once, never retried; the error carries neither the token, the key nor the body', async () => {
@@ -510,7 +506,56 @@ describe('captureDirect', () => {
     expect(err.errorFields).toEqual(['phone_number'])
     expect(fetchMock).toHaveBeenCalledTimes(1)
     const text = `${err.message} ${JSON.stringify(err)}`
-    for (const leaked of ['tok_SECRET_capture', 'sk_sandbox_abc', 'invalide']) expect(text).not.toContain(leaked)
+    for (const leaked of ['tok_SECRET_capture', 'sk_live_abc', 'invalide']) expect(text).not.toContain(leaked)
+  })
+
+  it('refusal (test page diagnostic, decision of 21 Dec): HTTP status, code, message and per-field messages — token and keys masked, never enumerable', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      new Response(
+        JSON.stringify({
+          message: 'Paiement refusé pour tok_SECRET_capture (clé sk_live_abc)',
+          error_code: 'invalid_phone',
+          errors: { phone_number: ['Le numéro est invalide'], token: 'tok_SECRET_capture expiré' },
+        }),
+        { status: 422 },
+      ),
+    )
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
+
+    const err = (await gw.captureDirect(capture).catch((e: Error) => e)) as FedaPayApiError
+
+    expect(err.refusal).toEqual({
+      httpStatus: 422,
+      code: 'invalid_phone',
+      message: 'Paiement refusé pour [masqué] (clé [masqué])',
+      fields: [
+        { name: 'phone_number', messages: ['Le numéro est invalide'] },
+        { name: 'token', messages: ['[masqué] expiré'] },
+      ],
+    })
+    expect(Object.keys(err)).not.toContain('refusal')
+    expect(JSON.stringify(err)).not.toContain('invalid')
+  })
+
+  it('refusal with an unreadable body → status only, no message, no field', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response('<html>Bad request</html>', { status: 400 }))
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
+    const err = (await gw.captureDirect(capture).catch((e: Error) => e)) as FedaPayApiError
+    expect(err.refusal).toEqual({ httpStatus: 400, code: null, message: null, fields: [] })
+  })
+
+  it('creation refused (4xx) → the same diagnostic is attached', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({ message: 'Données invalides', errors: { 'customer.phone_number.number': ['invalide'] } }), { status: 422 }),
+    )
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
+    const err = (await gw.initiatePayment({ transactionId: '00000000-0000-4000-8000-000000000002', money: { amount: 100, currency: 'XOF' }, description: 'Test offer', customer: { email: 'buyer@example.test' } }).catch((e: Error) => e)) as FedaPayApiError
+    expect(err.refusal).toEqual({
+      httpStatus: 422,
+      code: null,
+      message: 'Données invalides',
+      fields: [{ name: 'customer.phone_number.number', messages: ['invalide'] }],
+    })
   })
 })
 
@@ -538,19 +583,16 @@ describe('reported payment method', () => {
 describe('publicKey', () => {
   it("exposes the vendor's public key from its own credentials (never an environment variable)", () => {
     const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials })
-    expect(gw.publicKey).toBe('pk_sandbox_xyz')
+    expect(gw.publicKey).toBe('pk_live_xyz')
   })
 
-  it.each(['live', 'sandbox'] as const)(
-    "exposes the widget environment from the vendor's own credentials (%s), never guessed by the browser",
-    (environment) => {
-      const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials: { ...credentials, environment } })
-      expect(gw.environment).toBe(environment)
-    },
-  )
+  it('exposes no environment: the widget is always opened in live, fixed by the server', () => {
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials })
+    expect(gw).not.toHaveProperty('environment')
+  })
 
   it('is null when the vendor credentials carry no public key', () => {
-    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials: { secret_key: 'sk', environment: 'sandbox' } })
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials: { secret_key: 'sk_live_only' } })
     expect(gw.publicKey).toBeNull()
   })
 })
@@ -577,7 +619,7 @@ describe('loadFedaPayGateway', () => {
     await gw.getTransactionStatus('123456')
 
     const init = fetchMock.mock.calls[0][1] as RequestInit
-    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer sk_sandbox_abc')
+    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer sk_live_abc')
   })
 
   it('rejects an unknown credential id', async () => {
@@ -595,8 +637,28 @@ describe('loadFedaPayGateway', () => {
     await expect(loadFedaPayGateway('cred-1')).rejects.toThrow()
   })
 
+  it.each([
+    ['sandbox secret key', { secret_key: 'sk_sandbox_abc', public_key: 'pk_live_xyz' }],
+    ['sandbox public key', { secret_key: 'sk_live_abc', public_key: 'pk_sandbox_xyz' }],
+  ])('rejects stored %s (live only, decision of 21 Dec) — the error never echoes the key', async (_label, stored) => {
+    const blob = toBytea(await encryptJson(stored))
+    mockMaybeSingle.mockResolvedValue({ data: await credentialRow({ credentials_encrypted: blob }), error: null })
+    const err = (await loadFedaPayGateway('cred-1').catch((e: Error) => e)) as Error
+    expect(err).toBeInstanceOf(Error)
+    expect(`${err.message} ${JSON.stringify(err)}`).not.toMatch(/sk_|pk_/)
+  })
+
+  it('stored credentials from before the decision (environment field) are read as live, the field ignored', async () => {
+    const blob = toBytea(await encryptJson({ ...credentials, environment: 'sandbox' }))
+    mockMaybeSingle.mockResolvedValue({ data: await credentialRow({ credentials_encrypted: blob }), error: null })
+    const fetchMock = mockFetchOk(fedapayResponse({ status: 'approved' }))
+    const gw = await loadFedaPayGateway('cred-1', { fetch: fetchMock })
+    await gw.getTransactionStatus('123456')
+    expect(fetchMock.mock.calls[0][0]).toBe('https://api.fedapay.com/v1/transactions/123456?include=currency')
+  })
+
   it('rejects decrypted credentials with a missing secret_key', async () => {
-    const bad = toBytea(await encryptJson({ public_key: 'pk', environment: 'sandbox' }))
+    const bad = toBytea(await encryptJson({ public_key: 'pk_live_xyz' }))
     mockMaybeSingle.mockResolvedValue({ data: await credentialRow({ credentials_encrypted: bad }), error: null })
     await expect(loadFedaPayGateway('cred-1')).rejects.toThrow()
   })

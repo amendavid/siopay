@@ -22,7 +22,7 @@ describe.skipIf(SKIP)('test checkout page — real DB', () => {
   let offerId: string
   let linkWithPrice: string
   let linkWithoutPrice: string
-  const m = { direct: '', widgetOnly: '', disabled: '' }
+  const m = { direct: '', widgetOnly: '', disabled: '', otherCountry: '' }
   const ts = Date.now()
   const email = (tag: string) => `buyer-${tag}-${ts}@siopay-integration.test`
 
@@ -35,9 +35,12 @@ describe.skipIf(SKIP)('test checkout page — real DB', () => {
     if (gwErr) throw gwErr
 
     // Names chosen so the expected order (fr collation) is not insertion order.
-    const names = { direct: `Zeta direct ${ts}`, widgetOnly: `Alpha widget ${ts}`, disabled: `Beta disabled ${ts}` }
+    const names = { direct: `Zeta direct ${ts}`, widgetOnly: `Alpha widget ${ts}`, disabled: `Beta disabled ${ts}`, otherCountry: `Gamma other country ${ts}` }
+    // Country of each method = our data (payment_methods.country_code): the
+    // page filters on it, never on a country name in the code.
+    const countryOf = { direct: 'BJ', widgetOnly: 'BJ', disabled: 'BJ', otherCountry: 'TG' }
     for (const key of Object.keys(m) as (keyof typeof m)[]) {
-      const { data, error } = await db.from('payment_methods').insert({ name: names[key] }).select('id').single()
+      const { data, error } = await db.from('payment_methods').insert({ name: names[key], country_code: countryOf[key] }).select('id').single()
       if (error) throw error
       m[key] = data.id
     }
@@ -45,6 +48,7 @@ describe.skipIf(SKIP)('test checkout page — real DB', () => {
       { gateway_code: gatewayCode, payment_method_id: m.direct, gateway_method_code: `d_${ts}` },
       { gateway_code: gatewayCode, payment_method_id: m.widgetOnly, gateway_method_code: `w_${ts}` },
       { gateway_code: gatewayCode, payment_method_id: m.disabled, gateway_method_code: `x_${ts}` },
+      { gateway_code: gatewayCode, payment_method_id: m.otherCountry, gateway_method_code: `o_${ts}` },
     ])
     if (gmErr) throw gmErr
     const { error: stErr } = await db.from('gateway_method_strategies').insert([
@@ -53,12 +57,14 @@ describe.skipIf(SKIP)('test checkout page — real DB', () => {
       { gateway_code: gatewayCode, payment_method_id: m.widgetOnly, strategy: 'widget' },
       { gateway_code: gatewayCode, payment_method_id: m.disabled, strategy: 'direct' },
       { gateway_code: gatewayCode, payment_method_id: m.disabled, strategy: 'widget' },
+      { gateway_code: gatewayCode, payment_method_id: m.otherCountry, strategy: 'direct' },
     ])
     if (stErr) throw stErr
     // Plain inserts (never an upsert on this table: see AGENTS.md).
     const { error: polErr } = await db.from('gateway_method_policies').insert([
       { gateway_code: gatewayCode, payment_method_id: m.direct, strategy: 'direct', is_enabled: true, changed_by: 'integration-test' },
       { gateway_code: gatewayCode, payment_method_id: m.disabled, strategy: 'direct', is_enabled: false, changed_by: 'integration-test' },
+      { gateway_code: gatewayCode, payment_method_id: m.otherCountry, strategy: 'direct', is_enabled: true, changed_by: 'integration-test' },
     ])
     if (polErr) throw polErr
 
@@ -175,7 +181,8 @@ describe.skipIf(SKIP)('test checkout page — real DB', () => {
         title: 'Link with its own price',
         price: { amount: 100, currency: 'XOF' },
         phone: { number: '+22966000003', country: 'BJ' },
-        // widget-only and disabled-direct methods go through the widget
+        // widget-only and disabled-direct methods go through the widget; the
+        // other country's direct method is not offered to this buyer
         directChoices: [{ paymentMethodId: m.direct, name: `Zeta direct ${ts}` }],
       })
     })
@@ -204,6 +211,13 @@ describe.skipIf(SKIP)('test checkout page — real DB', () => {
           .eq('gateway_code', gatewayCode)
           .eq('payment_method_id', m.disabled)
       }
+    })
+
+    it('country chosen at step 1 → only that country’s direct methods (from our data); another country → its own', async () => {
+      const bj = await startTestCheckoutSession(linkWithPrice, { email: email('country-bj'), phone: '+22966000007', country: 'BJ' })
+      const tg = await startTestCheckoutSession(linkWithPrice, { email: email('country-tg'), phone: '+22890000007', country: 'TG' })
+      expect((await loadTestCheckout(bj))?.directChoices.map((c) => c.paymentMethodId)).toEqual([m.direct])
+      expect((await loadTestCheckout(tg))?.directChoices.map((c) => c.paymentMethodId)).toEqual([m.otherCountry])
     })
 
     it('a session that is NOT a test session → null (the page never shows it)', async () => {

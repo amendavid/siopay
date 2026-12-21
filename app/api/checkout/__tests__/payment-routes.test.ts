@@ -12,6 +12,7 @@ import {
   startNewAttempt,
   onWidgetClosed,
   CaptureRejectedError,
+  InitiationRejectedError,
   InvalidPhoneError,
   PaymentUnavailableError,
   SessionClosedError,
@@ -86,6 +87,24 @@ describe.each(actions)('POST payment/$name — shared answers', ({ route, mock, 
     const res = await route(post(body), ctx())
     expect(res.status).toBe(422)
     expect(await res.json()).toEqual({ error: 'capture_rejected' })
+  })
+
+  it('capture refused on a TEST session → the masked gateway refusal is added, for the test page (decision of 21 Dec)', async () => {
+    mock.mockRejectedValue(new CaptureRejectedError('tx-1', '114700955', { httpStatus: 422, code: 'invalid_phone', message: 'Le numéro est invalide', fields: [{ name: 'phone_number', messages: ['invalide'] }] }))
+    const res = await route(post(body), ctx())
+    expect(res.status).toBe(422)
+    expect(await res.json()).toEqual({ error: 'capture_rejected', gatewayError: { httpStatus: 422, code: 'invalid_phone', message: 'Le numéro est invalide', fields: [{ name: 'phone_number', messages: ['invalide'] }] } })
+  })
+
+  it('creation clearly refused (4xx) → 422 initiation_rejected; the refusal only when the session is a test one', async () => {
+    mock.mockRejectedValueOnce(new InitiationRejectedError('tx-1', null))
+    const real = await route(post(body), ctx())
+    expect(real.status).toBe(422)
+    expect(await real.json()).toEqual({ error: 'initiation_rejected' })
+
+    mock.mockRejectedValueOnce(new InitiationRejectedError('tx-2', { httpStatus: 422, code: 'invalid_phone', message: 'Le numéro est invalide', fields: [{ name: 'phone_number', messages: ['invalide'] }] }))
+    const test = await route(post(body), ctx())
+    expect(await test.json()).toEqual({ error: 'initiation_rejected', gatewayError: { httpStatus: 422, code: 'invalid_phone', message: 'Le numéro est invalide', fields: [{ name: 'phone_number', messages: ['invalide'] }] } })
   })
 
   it('phone or country invalid for a direct capture → 400 invalid_phone', async () => {

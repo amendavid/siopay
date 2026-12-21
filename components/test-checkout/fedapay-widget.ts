@@ -5,7 +5,7 @@ export const FEDAPAY_CHECKOUT_SCRIPT = 'https://cdn.fedapay.com/checkout.js?v=1.
 
 export interface FedaPayWidgetOptions {
   public_key: string
-  environment: 'live' | 'sandbox'
+  environment: 'live'
   transaction: { id: number }
   onComplete: (response: unknown) => void
 }
@@ -42,13 +42,13 @@ function loadFedaPay(): Promise<FedaPayGlobal> {
 export async function openFedaPayWidget(params: {
   transactionId: string
   publicKey: string
-  environment: 'live' | 'sandbox'
   onClosed: (completed: boolean) => void
 }): Promise<void> {
   const FedaPay = await loadFedaPay()
   FedaPay.init({
     public_key: params.publicKey,
-    environment: params.environment,
+    // Always live (decision of 21 Dec): no test mode is ever opened.
+    environment: 'live',
     transaction: { id: Number(params.transactionId) },
     onComplete: (response) => {
       const reason = (response as { reason?: unknown } | null)?.reason

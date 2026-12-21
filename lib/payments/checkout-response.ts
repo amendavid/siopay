@@ -1,12 +1,14 @@
 import * as Sentry from '@sentry/nextjs'
 import {
   CaptureRejectedError,
+  InitiationRejectedError,
   InvalidPhoneError,
   PaymentUnavailableError,
   SessionClosedError,
   SessionNotFoundError,
   type PaymentResult,
 } from './checkout-payment'
+import type { GatewayRefusal } from './gateway'
 
 /** HTTP answer for a reopen / new-attempt result. */
 export function paymentResponse(result: PaymentResult): Response {
@@ -16,8 +18,8 @@ export function paymentResponse(result: PaymentResult): Response {
   if (result.kind === 'awaiting_confirmation') return Response.json({ awaitingConfirmation: true })
   // Exactly these three fields reach the browser: the widget is opened with
   // the gateway transaction id alone (an amount would make FedaPay create its
-  // own transaction), the vendor's public key, and the environment decided
-  // server-side from the vendor's credentials.
+  // own transaction), the vendor's public key, and the environment — always
+  // live, fixed by the server (decision of 21 Dec).
   return Response.json({ transactionId: result.transactionId, publicKey: result.publicKey, environment: result.environment })
 }
 
@@ -29,7 +31,16 @@ export function paymentErrorResponse(err: unknown): Response {
   if (err instanceof InvalidPhoneError) return Response.json({ error: 'invalid_phone' }, { status: 400 })
   // Clear refusal: nothing reached the phone, the UI may offer a new attempt
   // at once. Already reported to Sentry with its ids; never retried.
-  if (err instanceof CaptureRejectedError) return Response.json({ error: 'capture_rejected' }, { status: 422 })
+  // The gateway's own words are added for TEST sessions only (decision of 21
+  // Dec: test page diagnostic, never the real checkout); secrets are masked.
+  if (err instanceof CaptureRejectedError) return Response.json(withTestDiagnostic('capture_rejected', err.testDiagnostic), { status: 422 })
+  // Creation clearly refused: nothing exists at the gateway, a new attempt
+  // (new reference) can be offered at once. Already reported to Sentry.
+  if (err instanceof InitiationRejectedError) return Response.json(withTestDiagnostic('initiation_rejected', err.testDiagnostic), { status: 422 })
   Sentry.captureException(err)
   return Response.json({ error: 'payment_unavailable' }, { status: 500 })
+}
+
+function withTestDiagnostic(error: string, diagnostic: GatewayRefusal | null): { error: string; gatewayError?: GatewayRefusal } {
+  return diagnostic ? { error, gatewayError: diagnostic } : { error }
 }

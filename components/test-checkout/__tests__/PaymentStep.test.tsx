@@ -74,7 +74,7 @@ describe('PaymentStep — step 2 of the S4 test checkout', () => {
 
     await waitFor(() => expect(openFedaPayWidget).toHaveBeenCalledTimes(1))
     expect(bodyOf(calls('attempts')[0] as [string, RequestInit])).toEqual({ attemptKey: expect.any(String) })
-    expect(vi.mocked(openFedaPayWidget).mock.calls[0][0]).toMatchObject({ transactionId: '114700955', publicKey: 'pk_live_vendor', environment: 'live' })
+    expect(vi.mocked(openFedaPayWidget).mock.calls[0][0]).toMatchObject({ transactionId: '114700955', publicKey: 'pk_live_vendor' })
   })
 
   it('widget closed → only a "closed" trigger is sent (no onComplete data), then the server status is asked', async () => {
@@ -112,6 +112,36 @@ describe('PaymentStep — step 2 of the S4 test checkout', () => {
 
     await screen.findByText(/Paiement reçu/)
     expect(calls('reopen')).toHaveLength(2)
+  })
+
+  it('test page: the real gateway refusal is shown (HTTP status, code, message, fields) — decision of 21 Dec', async () => {
+    answers.attempts = [
+      {
+        status: 422,
+        body: {
+          error: 'capture_rejected',
+          gatewayError: { httpStatus: 422, code: 'invalid_phone', message: 'Numéro invalide', fields: [{ name: 'phone_number', messages: ['format incorrect'] }] },
+        },
+      },
+    ]
+    render(<PaymentStep {...props} />)
+    fireEvent.click(screen.getByRole('button', { name: /MTN Mobile Money Bénin/ }))
+
+    const box = await screen.findByTestId('gateway-error')
+    expect(box.textContent).toContain('HTTP 422')
+    expect(box.textContent).toContain('invalid_phone')
+    expect(box.textContent).toContain('Numéro invalide')
+    expect(box.textContent).toContain('phone_number')
+    expect(box.textContent).toContain('format incorrect')
+    expect((screen.getByRole('button', { name: /MTN Mobile Money Bénin/ }) as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('creation refused (initiation_rejected) → message and a new attempt possible at once', async () => {
+    answers.attempts = [{ status: 422, body: { error: 'initiation_rejected' } }]
+    render(<PaymentStep {...props} />)
+    fireEvent.click(screen.getByRole('button', { name: /MTN Mobile Money Bénin/ }))
+    await screen.findByText(/passerelle a refusé de créer le paiement/i)
+    expect(screen.queryByTestId('gateway-error')).toBeNull()
   })
 
   it('no direct method available → only the widget option is offered', () => {

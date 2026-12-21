@@ -21,6 +21,7 @@ import {
   onWidgetClosed,
   AttemptNotRecordedError,
   SessionClosedError,
+  InitiationRejectedError,
 } from '../checkout-payment'
 import { upsertTransaction, writeTransactionStatus } from '../idempotence'
 import { verifyAndFetchStatus } from '../verify-transaction'
@@ -66,7 +67,6 @@ function fakeGateway(): FakeGateway {
   fake.gateway = {
     name: 'fake',
     publicKey: PUBLIC_KEY,
-    environment: 'sandbox',
     captureDirect: async () => {
       throw new Error('direct capture is never called in this test')
     },
@@ -264,7 +264,7 @@ describe.skipIf(SKIP)('reopenPayment / startNewAttempt / onWidgetClosed — real
       expect(row.external_id).toMatch(/^fake-/)
       expect(row.attempt_key).toBe(key)
       expect(row.payment_status).toBe('pending')
-      expect(result).toEqual({ kind: 'widget', transactionId: row.external_id, publicKey: PUBLIC_KEY, environment: 'sandbox' })
+      expect(result).toEqual({ kind: 'widget', transactionId: row.external_id, publicKey: PUBLIC_KEY, environment: 'live' })
     })
 
     it('reads the price from the payment link when it overrides the offer', async () => {
@@ -310,7 +310,11 @@ describe.skipIf(SKIP)('reopenPayment / startNewAttempt / onWidgetClosed — real
       const sess = await createSession()
       fake.initiateError = new DuplicateMerchantReferenceError('FedaPay rejected a merchant_reference already used on this account (HTTP 400)', 400, ['merchant_reference'])
 
-      await expect(startNewAttempt(sess, randomUUID(), deps())).rejects.toBeInstanceOf(DuplicateMerchantReferenceError)
+      // A clear creation refusal (4xx) → InitiationRejectedError, the classified
+      // gateway error kept as its cause; the next attempt gets a NEW reference.
+      const err = (await startNewAttempt(sess, randomUUID(), deps()).catch((e: unknown) => e)) as InitiationRejectedError
+      expect(err).toBeInstanceOf(InitiationRejectedError)
+      expect(err.cause).toBeInstanceOf(DuplicateMerchantReferenceError)
 
       expect(fake.initiateCalls).toHaveLength(1)
       expect(await rows(sess)).toEqual([])
@@ -386,7 +390,7 @@ describe.skipIf(SKIP)('reopenPayment / startNewAttempt / onWidgetClosed — real
       const all = await rows(sess)
       expect(all).toHaveLength(2)
       expect(all[0].payment_status).toBe(previous.payment_status) // left untouched
-      expect(result).toEqual({ kind: 'widget', transactionId: all[1].external_id, publicKey: PUBLIC_KEY, environment: 'sandbox' })
+      expect(result).toEqual({ kind: 'widget', transactionId: all[1].external_id, publicKey: PUBLIC_KEY, environment: 'live' })
       const fields = { reason, sessionId: sess, transactionId: previous.id, externalId: previous.external_id }
       expect(Sentry.captureMessage).toHaveBeenCalledWith(expect.any(String), { level: 'warning', extra: fields })
       const logged = consoleSpies.flatMap((s) => s.mock.calls.map((c) => String(c[0]))).filter((l) => l.startsWith('{'))
@@ -442,7 +446,7 @@ describe.skipIf(SKIP)('reopenPayment / startNewAttempt / onWidgetClosed — real
       const result = await startNewAttempt(sess, key, deps())
 
       expect((await rows(sess)).map((r) => r.external_id)).toEqual([winnerExt])
-      expect(result).toEqual({ kind: 'widget', transactionId: winnerExt, publicKey: PUBLIC_KEY, environment: 'sandbox' })
+      expect(result).toEqual({ kind: 'widget', transactionId: winnerExt, publicKey: PUBLIC_KEY, environment: 'live' })
       expect(Sentry.captureMessage).toHaveBeenCalledWith(
         expect.any(String),
         expect.objectContaining({

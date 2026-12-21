@@ -20,7 +20,7 @@ const fieldClass = 'w-full rounded-md border border-ink-300 bg-white px-3 py-2 t
 // Fixed time zone: the same text on the server render and in the browser.
 const SAVED_AT_FORMAT = new Intl.DateTimeFormat('fr-FR', { dateStyle: 'long', timeStyle: 'short', timeZone: 'UTC' })
 
-/** FedaPay keys of the test vendor (S4 test page). Write-only: the fields are never prefilled. */
+/** FedaPay LIVE keys of the test vendor (S4 test page). Write-only: the fields are never prefilled. */
 export function GatewayKeysForm({ paymentLinkId, savedAt, action }: GatewayKeysFormProps) {
   const [state, formAction, pending] = useActionState(action, { error: null, savedAt: null })
   const lastSaved = state.savedAt ?? savedAt
@@ -41,17 +41,6 @@ export function GatewayKeysForm({ paymentLinkId, savedAt, action }: GatewayKeysF
       <label className="flex flex-col gap-1 text-sm text-ink-700">
         Clé secrète FedaPay
         <input name="secretKey" type="password" required autoComplete="off" className={fieldClass} />
-      </label>
-
-      <label className="flex flex-col gap-1 text-sm text-ink-700">
-        Environnement
-        <select name="environment" required defaultValue="" className={fieldClass}>
-          <option value="" disabled>
-            Choisir
-          </option>
-          <option value="sandbox">sandbox</option>
-          <option value="live">live</option>
-        </select>
       </label>
 
       {state.error && (

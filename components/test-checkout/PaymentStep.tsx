@@ -20,11 +20,32 @@ const POLL_MS = 5_000
 
 const ERRORS: Record<string, string> = {
   capture_rejected: "La demande a été refusée par l'opérateur ou la passerelle. Vous pouvez réessayer.",
+  initiation_rejected: 'La passerelle a refusé de créer le paiement. Vous pouvez réessayer.',
   invalid_phone: 'Numéro de téléphone ou pays invalide pour ce moyen de paiement.',
   new_attempt_required: "La demande précédente n'a pas abouti. Vous pouvez faire une nouvelle tentative.",
   session_closed: 'Cette session de paiement est close.',
 }
 const GENERIC_ERROR = 'Le paiement est momentanément indisponible. Réessayez.'
+
+/** The gateway's own refusal, sent for TEST sessions only (decision of 21 Dec). */
+interface GatewayError {
+  httpStatus: number
+  code: string | null
+  message: string | null
+  fields: { name: string; messages: string[] }[]
+}
+
+function gatewayErrorFrom(body: Record<string, unknown>): GatewayError | null {
+  const g = body.gatewayError
+  if (!g || typeof g !== 'object' || typeof (g as GatewayError).httpStatus !== 'number') return null
+  const e = g as GatewayError
+  return {
+    httpStatus: e.httpStatus,
+    code: typeof e.code === 'string' ? e.code : null,
+    message: typeof e.message === 'string' ? e.message : null,
+    fields: Array.isArray(e.fields) ? e.fields.filter((f) => typeof f?.name === 'string' && Array.isArray(f.messages)) : [],
+  }
+}
 
 async function readJson(res: Response): Promise<Record<string, unknown>> {
   if (res.status === 204) return {}
@@ -40,6 +61,7 @@ async function readJson(res: Response): Promise<Record<string, unknown>> {
 export function PaymentStep({ sessionId, title, price, directChoices, phone }: PaymentStepProps) {
   const [phase, setPhase] = useState<Phase>('choose')
   const [notice, setNotice] = useState<string | null>(null)
+  const [gatewayError, setGatewayError] = useState<GatewayError | null>(null)
   const [busy, setBusy] = useState(false)
   const base = `/api/checkout/${sessionId}/payment`
 
@@ -65,6 +87,7 @@ export function PaymentStep({ sessionId, title, price, directChoices, phone }: P
   async function startAttempt(choice: { paymentMethodId: string } | null) {
     setBusy(true)
     setNotice(null)
+    setGatewayError(null)
     try {
       const res = await fetch(`${base}/attempts`, {
         method: 'POST',
@@ -83,7 +106,6 @@ export function PaymentStep({ sessionId, title, price, directChoices, phone }: P
         await openFedaPayWidget({
           transactionId: body.transactionId,
           publicKey: body.publicKey,
-          environment: body.environment === 'live' ? 'live' : 'sandbox',
           onClosed: async () => {
             // A trigger only: the server re-checks by GET and decides.
             await fetch(`${base}/closed`, { method: 'POST' })
@@ -93,6 +115,7 @@ export function PaymentStep({ sessionId, title, price, directChoices, phone }: P
         return
       }
       setNotice(ERRORS[String(body.error)] ?? GENERIC_ERROR)
+      setGatewayError(gatewayErrorFrom(body))
     } catch {
       setNotice(GENERIC_ERROR)
     } finally {
@@ -129,6 +152,24 @@ export function PaymentStep({ sessionId, title, price, directChoices, phone }: P
             <p role="alert" className="text-sm text-danger-500">
               {notice}
             </p>
+          )}
+          {gatewayError && (
+            <div data-testid="gateway-error" className="rounded-md border border-danger-500 p-3 text-sm text-ink-900">
+              <p className="font-semibold">
+                Réponse de la passerelle (page de test) : HTTP {gatewayError.httpStatus}
+                {gatewayError.code ? ` — ${gatewayError.code}` : ''}
+              </p>
+              {gatewayError.message && <p>{gatewayError.message}</p>}
+              {gatewayError.fields.length > 0 && (
+                <ul className="list-disc pl-5">
+                  {gatewayError.fields.map((field) => (
+                    <li key={field.name}>
+                      <code>{field.name}</code> : {field.messages.join(' ; ')}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           )}
 
           <div className="flex flex-col gap-2">

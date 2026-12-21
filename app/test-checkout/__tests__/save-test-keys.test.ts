@@ -12,8 +12,8 @@ import { saveTestGatewayKeys } from '@/lib/checkout/test-gateway-keys'
 import { saveTestKeys } from '../actions'
 
 const LINK = '0b1c2d3e-4f50-4617-8899-aabbccddeeff'
-const PUBLIC_KEY = 'pk_sandbox_GUARD_public'
-const SECRET_KEY = 'sk_sandbox_GUARD_secret'
+const PUBLIC_KEY = 'pk_live_GUARD_public'
+const SECRET_KEY = 'sk_live_GUARD_secret'
 const INITIAL = { error: null, savedAt: null }
 
 function form(fields: Record<string, string>): FormData {
@@ -21,7 +21,7 @@ function form(fields: Record<string, string>): FormData {
   for (const [k, v] of Object.entries(fields)) data.set(k, v)
   return data
 }
-const valid = () => form({ link: LINK, publicKey: PUBLIC_KEY, secretKey: SECRET_KEY, environment: 'sandbox' })
+const valid = () => form({ link: LINK, publicKey: PUBLIC_KEY, secretKey: SECRET_KEY })
 
 let consoleSpies: ReturnType<typeof vi.spyOn>[] = []
 beforeEach(() => {
@@ -57,17 +57,23 @@ describe('saveTestKeys — server action of the vendor keys form', () => {
 
     expect(state).toEqual({ error: null, savedAt: '2026-12-19T15:20:00.000Z' })
     expect(JSON.stringify(state)).not.toContain('GUARD')
-    expect(saveTestGatewayKeys).toHaveBeenCalledWith(LINK, { publicKey: PUBLIC_KEY, secretKey: SECRET_KEY, environment: 'sandbox' })
+    expect(saveTestGatewayKeys).toHaveBeenCalledWith(LINK, { publicKey: PUBLIC_KEY, secretKey: SECRET_KEY })
   })
 
-  it('invalid field → field error, nothing saved', async () => {
-    const state = await saveTestKeys(INITIAL, form({ link: LINK, publicKey: PUBLIC_KEY, secretKey: SECRET_KEY, environment: 'prod' }))
-    expect(state).toEqual({ error: 'Environnement invalide.', savedAt: null })
+  it('sandbox keys → refused (live only, decision of 21 Dec), nothing saved, the key not echoed', async () => {
+    const state = await saveTestKeys(INITIAL, form({ link: LINK, publicKey: 'pk_sandbox_GUARD_x', secretKey: SECRET_KEY }))
+    expect(state).toEqual({ error: 'Clés sandbox refusées : SioPay fonctionne uniquement en live.', savedAt: null })
     expect(saveTestGatewayKeys).not.toHaveBeenCalled()
   })
 
+  it('an environment sent by an old form is ignored (never read)', async () => {
+    vi.mocked(saveTestGatewayKeys).mockResolvedValue({ savedAt: '2026-12-21T10:00:00.000Z' })
+    await saveTestKeys(INITIAL, form({ link: LINK, publicKey: PUBLIC_KEY, secretKey: SECRET_KEY, environment: 'sandbox' }))
+    expect(saveTestGatewayKeys).toHaveBeenCalledWith(LINK, { publicKey: PUBLIC_KEY, secretKey: SECRET_KEY })
+  })
+
   it('invalid payment link id → refused, nothing saved', async () => {
-    const state = await saveTestKeys(INITIAL, form({ link: 'nope', publicKey: PUBLIC_KEY, secretKey: SECRET_KEY, environment: 'sandbox' }))
+    const state = await saveTestKeys(INITIAL, form({ link: 'nope', publicKey: PUBLIC_KEY, secretKey: SECRET_KEY }))
     expect(state.error).toBe('Lien de paiement invalide.')
     expect(saveTestGatewayKeys).not.toHaveBeenCalled()
   })

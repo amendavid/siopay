@@ -1,5 +1,6 @@
 import { createServerClient } from '@/lib/db/client'
 import { encryptJson, toBytea } from '@/lib/crypto/encrypt'
+import { FEDAPAY_SANDBOX_KEY_PREFIXES } from '@/lib/payments/gateways/fedapay/config'
 import { TestCheckoutError } from './test-checkout'
 
 /**
@@ -12,25 +13,25 @@ import { TestCheckoutError } from './test-checkout'
 
 // The test page drives FedaPay only (its widget, its keys).
 const TEST_PAGE_GATEWAY = 'fedapay'
-const ENVIRONMENTS = ['live', 'sandbox'] as const
 const KEY = /^\S{1,200}$/
 
+/** Live keys only: SioPay never builds for a gateway test mode (decision of 21 Dec). */
 export interface GatewayKeys {
   publicKey: string
   secretKey: string
-  environment: (typeof ENVIRONMENTS)[number]
 }
 
-export type ParsedGatewayKeys = { ok: true; keys: GatewayKeys } | { ok: false; field: keyof GatewayKeys }
+export type ParsedGatewayKeys = { ok: true; keys: GatewayKeys } | { ok: false; field: keyof GatewayKeys | 'sandbox' }
 
-export function parseGatewayKeys(raw: { publicKey?: string; secretKey?: string; environment?: string }): ParsedGatewayKeys {
+const isSandboxKey = (key: string) => FEDAPAY_SANDBOX_KEY_PREFIXES.some((prefix) => key.startsWith(prefix))
+
+export function parseGatewayKeys(raw: { publicKey?: string; secretKey?: string }): ParsedGatewayKeys {
   const publicKey = (raw.publicKey ?? '').trim()
   const secretKey = (raw.secretKey ?? '').trim()
-  const environment = ENVIRONMENTS.find((env) => env === raw.environment)
   if (!KEY.test(publicKey)) return { ok: false, field: 'publicKey' }
   if (!KEY.test(secretKey)) return { ok: false, field: 'secretKey' }
-  if (!environment) return { ok: false, field: 'environment' }
-  return { ok: true, keys: { publicKey, secretKey, environment } }
+  if (isSandboxKey(publicKey) || isSandboxKey(secretKey)) return { ok: false, field: 'sandbox' }
+  return { ok: true, keys: { publicKey, secretKey } }
 }
 
 /** A database error without its details (which could echo the written row). */
@@ -54,7 +55,7 @@ export async function saveTestGatewayKeys(paymentLinkId: string, keys: GatewayKe
   if (!link) throw new TestCheckoutError('Unknown payment link')
 
   const credentialsEncrypted = toBytea(
-    await encryptJson({ secret_key: keys.secretKey, public_key: keys.publicKey, environment: keys.environment }),
+    await encryptJson({ secret_key: keys.secretKey, public_key: keys.publicKey }),
   )
 
   const { data: current, error: currentError } = await db

@@ -1,10 +1,12 @@
 import { FailureReason } from '@/lib/payments/types'
 import type { NormalizedStatus } from '@/lib/payments/gateway'
 
-export const FEDAPAY_API_BASE_URLS = {
-  live: 'https://api.fedapay.com/v1',
-  sandbox: 'https://sandbox-api.fedapay.com/v1',
-} as const
+// Live only (decision of 21 Dec): SioPay never builds for a gateway test mode.
+export const FEDAPAY_API_BASE_URL = 'https://api.fedapay.com/v1'
+
+// Key prefixes of FedaPay's test mode, as documented by FedaPay (plugins and
+// "API keys" pages: pk_sandbox_..., sk_sandbox_...). Such keys are refused.
+export const FEDAPAY_SANDBOX_KEY_PREFIXES = ['pk_sandbox_', 'sk_sandbox_'] as const
 
 // Divisor between FedaPay's `amount` and the currency's major unit
 // (`currency.div`, returned with ?include=currency). Only 1 is supported —

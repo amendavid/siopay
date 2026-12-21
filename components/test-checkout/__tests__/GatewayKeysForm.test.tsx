@@ -4,15 +4,14 @@ import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/re
 import { GatewayKeysForm, type GatewayKeysFormState } from '../GatewayKeysForm'
 
 const LINK = '0b1c2d3e-4f50-4617-8899-aabbccddeeff'
-const PUBLIC_KEY = 'pk_sandbox_GUARD_public'
-const SECRET_KEY = 'sk_sandbox_GUARD_secret'
+const PUBLIC_KEY = 'pk_live_GUARD_public'
+const SECRET_KEY = 'sk_live_GUARD_secret'
 
 afterEach(() => cleanup())
 
 function fill() {
   fireEvent.change(screen.getByLabelText(/Clé publique/), { target: { value: PUBLIC_KEY } })
   fireEvent.change(screen.getByLabelText(/Clé secrète/), { target: { value: SECRET_KEY } })
-  fireEvent.change(screen.getByLabelText(/Environnement/), { target: { value: 'sandbox' } })
   fireEvent.submit(screen.getByRole('button', { name: /Enregistrer/ }).closest('form')!)
 }
 
@@ -23,18 +22,21 @@ describe('GatewayKeysForm — FedaPay keys of the test vendor', () => {
     expect(secret.type).toBe('password')
     expect(secret.autocomplete).toBe('off')
     expect((screen.getByLabelText(/Clé publique/) as HTMLInputElement).autocomplete).toBe('off')
-    for (const label of [/Clé publique/, /Clé secrète/, /Environnement/]) {
+    for (const label of [/Clé publique/, /Clé secrète/]) {
       expect((screen.getByLabelText(label) as HTMLInputElement).required).toBe(true)
     }
+    // Live only (decision of 21 Dec): no environment choice at all.
+    expect(screen.queryByLabelText(/Environnement/)).toBeNull()
+    expect(screen.queryByRole('combobox')).toBeNull()
     expect(screen.getByText(/Aucune clé enregistrée/)).toBeTruthy()
   })
 
-  it('submits link, both keys and the environment to the server action', async () => {
+  it('submits the link and both keys to the server action — nothing else', async () => {
     const action = vi.fn<(state: GatewayKeysFormState, data: FormData) => Promise<GatewayKeysFormState>>(async () => ({ error: null, savedAt: null }))
     render(<GatewayKeysForm paymentLinkId={LINK} savedAt={null} action={action} />)
     fill()
     await waitFor(() => expect(action).toHaveBeenCalledTimes(1))
-    expect(Object.fromEntries(action.mock.calls[0][1].entries())).toEqual({ link: LINK, publicKey: PUBLIC_KEY, secretKey: SECRET_KEY, environment: 'sandbox' })
+    expect(Object.fromEntries(action.mock.calls[0][1].entries())).toEqual({ link: LINK, publicKey: PUBLIC_KEY, secretKey: SECRET_KEY })
   })
 
   it('after saving: only "enregistrées le …" is shown, the keys are never displayed again', async () => {
@@ -55,9 +57,9 @@ describe('GatewayKeysForm — FedaPay keys of the test vendor', () => {
   })
 
   it('shows the error the server action returns', async () => {
-    const action = vi.fn(async (): Promise<GatewayKeysFormState> => ({ error: 'Environnement invalide.', savedAt: null }))
+    const action = vi.fn(async (): Promise<GatewayKeysFormState> => ({ error: 'Clé publique invalide.', savedAt: null }))
     render(<GatewayKeysForm paymentLinkId={LINK} savedAt={null} action={action} />)
     fill()
-    await screen.findByText('Environnement invalide.')
+    await screen.findByText('Clé publique invalide.')
   })
 })
