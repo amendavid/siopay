@@ -159,6 +159,24 @@ describe('normalizeFedaPayFailureReason', () => {
     expect(normalizeFedaPayFailureReason('canceled')).toBe(FailureReason.unknown)
   })
 
+  it('INSUFFICIENT_FUND_ERROR → insufficient_balance (proven live, 21 Dec 2026, MTN Bénin)', () => {
+    expect(normalizeFedaPayFailureReason('INSUFFICIENT_FUND_ERROR', 'canceled')).toBe(FailureReason.insufficient_balance)
+    expect(Sentry.captureMessage).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['canceled + API_ERROR → unknown (API_ERROR is not a failure code: falls back to the status)', 'canceled', FailureReason.unknown],
+    ['declined + API_ERROR → user_cancelled (fallback on the status)', 'declined', FailureReason.user_cancelled],
+    ['expired + API_ERROR → operator_timeout (fallback on the status)', 'expired', FailureReason.operator_timeout],
+  ])('%s', (_label, status, expected) => {
+    expect(normalizeFedaPayFailureReason('API_ERROR', status)).toBe(expected)
+    expect(Sentry.captureMessage).not.toHaveBeenCalledWith(expect.stringContaining('API_ERROR'), expect.anything())
+  })
+
+  it('no code at all → the status is the fallback', () => {
+    expect(normalizeFedaPayFailureReason(null, 'declined')).toBe(FailureReason.user_cancelled)
+  })
+
   it('undocumented code → unknown AND the raw code is reported to Sentry for later mapping', () => {
     expect(normalizeFedaPayFailureReason('weird_code_42')).toBe(FailureReason.unknown)
     expect(Sentry.captureMessage).toHaveBeenCalledWith(
@@ -205,6 +223,40 @@ describe('getTransactionStatus', () => {
       money: { amount: 100, currency: 'XOF' },
       failureReason: FailureReason.user_cancelled,
     })
+  })
+
+  // Shape of the real GET answer for transaction 115052500 (21 Dec 2026, MTN
+  // Bénin, insufficient balance) — anonymised: ids replaced, no customer data.
+  it('real case: canceled + INSUFFICIENT_FUND_ERROR → failed + insufficient_balance', async () => {
+    const gw = createFedaPayGateway({
+      credentialId: 'cred-1',
+      credentials,
+      fetch: mockFetchOk(fedapayResponse({ status: 'canceled', last_error_code: 'INSUFFICIENT_FUND_ERROR' })),
+    })
+    expect(await gw.getTransactionStatus('123456')).toEqual({
+      status: 'failed',
+      money: { amount: 100, currency: 'XOF' },
+      failureReason: FailureReason.insufficient_balance,
+    })
+  })
+
+  it('real case: canceled + API_ERROR (115052249, cancelled on the phone) → failed + unknown, no alert for API_ERROR', async () => {
+    const gw = createFedaPayGateway({
+      credentialId: 'cred-1',
+      credentials,
+      fetch: mockFetchOk(fedapayResponse({ status: 'canceled', last_error_code: 'API_ERROR' })),
+    })
+    expect(await gw.getTransactionStatus('123456')).toMatchObject({ status: 'failed', failureReason: FailureReason.unknown })
+    expect(Sentry.captureMessage).not.toHaveBeenCalledWith(expect.stringContaining('API_ERROR'), expect.anything())
+  })
+
+  it('declined + API_ERROR → user_cancelled (the status is the fallback)', async () => {
+    const gw = createFedaPayGateway({
+      credentialId: 'cred-1',
+      credentials,
+      fetch: mockFetchOk(fedapayResponse({ status: 'declined', last_error_code: 'API_ERROR' })),
+    })
+    expect(await gw.getTransactionStatus('123456')).toMatchObject({ status: 'failed', failureReason: FailureReason.user_cancelled })
   })
 
   it('last_error_code takes precedence over status for the failure reason', async () => {

@@ -45,19 +45,24 @@ export const FEDAPAY_STATUS_MAP: Readonly<Record<string, NormalizedStatus['statu
   expired: 'failed', // definitive at FedaPay: the buyer never completed the payment
 }
 
-// Keys are either a `last_error_code` value or, when FedaPay sends none, the
-// failed status itself. FedaPay does not publish its last_error_code values:
-// unmapped codes fall back to `unknown` and are reported to Sentry so real
-// codes (e.g. insufficient balance, from the S4 real-money retry test) can be
-// added here.
+// Keys are either a `last_error_code` value or, when FedaPay sends no real
+// code, the failed status itself. FedaPay does not publish its last_error_code
+// values: unmapped codes fall back to `unknown` and are reported to Sentry so
+// real codes can be added here (table « codes d'échec FedaPay observés »,
+// AGENTS.md).
 //
-// À CONFIRMER EN RÉEL (session de test avec Amen) : cette correspondance est
-// tirée de la doc, elle-même contradictoire (solde insuffisant attribué tantôt
-// à canceled, tantôt à declined). Inchangée tant que les statuts et
-// last_error_code réels d'un solde insuffisant, d'un refus de PIN, d'une
-// demande expirée et d'un numéro invalide n'ont pas été observés.
+// CONFIRMÉ EN RÉEL : INSUFFICIENT_FUND_ERROR (21 déc. 2026, transaction
+// 115052500, MTN Bénin, status canceled). ISSUS DE LA DOC, NON OBSERVÉS :
+// declined → user_cancelled et expired → operator_timeout. Un refus de PIN et
+// un numéro invalide n'ont pas encore été observés.
 export const FEDAPAY_FAILURE_CODES: Readonly<Record<string, FailureReason>> = {
+  INSUFFICIENT_FUND_ERROR: FailureReason.insufficient_balance, // observed live, 21 Dec 2026 (115052500)
   declined: FailureReason.user_cancelled, // docs: voluntary or accidental interruption by the customer
-  expired: FailureReason.operator_timeout,
-  canceled: FailureReason.unknown, // docs lump insufficient funds with other issues
+  expired: FailureReason.operator_timeout, // docs
+  canceled: FailureReason.unknown, // status alone: cancelled on the phone (115052249) or another cause
 }
+
+// FedaPay sends this on every transaction — approved, pending and cancelled
+// alike (seen live, 8 and 21 Dec 2026): it is NOT a failure code, and is
+// treated as absent so the status remains the fallback.
+export const FEDAPAY_NOT_A_FAILURE_CODE = 'API_ERROR'

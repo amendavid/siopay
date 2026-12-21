@@ -10,6 +10,7 @@ import {
   FEDAPAY_CAPTURE_TIMEOUT_MS,
   FEDAPAY_FAILURE_CODES,
   FEDAPAY_MODE_PATTERN,
+  FEDAPAY_NOT_A_FAILURE_CODE,
   FEDAPAY_RESOURCES_NOT_MODES,
   FEDAPAY_SANDBOX_KEY_PREFIXES,
   FEDAPAY_STATUS_MAP,
@@ -134,10 +135,16 @@ export function mapFedaPayStatus(raw: string): NormalizedStatus['status'] {
   return mapped
 }
 
-export function normalizeFedaPayFailureReason(rawCode: string): FailureReason {
-  const mapped = FEDAPAY_FAILURE_CODES[rawCode]
+/**
+ * `last_error_code` first, the failed status as fallback. API_ERROR is not a
+ * failure code (FedaPay sends it on every transaction): treated as absent.
+ */
+export function normalizeFedaPayFailureReason(lastErrorCode: string | null, status?: string): FailureReason {
+  const code = lastErrorCode && lastErrorCode !== FEDAPAY_NOT_A_FAILURE_CODE ? lastErrorCode : status
+  if (!code) return 'unknown'
+  const mapped = FEDAPAY_FAILURE_CODES[code]
   if (mapped) return mapped
-  Sentry.captureMessage(`Unmapped FedaPay failure code: ${rawCode}`, { level: 'warning' })
+  Sentry.captureMessage(`Unmapped FedaPay failure code: ${code}`, { level: 'warning' })
   return 'unknown'
 }
 
@@ -308,7 +315,7 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
       // last_error_code is read only on failure: FedaPay leaves "API_ERROR" on
       // approved transactions (seen live, 8 Dec 2026).
       if (status === 'failed') {
-        return { status, money, failureReason: normalizeFedaPayFailureReason(tx.last_error_code ?? tx.status), ...reported(tx.mode) }
+        return { status, money, failureReason: normalizeFedaPayFailureReason(tx.last_error_code, tx.status), ...reported(tx.mode) }
       }
       return { status, money, ...reported(tx.mode) }
     },
