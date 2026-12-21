@@ -188,7 +188,7 @@ Les fichiers générés vont dans `components/ui/`. Ne pas les modifier manuelle
 **Pas encore configuré.** Cette section documente les conventions à suivre quand Supabase sera ajouté.
 
 Quand Supabase sera installé :
-- Region : `eu-central-1` (Frankfurt)
+- Region : `eu-central-1` (Frankfurt). Les fonctions Vercel tournent à côté, en `fra1` (`vercel.json`, `"regions": ["fra1"]` ; décision d'Amen du 21 déc.) — chaque requête à la base évite un aller-retour transatlantique.
 - Toutes les tables en `snake_case`
 - Chaque table a `id uuid primary key default gen_random_uuid()`, `created_at timestamptz default now()`, `updated_at timestamptz default now()` — **exception** : une table de référence dont la clé technique est aussi la clé métier utilisée ailleurs dans le schéma (ex. `currencies.code`, `countries.code`, `gateways.code`, `processors.code`) utilise cette clé comme `primary key text`, sans `id uuid` séparé qui ne serait jamais référencé. Ne s'applique pas aux tables métier (clients, transactions...) ni aux tables de référence sans clé naturelle stable (`payment_methods`, par exemple, garde `id uuid`).
 - **Choix `on delete cascade` vs `restrict` sur une FK** : `cascade` pour une table sans valeur indépendante de son parent et sans historique financier/d'usage propre (ex. une page de vente n'a plus de sens sans son lien de paiement, un compteur de visites n'a plus de sens sans sa cible). `restrict` dès qu'une table porte elle-même une preuve financière ou d'usage (transactions, livraisons, utilisations de code promo...), ou que la cascade pourrait traverser silencieusement jusqu'à une telle preuve en remontant la chaîne de FK. **Effet d'enchaînement à anticiper, pas un bug** : un `cascade` en amont peut être bloqué par un `restrict` plus loin dans la chaîne — ex. supprimer un espace cascade en théorie vers ses clients, mais un client qui a un historique d'achat bloque via le `restrict` posé sur les sessions de checkout qui le référencent, donc la suppression de l'espace échoue dans son ensemble. C'est le mécanisme de protection voulu : le `cascade` en amont ne "s'active" réellement que pour les lignes sans historique, le `restrict` en aval fait le vrai travail. Toute nouvelle table doit choisir consciemment entre les deux selon ce principe, pas par défaut ou par analogie approximative avec la table la plus proche.
@@ -259,6 +259,18 @@ Règles applicables à chaque contribution :
 
 ---
 
+## Documentation des passerelles
+
+**Source de vérité** (décision d'Amen du 21 déc.) : la documentation officielle de chaque passerelle. **Avant de coder ou de corriger un appel à une passerelle, lire la page concernée de cette documentation ; ne jamais deviner un endpoint.** Si deux pages de la documentation se contredisent, le signaler et trancher par une preuve réelle, jamais par supposition.
+
+| Passerelle | Documentation officielle |
+|---|---|
+| FedaPay | https://docs.fedapay.com/fr/api-reference/introduction |
+| FeexPay | à ajouter à son arrivée (S5) |
+| PayDunya | à ajouter à son arrivée (repli S5) |
+
+**FedaPay — capture directe (paiement sans redirection)** : `POST https://api.fedapay.com/v1/{mode}`, corps `{ "token": "<jeton de la transaction>", "phone_number": { "number": "<numéro>", "country": "<code pays>" } }`, `mode` = l'identifiant de la méthode dans notre table des capacités (`mtn_open`, `moov`, `sbin`, `mtn_ci`, `togocel`, `moov_tg`, `free_sn`). Vérifié dans le guide officiel « Gestion des collectes » (exemple `POST https://sandbox-api.fedapay.com/v1/METHODE_PAIEMENT`) et par l'intégration FedaPay existante d'Amen. **Attention** : la page de référence « Send payment to user » indique `/v1/transactions/{mode}` — ce chemin a répondu **HTTP 404 en réel** (21 déc., MTN et Moov Bénin). Le nouvel endpoint reste à prouver par un paiement réel. Un `mode` est un identifiant simple (`^[a-z0-9_]+$`), jamais le nom d'une autre ressource FedaPay (`payouts` surtout, qui est un débit) : refusé avant tout appel.
+
 ## Paiements : règles prouvées (8 déc. 2026)
 
 Établies par un spike contre l'API FedaPay **live** (aucune hypothèse de doc) et appliquées dans `lib/payments/checkout-payment.ts`, `lib/payments/gateways/fedapay/`, `app/api/checkout/[sessionId]/payment/`. Ne pas assouplir une règle sans refaire la preuve contre l'API réelle.
@@ -293,6 +305,7 @@ Règles applicables à chaque contribution :
 8. **Paiement sur une tentative déjà close** (expirée chez nous) : **enregistré** et **signalé** (log structuré `payment_on_closed_attempt` + Sentry avec notre id et l'`external_id`), jamais ignoré, jamais un succès silencieux.
    **Double succès dans une session** : les deux tentatives sont enregistrées, la session passe en `reussie` **une seule fois**, la seconde est signalée (log structuré `double_payment_on_session` + Sentry : id de session, nos ids, `external_id`s). Le paiement tardif suit strictement les machines à états S3.
 9. **Fermeture du widget** : le navigateur envoie seulement un déclencheur. Ne lire ni `transaction_id` ni `transaction_status` de `onComplete`, ne jamais logger ni envoyer cet objet au serveur. Le serveur re-vérifie par GET et décide seul. Une fermeture ne passe **jamais** la session en `abandonnee` (elle expire par son propre délai).
+   **Retour à l'étape 1 sans perdre la session** (décision d'Amen du 21 déc.) : la page de test — et plus tard le vrai checkout — permet de revenir à l'étape 1 pour changer de numéro ou de pays : **même session**, mise à jour du téléphone et du pays, nouvelles tentatives ; les tentatives déjà créées restent attachées à la session. L'identité (e-mail) ne change pas.
 10. **Côté navigateur** : comparer `reason` aux constantes `FedaPay.CHECKOUT_COMPLETED` / `FedaPay.DIALOG_DISMISSED`, jamais aux chaînes en dur.
 11. **`getTransactionStatus`** : compare le prix à `amount` (jamais `amount_debited`) et la devise ; lit `last_error_code` **uniquement** si le statut est un échec ; ne journalise jamais l'objet passerelle brut (ids, statut, code d'erreur classé seulement).
 12. **Aucun frais calculé ni affiché par SioPay** : pas de pourcentage, pas de calcul de frais ; les frais acheteur sont ceux que la passerelle affiche elle-même.
