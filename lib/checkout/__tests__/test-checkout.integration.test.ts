@@ -271,6 +271,36 @@ describe.skipIf(SKIP)('test checkout page — real DB', () => {
       expect((await loadTestCheckout(tg))?.directChoices.map((c) => c.paymentMethodId)).toEqual([m.otherCountry])
     })
 
+    it('ONE read of the capture strategies whatever the number of methods (21 Dec, performance): same request count for 3 methods (BJ) and 1 (TG)', async () => {
+      const realFetch = globalThis.fetch
+      const count = async (sessionId: string) => {
+        const tables: string[] = []
+        globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+          if (url.pathname.startsWith('/rest/v1/')) tables.push(url.pathname.slice('/rest/v1/'.length))
+          return realFetch(input, init)
+        }) as typeof fetch
+        try {
+          await loadTestCheckout(sessionId)
+        } finally {
+          globalThis.fetch = realFetch
+        }
+        return tables
+      }
+      const bj = await startTestCheckoutSession(linkWithPrice, { email: email('count-bj'), phone: '+22966000020', country: 'BJ' })
+      const tg = await startTestCheckoutSession(linkWithPrice, { email: email('count-tg'), phone: '+22890000020', country: 'TG' })
+
+      const bjTables = await count(bj)
+      const tgTables = await count(tg)
+
+      // session, link, buyer, gateway credential, then ONE strategies read.
+      expect(bjTables.sort()).toEqual(['checkout_sessions', 'customers', 'gateway_credentials', 'gateway_methods', 'payment_links'])
+      expect(tgTables.sort()).toEqual(bjTables)
+      for (const table of ['gateway_method_strategies', 'gateway_method_policies', 'space_gateway_method_preferences']) {
+        expect(bjTables).not.toContain(table)
+      }
+    })
+
     it('a session that is NOT a test session → null (the page never shows it)', async () => {
       const sessionId = await startTestCheckoutSession(linkWithPrice, { email: email('real'), phone: '+22966000006', country: 'BJ' })
       const { error } = await db.from('checkout_sessions').update({ is_test: false }).eq('id', sessionId)

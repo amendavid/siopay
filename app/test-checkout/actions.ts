@@ -13,6 +13,7 @@ import {
 } from '@/lib/checkout/test-checkout'
 import { parseGatewayKeys, saveTestGatewayKeys } from '@/lib/checkout/test-gateway-keys'
 import { EncryptionKeyError } from '@/lib/crypto/encrypt'
+import { timed } from '@/lib/checkout/timing'
 import type { GatewayKeysFormState } from '@/components/test-checkout/GatewayKeysForm'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -39,7 +40,7 @@ export async function startTestSession(_state: IdentityFormState, formData: Form
 
   let sessionId: string
   try {
-    sessionId = await startTestCheckoutSession(link, parsed.identity)
+    sessionId = await timed('step1_identity', () => startTestCheckoutSession(link, parsed.identity))
   } catch (err) {
     if (err instanceof TestCheckoutError) return { error: 'Lien de paiement ou pays inconnu.' }
     Sentry.captureException(err)

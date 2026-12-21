@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { startNewAttempt, type AttemptChoice } from '@/lib/payments/checkout-payment'
 import { paymentErrorResponse, paymentResponse } from '@/lib/payments/checkout-response'
 import { checkRateLimit } from '@/lib/rate-limit'
+import { timed } from '@/lib/checkout/timing'
 
 const RATE_LIMIT = { windowMs: 60_000, max: 20 }
 const SessionId = z.uuid()
@@ -43,7 +44,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ ses
   }
 
   try {
-    return paymentResponse(await startNewAttempt(sessionId.data, attemptKey, {}, choice))
+    return paymentResponse(await timed('payment_attempt', () => startNewAttempt(sessionId.data, attemptKey, {}, choice)))
   } catch (err) {
     return paymentErrorResponse(err)
   }

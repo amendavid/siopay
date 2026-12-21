@@ -5,6 +5,7 @@ import { PaymentStep } from '@/components/test-checkout/PaymentStep'
 import { GatewayKeysForm } from '@/components/test-checkout/GatewayKeysForm'
 import { isTestCheckoutEnabled, listCountries, loadTestCheckout } from '@/lib/checkout/test-checkout'
 import { loadTestGatewayKeysStatus } from '@/lib/checkout/test-gateway-keys'
+import { timed } from '@/lib/checkout/timing'
 import { saveTestKeys, startTestSession, updateTestContact } from './actions'
 
 // S4 test page, removed in S7. Off unless ENABLE_TEST_CHECKOUT=1, never on the
@@ -25,7 +26,7 @@ export default async function TestCheckoutPage({
 
   let content: React.ReactNode
   if (typeof session === 'string' && UUID.test(session)) {
-    const view = await loadTestCheckout(session)
+    const view = await timed('step2_load', () => loadTestCheckout(session))
     if (!view) notFound()
     content =
       edit === '1' && view.status === 'ouverte' ? (

@@ -181,29 +181,40 @@ async function doStartNewAttempt(sessionId: string, attemptKey: string, deps: Ch
   if (session.status === SessionStatus.reussie) return ALREADY_PAID
   assertPayable(session)
 
+  // Both reads depend on the session only (21 Dec: in parallel).
+  const [sameClick, active] = await Promise.all([attemptByKey(db, sessionId, attemptKey), activeAttempts(db, sessionId)])
   // The same click already produced its attempt: answer with it, never a second one.
-  const sameClick = await attemptByKey(db, sessionId, attemptKey)
   if (sameClick) return resultFor(db, sameClick, deps)
 
   // Every active attempt is checked first: if one turns out paid, the buyer
   // must not be charged again. A pending one does NOT block the new attempt,
   // and neither does one we cannot verify (amount mismatch, unknown status,
   // gateway unreachable): the buyer is never stuck — it is reported instead.
-  for (const active of await activeAttempts(db, sessionId)) {
-    let status: Awaited<ReturnType<PaymentGateway['getTransactionStatus']>>
-    try {
-      const gateway = await gatewayFor(db, active, deps)
-      status = await gateway.getTransactionStatus(active.external_id)
-    } catch {
-      reportUnverifiablePreviousAttempt(active, 'unreachable')
+  // The GETs run in PARALLEL (21 Dec); the outcomes are then applied in
+  // creation order, stopping at the first paid one — the same rule as before.
+  type Check = { status: Awaited<ReturnType<PaymentGateway['getTransactionStatus']>> } | { unreachable: true }
+  const checks = await Promise.all(
+    active.map(async (attempt): Promise<Check> => {
+      try {
+        const gateway = await gatewayFor(db, attempt, deps)
+        return { status: await gateway.getTransactionStatus(attempt.external_id) }
+      } catch {
+        return { unreachable: true }
+      }
+    }),
+  )
+  for (const [i, attempt] of active.entries()) {
+    const check = checks[i]
+    if ('unreachable' in check) {
+      reportUnverifiablePreviousAttempt(attempt, 'unreachable')
       continue
     }
-    if (!status) {
-      reportUnverifiablePreviousAttempt(active, 'unverifiable')
+    if (!check.status) {
+      reportUnverifiablePreviousAttempt(attempt, 'unverifiable')
       continue
     }
-    await applyGatewayStatus(active, status)
-    if (status.status === 'succeeded') return ALREADY_PAID
+    await applyGatewayStatus(attempt, check.status)
+    if (check.status.status === 'succeeded') return ALREADY_PAID
   }
 
   return createAttempt(db, session, attemptKey, deps, choice)
@@ -216,18 +227,24 @@ async function createAttempt(
   deps: CheckoutPaymentDeps,
   choice: AttemptChoice,
 ): Promise<PaymentResult> {
-  const credential = await defaultCredential(db, session.space_id)
-  const price = await loadPrice(db, session.payment_link_id)
+  // Independent reads in parallel (21 Dec): one round trip each step.
+  const [credential, price, customer] = await Promise.all([
+    defaultCredential(db, session.space_id),
+    loadPrice(db, session.payment_link_id),
+    loadCustomer(db, session.customer_id),
+  ])
   if (price.currency !== credential.currency) {
     throw new PaymentUnavailableError('The offer currency differs from the gateway currency (no conversion in V1)')
   }
-  const customer = await loadCustomer(db, session.customer_id)
-  const gateway = await deps.loadGateway(credential)
 
-  // Decided once, here, then frozen on the attempt (capture_strategy).
-  const capture: ResolvedCapture = choice.paymentMethodId
-    ? await resolveCaptureStrategy(credential.gateway, choice.paymentMethodId, session.space_id)
-    : { strategy: 'widget', gatewayMethodCode: null }
+  // Decided once, here — only the method the buyer clicked, re-resolved
+  // server-side — then frozen on the attempt (capture_strategy).
+  const [gateway, capture] = await Promise.all([
+    deps.loadGateway(credential),
+    choice.paymentMethodId
+      ? resolveCaptureStrategy(credential.gateway, choice.paymentMethodId, session.space_id)
+      : Promise.resolve<ResolvedCapture>({ strategy: 'widget', gatewayMethodCode: null }),
+  ])
   if (capture.strategy === 'redirect') throw new PaymentUnavailableError('Redirect capture is not available yet')
   if (capture.strategy === 'widget' && !gateway.publicKey) {
     throw new PaymentUnavailableError('The vendor gateway has no public key for the widget')
