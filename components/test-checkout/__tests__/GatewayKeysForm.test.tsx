@@ -56,6 +56,16 @@ describe('GatewayKeysForm — FedaPay keys of the test vendor', () => {
     expect(container.querySelectorAll('input[value]:not([type="hidden"])')).toHaveLength(0)
   })
 
+  it('shows the SHAPE of the saved public key (prefix and length), to spot a truncated or altered key', () => {
+    render(<GatewayKeysForm paymentLinkId={LINK} savedAt="2026-12-18T09:05:00.000Z" publicKey={{ prefix: 'pk_live_', length: 40 }} action={vi.fn()} />)
+    expect(screen.getByText(/Clé publique enregistrée : pk_live_… \(40 caractères\)/)).toBeTruthy()
+  })
+
+  it('saved keys that this deployment cannot decrypt → said plainly', () => {
+    render(<GatewayKeysForm paymentLinkId={LINK} savedAt="2026-12-18T09:05:00.000Z" publicKey={null} action={vi.fn()} />)
+    expect(screen.getByText(/indéchiffrable sur ce déploiement/)).toBeTruthy()
+  })
+
   it('shows the error the server action returns', async () => {
     const action = vi.fn(async (): Promise<GatewayKeysFormState> => ({ error: 'Clé publique invalide.', savedAt: null }))
     render(<GatewayKeysForm paymentLinkId={LINK} savedAt={null} action={action} />)

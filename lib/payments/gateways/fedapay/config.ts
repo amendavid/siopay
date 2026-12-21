@@ -4,9 +4,23 @@ import type { NormalizedStatus } from '@/lib/payments/gateway'
 // Live only (decision of 21 Dec): SioPay never builds for a gateway test mode.
 export const FEDAPAY_API_BASE_URL = 'https://api.fedapay.com/v1'
 
+// Direct capture ("paiement sans redirection", FedaPay guide "Gestion des
+// collectes"): POST {FEDAPAY_API_BASE_URL}/{mode}, mode = the method's
+// identifier (gateway_methods.gateway_method_code: mtn_open, moov...). NOT
+// /transactions/{mode}: that path, shown on the "Send payment" reference page,
+// answered HTTP 404 live (21 Dec). A mode is a plain identifier, and never the
+// name of another FedaPay resource (above all `payouts`, a debit).
+export const FEDAPAY_MODE_PATTERN = /^[a-z0-9_]+$/
+export const FEDAPAY_RESOURCES_NOT_MODES = ['transactions', 'payouts', 'customers'] as const
+
 // Key prefixes of FedaPay's test mode, as documented by FedaPay (plugins and
 // "API keys" pages: pk_sandbox_..., sk_sandbox_...). Such keys are refused.
 export const FEDAPAY_SANDBOX_KEY_PREFIXES = ['pk_sandbox_', 'sk_sandbox_'] as const
+
+// Live key prefixes (decision of 21 Dec: live only). FedaPay documents
+// sk_live_ for the live secret key; pk_live_ is the matching public prefix
+// given by Amen, seen on his live account.
+export const FEDAPAY_LIVE_KEY_PREFIXES = { publicKey: 'pk_live_', secretKey: 'sk_live_' } as const
 
 // Divisor between FedaPay's `amount` and the currency's major unit
 // (`currency.div`, returned with ?include=currency). Only 1 is supported —

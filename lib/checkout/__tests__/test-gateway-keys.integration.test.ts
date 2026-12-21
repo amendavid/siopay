@@ -72,7 +72,7 @@ describe.skipIf(SKIP)('test page vendor keys — real DB', () => {
     expect(stored).not.toContain(Buffer.from(KEYS.secretKey).toString('hex'))
     expect(await decryptJson(fromBytea(stored))).toEqual({ secret_key: KEYS.secretKey, public_key: KEYS.publicKey })
 
-    expect(await loadTestGatewayKeysStatus(linkId)).toEqual({ savedAt: result.savedAt })
+    expect(await loadTestGatewayKeysStatus(linkId)).toEqual({ savedAt: result.savedAt, publicKey: { prefix: 'pk_live_', length: KEYS.publicKey.length } })
   })
 
   it('second save (new keys) → the SAME row is updated, never a second credential', async () => {

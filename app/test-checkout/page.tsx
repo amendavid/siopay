@@ -5,7 +5,7 @@ import { PaymentStep } from '@/components/test-checkout/PaymentStep'
 import { GatewayKeysForm } from '@/components/test-checkout/GatewayKeysForm'
 import { isTestCheckoutEnabled, listCountries, loadTestCheckout } from '@/lib/checkout/test-checkout'
 import { loadTestGatewayKeysStatus } from '@/lib/checkout/test-gateway-keys'
-import { saveTestKeys, startTestSession } from './actions'
+import { saveTestKeys, startTestSession, updateTestContact } from './actions'
 
 // S4 test page, removed in S7. Off unless ENABLE_TEST_CHECKOUT=1, never on the
 // production deployment.
@@ -20,7 +20,7 @@ export default async function TestCheckoutPage({
 }) {
   // Reading searchParams first makes the page render per request, so the
   // flag is read at runtime — never frozen into a static 404 at build time.
-  const { link, session } = await searchParams
+  const { link, session, edit } = await searchParams
   if (!isTestCheckoutEnabled()) notFound()
 
   let content: React.ReactNode
@@ -28,7 +28,13 @@ export default async function TestCheckoutPage({
     const view = await loadTestCheckout(session)
     if (!view) notFound()
     content =
-      view.status === 'ouverte' || view.status === 'reussie' ? (
+      edit === '1' && view.status === 'ouverte' ? (
+        <IdentityForm
+          edit={{ sessionId: session, phone: view.phone?.number ?? '', country: view.phone?.country ?? '' }}
+          countries={await listCountries()}
+          action={updateTestContact}
+        />
+      ) : view.status === 'ouverte' || view.status === 'reussie' ? (
         <PaymentStep sessionId={session} title={view.title} price={view.price} directChoices={view.directChoices} phone={view.phone} />
       ) : (
         <p className="text-ink-700">Cette session de paiement est close.</p>
@@ -40,7 +46,7 @@ export default async function TestCheckoutPage({
         <IdentityForm paymentLinkId={link} countries={countries} action={startTestSession} />
         <section className="flex flex-col gap-4 border-t border-ink-300 pt-6">
           <h2 className="text-sm font-semibold text-ink-900">Clés FedaPay du vendeur de test</h2>
-          <GatewayKeysForm paymentLinkId={link} savedAt={keys?.savedAt ?? null} action={saveTestKeys} />
+          <GatewayKeysForm paymentLinkId={link} savedAt={keys?.savedAt ?? null} publicKey={keys?.publicKey ?? null} action={saveTestKeys} />
         </section>
       </>
     )

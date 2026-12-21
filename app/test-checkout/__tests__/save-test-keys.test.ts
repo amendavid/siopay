@@ -66,6 +66,14 @@ describe('saveTestKeys — server action of the vendor keys form', () => {
     expect(saveTestGatewayKeys).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ['publicKey', 'sk_live_GUARD_x', SECRET_KEY, 'Clé publique invalide : elle doit commencer par pk_live_.'],
+    ['secretKey', PUBLIC_KEY, 'pk_live_GUARD_y', 'Clé secrète invalide : elle doit commencer par sk_live_.'],
+  ])('%s with the wrong prefix → a clear message naming the expected prefix, nothing saved', async (_field, publicKey, secretKey, message) => {
+    expect(await saveTestKeys(INITIAL, form({ link: LINK, publicKey, secretKey }))).toEqual({ error: message, savedAt: null })
+    expect(saveTestGatewayKeys).not.toHaveBeenCalled()
+  })
+
   it('an environment sent by an old form is ignored (never read)', async () => {
     vi.mocked(saveTestGatewayKeys).mockResolvedValue({ savedAt: '2026-12-21T10:00:00.000Z' })
     await saveTestKeys(INITIAL, form({ link: LINK, publicKey: PUBLIC_KEY, secretKey: SECRET_KEY, environment: 'sandbox' }))

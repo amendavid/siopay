@@ -3,7 +3,14 @@
 import * as Sentry from '@sentry/nextjs'
 import { redirect } from 'next/navigation'
 import type { IdentityFormState } from '@/components/test-checkout/IdentityForm'
-import { isTestCheckoutEnabled, parseIdentity, startTestCheckoutSession, TestCheckoutError } from '@/lib/checkout/test-checkout'
+import {
+  isTestCheckoutEnabled,
+  parseContact,
+  parseIdentity,
+  startTestCheckoutSession,
+  TestCheckoutError,
+  updateTestSessionContact,
+} from '@/lib/checkout/test-checkout'
 import { parseGatewayKeys, saveTestGatewayKeys } from '@/lib/checkout/test-gateway-keys'
 import { EncryptionKeyError } from '@/lib/crypto/encrypt'
 import type { GatewayKeysFormState } from '@/components/test-checkout/GatewayKeysForm'
@@ -41,9 +48,32 @@ export async function startTestSession(_state: IdentityFormState, formData: Form
   redirect(`/test-checkout?session=${sessionId}`)
 }
 
+/**
+ * Back to step 1 for the SAME session (decision of 21 Dec): new phone and/or
+ * country, then step 2 of that session again. No new session.
+ */
+export async function updateTestContact(_state: IdentityFormState, formData: FormData): Promise<IdentityFormState> {
+  if (!isTestCheckoutEnabled()) return { error: 'Page de test désactivée.' }
+
+  const session = String(formData.get('session') ?? '')
+  if (!UUID.test(session)) return { error: 'Session de paiement invalide.' }
+
+  const parsed = parseContact({ phone: String(formData.get('phone') ?? ''), country: String(formData.get('country') ?? '') })
+  if (!parsed.ok) return { error: FIELD_ERRORS[parsed.field] }
+
+  try {
+    await updateTestSessionContact(session, parsed.contact)
+  } catch (err) {
+    if (err instanceof TestCheckoutError) return { error: 'Session close ou pays inconnu : impossible de modifier les informations.' }
+    Sentry.captureException(err)
+    return { error: 'Impossible de modifier les informations.' }
+  }
+  redirect(`/test-checkout?session=${session}`)
+}
+
 const KEY_FIELD_ERRORS = {
-  publicKey: 'Clé publique invalide.',
-  secretKey: 'Clé secrète invalide.',
+  publicKey: 'Clé publique invalide : elle doit commencer par pk_live_.',
+  secretKey: 'Clé secrète invalide : elle doit commencer par sk_live_.',
   sandbox: 'Clés sandbox refusées : SioPay fonctionne uniquement en live.',
 } as const
 

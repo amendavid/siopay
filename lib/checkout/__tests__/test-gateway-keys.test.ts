@@ -31,7 +31,7 @@ function fakeQuery(table: string): unknown {
 
 vi.mock('@/lib/db/client', () => ({ createServerClient: () => ({ from: (table: string) => fakeQuery(table) }) }))
 
-import { decryptJson, fromBytea } from '@/lib/crypto/encrypt'
+import { decryptJson, encryptJson, fromBytea, toBytea } from '@/lib/crypto/encrypt'
 import { parseGatewayKeys, saveTestGatewayKeys, loadTestGatewayKeysStatus } from '../test-gateway-keys'
 import { TestCheckoutError } from '../test-checkout'
 
@@ -62,15 +62,17 @@ function expectNoKeyInConsole() {
 }
 
 describe('parseGatewayKeys — the vendor keys form', () => {
-  it('trims both keys; no environment anywhere (live only, decision of 21 Dec)', () => {
-    expect(parseGatewayKeys({ publicKey: ` ${KEYS.publicKey} `, secretKey: `${KEYS.secretKey}\n` })).toEqual({ ok: true, keys: KEYS })
+  it('removes EVERY whitespace (ends, inside, line breaks — copy-paste); no environment anywhere (live only)', () => {
+    expect(parseGatewayKeys({ publicKey: ` pk_live_ GUARD_\npublic `, secretKey: `sk_live_GUARD\t_secret\n` })).toEqual({ ok: true, keys: KEYS })
   })
 
   it.each([
     ['public key missing', { publicKey: '', secretKey: 'sk_live_x' }, 'publicKey'],
-    ['public key with inner spaces', { publicKey: 'pk live', secretKey: 'sk_live_x' }, 'publicKey'],
+    ['public key not starting with pk_live_', { publicKey: 'pk_test_x', secretKey: 'sk_live_x' }, 'publicKey'],
+    ['public key given in the secret field', { publicKey: 'sk_live_x', secretKey: 'sk_live_y' }, 'publicKey'],
+    ['public key that is the prefix alone', { publicKey: 'pk_live_', secretKey: 'sk_live_x' }, 'publicKey'],
     ['secret key missing', { publicKey: 'pk_live_x', secretKey: '  ' }, 'secretKey'],
-    ['secret key with inner spaces', { publicKey: 'pk_live_x', secretKey: 'sk x' }, 'secretKey'],
+    ['secret key not starting with sk_live_', { publicKey: 'pk_live_x', secretKey: 'pk_live_y' }, 'secretKey'],
     ['sandbox public key (documented prefix pk_sandbox_)', { publicKey: 'pk_sandbox_x', secretKey: 'sk_live_x' }, 'sandbox'],
     ['sandbox secret key (documented prefix sk_sandbox_)', { publicKey: 'pk_live_x', secretKey: 'sk_sandbox_x' }, 'sandbox'],
   ])('%s → refused on that field', (_label, raw, field) => {
@@ -142,13 +144,23 @@ describe('saveTestGatewayKeys — encrypted with lib/crypto/encrypt.ts, never re
   })
 })
 
-describe('loadTestGatewayKeysStatus — only "saved on …", never the keys', () => {
-  it('FedaPay default credential → its save time, reading updated_at only', async () => {
+describe('loadTestGatewayKeysStatus — "saved on …" and the SHAPE of the public key, never a key', () => {
+  it('FedaPay default credential → save time + public key prefix and length (decrypted server-side), no value', async () => {
+    const stored = toBytea(await encryptJson({ secret_key: KEYS.secretKey, public_key: KEYS.publicKey }))
     answers.payment_links = [{ data: { space_id: SPACE }, error: null }]
-    answers.gateway_credentials = [{ data: { gateway: 'fedapay', updated_at: SAVED_AT }, error: null }]
+    answers.gateway_credentials = [{ data: { gateway: 'fedapay', updated_at: SAVED_AT, credentials_encrypted: stored }, error: null }]
 
-    expect(await loadTestGatewayKeysStatus(LINK)).toEqual({ savedAt: SAVED_AT })
-    expect(opsOf('gateway_credentials', 'select').flat().join(',')).not.toContain('credentials_encrypted')
+    const status = await loadTestGatewayKeysStatus(LINK)
+
+    expect(status).toEqual({ savedAt: SAVED_AT, publicKey: { prefix: 'pk_live_', length: KEYS.publicKey.length } })
+    expect(JSON.stringify(status)).not.toContain('GUARD')
+    expectNoKeyInConsole()
+  })
+
+  it('credentials that cannot be decrypted on this deployment (another ENCRYPTION_KEY) → saved time, publicKey null', async () => {
+    answers.payment_links = [{ data: { space_id: SPACE }, error: null }]
+    answers.gateway_credentials = [{ data: { gateway: 'fedapay', updated_at: SAVED_AT, credentials_encrypted: '\\x00ff' }, error: null }]
+    expect(await loadTestGatewayKeysStatus(LINK)).toEqual({ savedAt: SAVED_AT, publicKey: null })
   })
 
   it('no default credential, or another gateway → null', async () => {

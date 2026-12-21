@@ -11,15 +11,22 @@ vi.mock('next/navigation', () => ({
 vi.mock('@/lib/checkout/test-checkout', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/checkout/test-checkout')>()),
   listCountries: vi.fn(async () => [{ code: 'BJ', name: 'Bénin' }]),
-  loadTestCheckout: vi.fn(),
+  loadTestCheckout: vi.fn(async () => ({
+    status: 'ouverte',
+    title: 'Offre',
+    price: { amount: 100, currency: 'XOF' },
+    directChoices: [],
+    phone: { number: '0161000000', country: 'BJ' },
+  })),
 }))
 vi.mock('@/lib/checkout/test-gateway-keys', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/checkout/test-gateway-keys')>()),
-  loadTestGatewayKeysStatus: vi.fn(async () => ({ savedAt: '2026-12-19T15:20:00.000Z' })),
+  loadTestGatewayKeysStatus: vi.fn(async () => ({ savedAt: '2026-12-19T15:20:00.000Z', publicKey: { prefix: 'pk_live_', length: 40 } })),
 }))
 
 import { loadTestGatewayKeysStatus } from '@/lib/checkout/test-gateway-keys'
 import { GatewayKeysForm } from '@/components/test-checkout/GatewayKeysForm'
+import { IdentityForm } from '@/components/test-checkout/IdentityForm'
 import TestCheckoutPage from '../page'
 
 const LINK = '0b1c2d3e-4f50-4617-8899-aabbccddeeff'
@@ -53,11 +60,18 @@ describe('test checkout page — vendor keys form access', () => {
     expect(loadTestGatewayKeysStatus).not.toHaveBeenCalled()
   })
 
+  it('?session=…&edit=1 → step 1 again, for the SAME session, prefilled with its phone and country', async () => {
+    const SESSION = '3f2b6c1e-8a4d-4c2b-9f1e-2d3c4b5a6e7f'
+    const tree = await TestCheckoutPage({ searchParams: Promise.resolve({ session: SESSION, edit: '1' }) })
+    const form = elements(tree).find((el) => el.type === IdentityForm)
+    expect(form?.props).toMatchObject({ edit: { sessionId: SESSION, phone: '0161000000', country: 'BJ' } })
+  })
+
   it('flag on, outside production → the keys form is rendered with the save time only', async () => {
     const tree = await page()
     const form = elements(tree).find((el) => el.type === GatewayKeysForm)
     expect(form).toBeDefined()
-    expect(form!.props).toMatchObject({ paymentLinkId: LINK, savedAt: '2026-12-19T15:20:00.000Z' })
-    expect(Object.keys(form!.props as object).sort()).toEqual(['action', 'paymentLinkId', 'savedAt'])
+    expect(form!.props).toMatchObject({ paymentLinkId: LINK, savedAt: '2026-12-19T15:20:00.000Z', publicKey: { prefix: 'pk_live_', length: 40 } })
+    expect(Object.keys(form!.props as object).sort()).toEqual(['action', 'paymentLinkId', 'publicKey', 'savedAt'])
   })
 })

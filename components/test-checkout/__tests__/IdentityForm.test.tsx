@@ -36,6 +36,22 @@ describe('IdentityForm — step 1 of the S4 test checkout', () => {
     expect(Object.fromEntries(data.entries())).toEqual({ link: LINK, email: 'buyer@example.com', phone: '+22966000001', country: 'BJ' })
   })
 
+  it('edit mode (same session): no e-mail field, phone and country prefilled, the session id sent', async () => {
+    const action = vi.fn<(state: IdentityFormState, data: FormData) => Promise<IdentityFormState>>(async () => ({ error: null }))
+    const SESSION = '3f2b6c1e-8a4d-4c2b-9f1e-2d3c4b5a6e7f'
+    render(<IdentityForm edit={{ sessionId: SESSION, phone: '0161000000', country: 'BJ' }} countries={countries} action={action} />)
+
+    expect(screen.queryByLabelText(/E-mail/)).toBeNull()
+    expect((screen.getByLabelText(/Téléphone/) as HTMLInputElement).value).toBe('0161000000')
+    expect((screen.getByLabelText(/Pays/) as HTMLSelectElement).value).toBe('BJ')
+    fireEvent.change(screen.getByLabelText(/Téléphone/), { target: { value: '01 62 00 00 00' } })
+    fireEvent.change(screen.getByLabelText(/Pays/), { target: { value: 'TG' } })
+    fireEvent.submit(screen.getByRole('button', { name: /Revenir au paiement/ }).closest('form')!)
+
+    await waitFor(() => expect(action).toHaveBeenCalledTimes(1))
+    expect(Object.fromEntries(action.mock.calls[0][1].entries())).toEqual({ session: SESSION, phone: '01 62 00 00 00', country: 'TG' })
+  })
+
   it('shows the error the server action returns', async () => {
     const action = vi.fn(async (): Promise<IdentityFormState> => ({ error: 'Numéro de téléphone invalide.' }))
     render(<IdentityForm paymentLinkId={LINK} countries={countries} action={action} />)

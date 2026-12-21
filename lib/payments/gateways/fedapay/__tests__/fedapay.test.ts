@@ -454,24 +454,65 @@ describe('initiatePayment', () => {
 })
 
 // ---------------------------------------------------------------------------
-// captureDirect — request shape from the docs ("send payment"); simulated
-// fetch only: a real call would ring a phone.
+// captureDirect — FedaPay guide "Gestion des collectes", payment without
+// redirection: POST https://api.fedapay.com/v1/{mode} with the creation token
+// (confirmed by Amen's existing integration; /v1/transactions/{mode}, given by
+// the "Send payment" reference page, answered HTTP 404 live on 21 Dec).
+// Simulated fetch only: a real call would ring a phone.
 // ---------------------------------------------------------------------------
+
+// Every mode of our capability table (migration 0034), read from the migration
+// itself: the URL is checked for the data we actually send.
+const CAPABILITY_MODES = [
+  ...readFileSync(resolve(__dirname, '../../../../../supabase/migrations/0034_gateway_method_capabilities.sql'), 'utf8')
+    .split('insert into gateway_methods')[1]
+    .split(') as v(name, code)')[0]
+    .matchAll(/\('[^']*(?:''[^']*)*',\s*'([a-z0-9_]+)'\)/g),
+].map((m) => m[1])
+
 describe('captureDirect', () => {
   const capture = { externalId: '123456', paymentToken: 'tok_SECRET_capture', gatewayMethodCode: 'mtn_open' }
 
-  it('POSTs /transactions/{mode} with the token, and the phone with a lowercase country', async () => {
+  it('the capability table really lists the FedaPay modes (guards the parsing below)', () => {
+    expect(CAPABILITY_MODES).toEqual(['mtn_open', 'moov', 'sbin', 'free_sn', 'mtn_ci', 'togocel', 'moov_tg'])
+  })
+
+  it.each(CAPABILITY_MODES)('mode %s → POST https://api.fedapay.com/v1/{mode} (never under /transactions)', async (mode) => {
     const fetchMock = mockFetchOk({ message: 'ok' })
     const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
 
-    await gw.captureDirect({ ...capture, phone: { number: '+22966000001', country: 'BJ' } })
+    await gw.captureDirect({ ...capture, gatewayMethodCode: mode })
 
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
-    expect(url).toBe('https://api.fedapay.com/v1/transactions/mtn_open')
+    expect(url).toBe(`https://api.fedapay.com/v1/${mode}`)
+    expect(url).not.toContain('/transactions/')
     expect(init.method).toBe('POST')
-    expect(JSON.parse(init.body as string)).toEqual({ token: 'tok_SECRET_capture', phone_number: { number: '+22966000001', country: 'bj' } })
-    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer sk_live_abc')
   })
+
+  it('exact body: { token, phone_number: { number, country (lower case) } } — nothing else', async () => {
+    const fetchMock = mockFetchOk({ message: 'ok' })
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
+
+    await gw.captureDirect({ ...capture, phone: { number: '0166000001', country: 'BJ' } })
+
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    expect(JSON.parse(init.body as string)).toEqual({ token: 'tok_SECRET_capture', phone_number: { number: '0166000001', country: 'bj' } })
+    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer sk_live_abc')
+    expect(new Headers(init.headers).get('Content-Type')).toBe('application/json')
+  })
+
+  it.each(['payouts', '../payouts', 'transactions/mtn_open', 'MTN', 'mtn open', ''])(
+    'mode %j → refused before any call (never another FedaPay resource, never a payout)',
+    async (mode) => {
+      const fetchMock = mockFetchOk({})
+      const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
+      const err = await gw.captureDirect({ ...capture, gatewayMethodCode: mode }).catch((e: unknown) => e)
+      expect(err).toBeInstanceOf(FedaPayApiError)
+      // Nothing was sent: a clear refusal for classifyCaptureError, never "check your phone".
+      expect(err).toMatchObject({ notSent: true })
+      expect(fetchMock).not.toHaveBeenCalled()
+    },
+  )
 
   it('bounds the capture call with a timeout signal (a hung call is an uncertain outcome, never an endless wait)', async () => {
     const fetchMock = mockFetchOk({})
@@ -485,13 +526,6 @@ describe('captureDirect', () => {
     const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
     await gw.captureDirect(capture)
     expect(JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string)).toEqual({ token: 'tok_SECRET_capture' })
-  })
-
-  it('encodes the mode in the path (never raw string interpolation)', async () => {
-    const fetchMock = mockFetchOk({})
-    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
-    await gw.captureDirect({ ...capture, gatewayMethodCode: '../payouts' })
-    expect(fetchMock.mock.calls[0][0]).toBe('https://api.fedapay.com/v1/transactions/..%2Fpayouts')
   })
 
   it('HTTP error → throws once, never retried; the error carries neither the token, the key nor the body', async () => {

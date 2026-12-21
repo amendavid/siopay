@@ -17,6 +17,7 @@ export { FEE_DISCLAIMER } from './fee-disclaimer'
 const TEST_SESSION_TTL_MINUTES = 30
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const PHONE_NUMBER = /^\+?[0-9]{6,15}$/
+const PHONE_SEPARATORS = /[\s.\-()]/g
 const COUNTRY_CODE = /^[A-Za-z]{2}$/
 
 export interface Identity {
@@ -27,15 +28,29 @@ export interface Identity {
 
 export type ParsedIdentity = { ok: true; identity: Identity } | { ok: false; field: keyof Identity }
 
+export type Contact = Pick<Identity, 'phone' | 'country'>
+export type ParsedContact = { ok: true; contact: Contact } | { ok: false; field: keyof Contact }
+
+/**
+ * Phone and country as typed. Spaces, dots, dashes and brackets are removed
+ * (decision of 21 Dec); the full normalization (country rules, 0038) runs on
+ * the server before any gateway call.
+ */
+export function parseContact(raw: { phone?: string; country?: string }): ParsedContact {
+  const phone = (raw.phone ?? '').replace(PHONE_SEPARATORS, '')
+  const country = (raw.country ?? '').trim()
+  if (!PHONE_NUMBER.test(phone)) return { ok: false, field: 'phone' }
+  if (!COUNTRY_CODE.test(country)) return { ok: false, field: 'country' }
+  return { ok: true, contact: { phone, country: country.toUpperCase() } }
+}
+
 /** Step 1 input; the country is checked against `countries` when the session is created. */
 export function parseIdentity(raw: { email?: string; phone?: string; country?: string }): ParsedIdentity {
   const email = (raw.email ?? '').trim().toLowerCase()
-  const phone = (raw.phone ?? '').trim()
-  const country = (raw.country ?? '').trim()
   if (!EMAIL.test(email)) return { ok: false, field: 'email' }
-  if (!PHONE_NUMBER.test(phone)) return { ok: false, field: 'phone' }
-  if (!COUNTRY_CODE.test(country)) return { ok: false, field: 'country' }
-  return { ok: true, identity: { email, phone, country: country.toUpperCase() } }
+  const contact = parseContact(raw)
+  if (!contact.ok) return contact
+  return { ok: true, identity: { email, ...contact.contact } }
 }
 
 export class TestCheckoutError extends Error {
@@ -102,6 +117,42 @@ export async function startTestCheckoutSession(paymentLinkId: string, identity: 
     .single()
   if (sessionError) throw sessionError
   return session.id
+}
+
+/**
+ * Back to step 1 (decision of 21 Dec): new phone and/or country for the SAME
+ * open test session — no new session, its attempts stay attached. The buyer
+ * stays the same (identity = e-mail); only the phone and the country change.
+ */
+export async function updateTestSessionContact(sessionId: string, contact: Contact): Promise<string> {
+  const db = createServerClient()
+  const { data: session, error } = await db
+    .from('checkout_sessions')
+    .select('id, status, expires_at, is_test, customer_id, metadata')
+    .eq('id', sessionId)
+    .maybeSingle()
+  if (error) throw error
+  if (!session || !session.is_test) throw new TestCheckoutError('Unknown test session')
+  if (session.status !== 'ouverte' || new Date(session.expires_at).getTime() <= Date.now()) {
+    throw new TestCheckoutError('The session is closed')
+  }
+
+  const { data: country, error: countryError } = await db.from('countries').select('code').eq('code', contact.country).maybeSingle()
+  if (countryError) throw countryError
+  if (!country) throw new TestCheckoutError('Country not supported')
+
+  const { error: customerError } = await db.from('customers').update({ phone: contact.phone }).eq('id', session.customer_id)
+  if (customerError) throw customerError
+  const metadata = session.metadata && typeof session.metadata === 'object' && !Array.isArray(session.metadata) ? session.metadata : {}
+  const { data: updated, error: sessionError } = await db
+    .from('checkout_sessions')
+    .update({ metadata: { ...metadata, country: contact.country } })
+    .eq('id', sessionId)
+    .eq('status', 'ouverte')
+    .select('id')
+  if (sessionError) throw sessionError
+  if (updated.length === 0) throw new TestCheckoutError('The session is closed')
+  return sessionId
 }
 
 export interface TestCheckoutView {

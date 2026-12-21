@@ -9,6 +9,8 @@ import {
   FEDAPAY_API_BASE_URL,
   FEDAPAY_CAPTURE_TIMEOUT_MS,
   FEDAPAY_FAILURE_CODES,
+  FEDAPAY_MODE_PATTERN,
+  FEDAPAY_RESOURCES_NOT_MODES,
   FEDAPAY_SANDBOX_KEY_PREFIXES,
   FEDAPAY_STATUS_MAP,
   FEDAPAY_SUPPORTED_CURRENCY_DIV,
@@ -233,11 +235,17 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
     },
 
     async captureDirect({ paymentToken, gatewayMethodCode, phone }: DirectCaptureParams): Promise<void> {
-      // Docs "send payment": POST /transactions/{mode} with the creation token.
-      // Errors keep field names only (request()), so the token never leaks;
-      // no retry here or upstream — a second call would ring the phone again.
+      // FedaPay guide "Gestion des collectes" (payment without redirection):
+      // POST /v1/{mode} with the creation token (see config.ts). Errors keep
+      // field names only (request()), so the token never leaks; no retry here
+      // or upstream — a second call would ring the phone again.
+      const isResource = (FEDAPAY_RESOURCES_NOT_MODES as readonly string[]).includes(gatewayMethodCode)
+      if (!FEDAPAY_MODE_PATTERN.test(gatewayMethodCode) || isResource) {
+        // Nothing was sent: classified as a clear refusal (notSent).
+        throw Object.assign(new FedaPayApiError('FedaPay direct capture refused locally: invalid payment mode identifier'), { notSent: true })
+      }
       await request(
-        `/transactions/${encodeURIComponent(gatewayMethodCode)}`,
+        `/${gatewayMethodCode}`,
         {
           method: 'POST',
           signal: AbortSignal.timeout(FEDAPAY_CAPTURE_TIMEOUT_MS),

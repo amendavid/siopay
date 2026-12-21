@@ -1,6 +1,6 @@
 import { createServerClient } from '@/lib/db/client'
-import { encryptJson, toBytea } from '@/lib/crypto/encrypt'
-import { FEDAPAY_SANDBOX_KEY_PREFIXES } from '@/lib/payments/gateways/fedapay/config'
+import { decryptJson, encryptJson, fromBytea, toBytea } from '@/lib/crypto/encrypt'
+import { FEDAPAY_LIVE_KEY_PREFIXES, FEDAPAY_SANDBOX_KEY_PREFIXES } from '@/lib/payments/gateways/fedapay/config'
 import { TestCheckoutError } from './test-checkout'
 
 /**
@@ -8,12 +8,14 @@ import { TestCheckoutError } from './test-checkout'
  * keys, entered once on the deployment and stored like any vendor's keys —
  * one block encrypted by lib/crypto/encrypt.ts (ENCRYPTION_KEY of the
  * deployment) in gateway_credentials.credentials_encrypted. The keys are
- * never returned, logged nor shown again: callers only get the save time.
+ * never returned, logged nor shown again: callers only get the save time and
+ * the SHAPE of the public key (prefix, length) to spot a truncated key.
  */
 
 // The test page drives FedaPay only (its widget, its keys).
 const TEST_PAGE_GATEWAY = 'fedapay'
-const KEY = /^\S{1,200}$/
+const MAX_KEY_LENGTH = 200
+const WHITESPACE = /\s+/g
 
 /** Live keys only: SioPay never builds for a gateway test mode (decision of 21 Dec). */
 export interface GatewayKeys {
@@ -25,12 +27,16 @@ export type ParsedGatewayKeys = { ok: true; keys: GatewayKeys } | { ok: false; f
 
 const isSandboxKey = (key: string) => FEDAPAY_SANDBOX_KEY_PREFIXES.some((prefix) => key.startsWith(prefix))
 
+/** A key as pasted, every whitespace removed (copy-paste adds spaces and line breaks). */
+const cleaned = (key: string | undefined) => (key ?? '').replace(WHITESPACE, '')
+const isLiveKey = (key: string, prefix: string) => key.startsWith(prefix) && key.length > prefix.length && key.length <= MAX_KEY_LENGTH
+
 export function parseGatewayKeys(raw: { publicKey?: string; secretKey?: string }): ParsedGatewayKeys {
-  const publicKey = (raw.publicKey ?? '').trim()
-  const secretKey = (raw.secretKey ?? '').trim()
-  if (!KEY.test(publicKey)) return { ok: false, field: 'publicKey' }
-  if (!KEY.test(secretKey)) return { ok: false, field: 'secretKey' }
+  const publicKey = cleaned(raw.publicKey)
+  const secretKey = cleaned(raw.secretKey)
   if (isSandboxKey(publicKey) || isSandboxKey(secretKey)) return { ok: false, field: 'sandbox' }
+  if (!isLiveKey(publicKey, FEDAPAY_LIVE_KEY_PREFIXES.publicKey)) return { ok: false, field: 'publicKey' }
+  if (!isLiveKey(secretKey, FEDAPAY_LIVE_KEY_PREFIXES.secretKey)) return { ok: false, field: 'secretKey' }
   return { ok: true, keys: { publicKey, secretKey } }
 }
 
@@ -93,8 +99,20 @@ export async function saveTestGatewayKeys(paymentLinkId: string, keys: GatewayKe
   return { savedAt: data.updated_at }
 }
 
-/** "Saved on …" for the page: the save time of the FedaPay default credential, never its content. */
-export async function loadTestGatewayKeysStatus(paymentLinkId: string): Promise<{ savedAt: string } | null> {
+export interface TestGatewayKeysStatus {
+  savedAt: string
+  /** Prefix and length of the stored public key; null when this deployment cannot decrypt it. Never the key. */
+  publicKey: { prefix: string; length: number } | null
+}
+
+/** The public key's documented prefix (or its first characters) and its length. */
+function shapeOf(key: string): { prefix: string; length: number } {
+  const prefix = key.startsWith(FEDAPAY_LIVE_KEY_PREFIXES.publicKey) ? FEDAPAY_LIVE_KEY_PREFIXES.publicKey : key.slice(0, 3)
+  return { prefix, length: key.length }
+}
+
+/** "Saved on …" and the public key's shape, decrypted here with this deployment's ENCRYPTION_KEY. */
+export async function loadTestGatewayKeysStatus(paymentLinkId: string): Promise<TestGatewayKeysStatus | null> {
   const db = createServerClient()
   const { data: link, error: linkError } = await db.from('payment_links').select('space_id').eq('id', paymentLinkId).maybeSingle()
   if (linkError) throw dbError('payment link lookup', linkError)
@@ -102,10 +120,19 @@ export async function loadTestGatewayKeysStatus(paymentLinkId: string): Promise<
 
   const { data: credential, error } = await db
     .from('gateway_credentials')
-    .select('gateway, updated_at')
+    .select('gateway, updated_at, credentials_encrypted')
     .eq('space_id', link.space_id)
     .eq('is_default', true)
     .maybeSingle()
   if (error) throw dbError('credential lookup', error)
-  return credential && credential.gateway === TEST_PAGE_GATEWAY ? { savedAt: credential.updated_at } : null
+  if (!credential || credential.gateway !== TEST_PAGE_GATEWAY) return null
+
+  let publicKey: TestGatewayKeysStatus['publicKey'] = null
+  try {
+    const stored = await decryptJson<{ public_key?: unknown }>(fromBytea(credential.credentials_encrypted))
+    if (typeof stored.public_key === 'string') publicKey = shapeOf(stored.public_key)
+  } catch {
+    // Saved with another ENCRYPTION_KEY: said as such on the page.
+  }
+  return { savedAt: credential.updated_at, publicKey }
 }

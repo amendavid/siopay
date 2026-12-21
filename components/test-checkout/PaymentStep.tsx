@@ -187,6 +187,10 @@ export function PaymentStep({ sessionId, title, price, directChoices, phone }: P
               Autre moyen de paiement
             </Button>
           </div>
+          {/* Back to step 1 for this SAME session: new phone or country, new attempts (decision of 21 Dec). */}
+          <a href={`/test-checkout?session=${sessionId}&edit=1`} className="text-sm text-brand-600 underline">
+            Modifier mes informations
+          </a>
         </>
       )}
     </section>

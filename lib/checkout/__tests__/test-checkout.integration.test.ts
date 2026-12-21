@@ -9,7 +9,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { createClient } from '@supabase/supabase-js'
 
-import { startTestCheckoutSession, loadTestCheckout, TestCheckoutError } from '../test-checkout'
+import { startTestCheckoutSession, loadTestCheckout, updateTestSessionContact, TestCheckoutError } from '../test-checkout'
 
 const SKIP = !process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY
 
@@ -168,6 +168,57 @@ describe.skipIf(SKIP)('test checkout page — real DB', () => {
       const { data } = await db.from('checkout_sessions').select('id, status').in('id', [stale, fresh])
       const status = Object.fromEntries(data.map((s: { id: string; status: string }) => [s.id, s.status]))
       expect(status).toEqual({ [stale]: 'expiree', [fresh]: 'ouverte' })
+    })
+  })
+
+  describe('updateTestSessionContact (back to step 1, decision of 21 Dec)', () => {
+    it('new phone and country → the SAME open session, its attempts still attached, no new session', async () => {
+      const sessionId = await startTestCheckoutSession(linkWithPrice, { email: email('edit'), phone: '+22966000010', country: 'BJ' })
+      const { data: session } = await db.from('checkout_sessions').select('space_id, customer_id').eq('id', sessionId).single()
+      const { error: txErr } = await db
+        .from('transactions')
+        .insert({ session_id: sessionId, space_id: session.space_id, external_id: `edit-${ts}`, amount: 100, currency: 'XOF' })
+      if (txErr) throw txErr
+      const { count: before } = await db.from('checkout_sessions').select('id', { count: 'exact', head: true }).eq('customer_id', session.customer_id)
+
+      const result = await updateTestSessionContact(sessionId, { phone: '90000010', country: 'TG' })
+
+      expect(result).toBe(sessionId)
+      const { data: after } = await db.from('checkout_sessions').select('status, metadata, customer_id').eq('id', sessionId).single()
+      expect(after).toMatchObject({ status: 'ouverte', metadata: { country: 'TG' }, customer_id: session.customer_id })
+      const { data: customer } = await db.from('customers').select('phone').eq('id', session.customer_id).single()
+      expect(customer.phone).toBe('90000010')
+      const { data: attempts } = await db.from('transactions').select('session_id').eq('external_id', `edit-${ts}`)
+      expect(attempts).toEqual([{ session_id: sessionId }])
+      const { count: sessionsAfter } = await db.from('checkout_sessions').select('id', { count: 'exact', head: true }).eq('customer_id', session.customer_id)
+      expect(sessionsAfter).toBe(before)
+      // Step 2 now reflects the new contact.
+      expect((await loadTestCheckout(sessionId))?.phone).toEqual({ number: '90000010', country: 'TG' })
+      await db.from('transactions').delete().eq('external_id', `edit-${ts}`)
+    })
+
+    it.each([
+      ['country absent from `countries`', async () => startTestCheckoutSession(linkWithPrice, { email: email('edit-zz'), phone: '+22966000011', country: 'BJ' }), { phone: '0161000011', country: 'ZZ' }],
+    ])('%s → TestCheckoutError, nothing changed', async (_label, open, contact) => {
+      const sessionId = await open()
+      await expect(updateTestSessionContact(sessionId, contact)).rejects.toBeInstanceOf(TestCheckoutError)
+      const { data } = await db.from('checkout_sessions').select('metadata').eq('id', sessionId).single()
+      expect(data.metadata).toEqual({ country: 'BJ' })
+    })
+
+    it('closed session, session past its deadline, or a real (non-test) session → refused, nothing changed', async () => {
+      const closed = await startTestCheckoutSession(linkWithPrice, { email: email('edit-closed'), phone: '+22966000012', country: 'BJ' })
+      await db.from('checkout_sessions').update({ status: 'expiree' }).eq('id', closed)
+      const late = await startTestCheckoutSession(linkWithPrice, { email: email('edit-late'), phone: '+22966000013', country: 'BJ' })
+      await db.from('checkout_sessions').update({ expires_at: new Date(Date.now() - 60_000).toISOString() }).eq('id', late)
+      const real = await startTestCheckoutSession(linkWithPrice, { email: email('edit-real'), phone: '+22966000014', country: 'BJ' })
+      await db.from('checkout_sessions').update({ is_test: false }).eq('id', real)
+
+      for (const sessionId of [closed, late, real]) {
+        await expect(updateTestSessionContact(sessionId, { phone: '0161000099', country: 'BJ' })).rejects.toBeInstanceOf(TestCheckoutError)
+      }
+      const { data } = await db.from('customers').select('phone').eq('space_id', spaceId).eq('phone', '0161000099')
+      expect(data).toHaveLength(0)
     })
   })
 

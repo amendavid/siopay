@@ -12,6 +12,8 @@ export interface GatewayKeysFormState {
 interface GatewayKeysFormProps {
   paymentLinkId: string
   savedAt: string | null
+  /** Shape of the stored public key (never the key); null when this deployment cannot decrypt it. */
+  publicKey?: { prefix: string; length: number } | null
   action: (state: GatewayKeysFormState, formData: FormData) => Promise<GatewayKeysFormState>
 }
 
@@ -21,7 +23,7 @@ const fieldClass = 'w-full rounded-md border border-ink-300 bg-white px-3 py-2 t
 const SAVED_AT_FORMAT = new Intl.DateTimeFormat('fr-FR', { dateStyle: 'long', timeStyle: 'short', timeZone: 'UTC' })
 
 /** FedaPay LIVE keys of the test vendor (S4 test page). Write-only: the fields are never prefilled. */
-export function GatewayKeysForm({ paymentLinkId, savedAt, action }: GatewayKeysFormProps) {
+export function GatewayKeysForm({ paymentLinkId, savedAt, publicKey, action }: GatewayKeysFormProps) {
   const [state, formAction, pending] = useActionState(action, { error: null, savedAt: null })
   const lastSaved = state.savedAt ?? savedAt
 
@@ -32,6 +34,13 @@ export function GatewayKeysForm({ paymentLinkId, savedAt, action }: GatewayKeysF
       <p className="text-sm text-ink-700">
         {lastSaved ? `Clés enregistrées le ${SAVED_AT_FORMAT.format(new Date(lastSaved))} (UTC).` : 'Aucune clé enregistrée.'}
       </p>
+      {savedAt && publicKey !== undefined && (
+        <p className="text-sm text-ink-700">
+          {publicKey
+            ? `Clé publique enregistrée : ${publicKey.prefix}… (${publicKey.length} caractères)`
+            : 'Clé publique indéchiffrable sur ce déploiement (ENCRYPTION_KEY différente) : enregistrez les clés à nouveau.'}
+        </p>
+      )}
 
       <label className="flex flex-col gap-1 text-sm text-ink-700">
         Clé publique FedaPay

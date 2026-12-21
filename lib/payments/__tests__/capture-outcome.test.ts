@@ -18,6 +18,11 @@ describe('classifyCaptureError', () => {
     expect(classifyCaptureError(new FedaPayApiError('x', status))).toBe('uncertain')
   })
 
+  it('an error marked notSent (refused locally, nothing reached the gateway) → rejected, whatever its status', () => {
+    expect(classifyCaptureError(Object.assign(new Error('invalid mode'), { notSent: true }))).toBe('rejected')
+    expect(classifyCaptureError(Object.assign(new Error('x'), { notSent: false }))).toBe('uncertain')
+  })
+
   it('HTTP 408 request timeout → uncertain', () => {
     expect(classifyCaptureError(new FedaPayApiError('x', 408))).toBe('uncertain')
   })

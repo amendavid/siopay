@@ -13,6 +13,8 @@
 export type CaptureOutcome = 'rejected' | 'uncertain'
 
 export function classifyCaptureError(err: unknown): CaptureOutcome {
+  // Refused locally, before any request: nothing can have reached the phone.
+  if ((err as { notSent?: unknown } | null)?.notSent === true) return 'rejected'
   const status = (err as { status?: unknown } | null)?.status
   if (typeof status !== 'number') return 'uncertain'
   // 408: the gateway gave up waiting for us — it may still have acted.

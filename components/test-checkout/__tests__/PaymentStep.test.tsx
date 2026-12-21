@@ -144,6 +144,12 @@ describe('PaymentStep — step 2 of the S4 test checkout', () => {
     expect(screen.queryByTestId('gateway-error')).toBeNull()
   })
 
+  it('"Modifier mes informations" → back to step 1 of the SAME session', () => {
+    render(<PaymentStep {...props} />)
+    const link = screen.getByRole('link', { name: /Modifier mes informations/ })
+    expect(link.getAttribute('href')).toBe(`/test-checkout?session=${SESSION}&edit=1`)
+  })
+
   it('no direct method available → only the widget option is offered', () => {
     render(<PaymentStep {...props} directChoices={[]} />)
     expect(screen.queryByRole('button', { name: /MTN/ })).toBeNull()
