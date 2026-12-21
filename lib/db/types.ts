@@ -10,7 +10,7 @@ export type Database = {
   // Allows to automatically instantiate createClient with right options
   // instead of createClient<Database, { PostgrestVersion: 'XX' }>(URL, KEY)
   __InternalSupabase: {
-    PostgrestVersion: "14.17"
+    PostgrestVersion: "17.2"
   }
   public: {
     Tables: {
@@ -177,6 +177,10 @@ export type Database = {
           created_at: string
           currency_code: string
           name: string
+          phone_dial_code: string | null
+          phone_legacy_number_length: number | null
+          phone_legacy_prefix: string | null
+          phone_number_length: number | null
           updated_at: string
         }
         ComputedFields: never
@@ -185,6 +189,10 @@ export type Database = {
           created_at?: string
           currency_code: string
           name: string
+          phone_dial_code?: string | null
+          phone_legacy_number_length?: number | null
+          phone_legacy_prefix?: string | null
+          phone_number_length?: number | null
           updated_at?: string
         }
         Update: {
@@ -192,6 +200,10 @@ export type Database = {
           created_at?: string
           currency_code?: string
           name?: string
+          phone_dial_code?: string | null
+          phone_legacy_number_length?: number | null
+          phone_legacy_prefix?: string | null
+          phone_number_length?: number | null
           updated_at?: string
         }
         Relationships: [
@@ -716,6 +728,7 @@ export type Database = {
         Row: {
           code: string
           created_at: string
+          direct_phone_keeps_national_prefix: boolean
           is_active: boolean
           logo_url: string | null
           name: string
@@ -725,6 +738,7 @@ export type Database = {
         Insert: {
           code: string
           created_at?: string
+          direct_phone_keeps_national_prefix?: boolean
           is_active?: boolean
           logo_url?: string | null
           name: string
@@ -733,6 +747,7 @@ export type Database = {
         Update: {
           code?: string
           created_at?: string
+          direct_phone_keeps_national_prefix?: boolean
           is_active?: boolean
           logo_url?: string | null
           name?: string
