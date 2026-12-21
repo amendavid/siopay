@@ -270,7 +270,6 @@ lib/rate-limit.ts                               ← rate limiting basique (rempl
 1. **Qualification de FeexPay, AVANT toute ligne de code** (contre l'API réelle, aucune hypothèse de documentation) :
    - appels API acceptés depuis un serveur sans IP fixe ;
    - GET authentifié du statut d'une transaction ;
-   - clés limitées à l'encaissement (aucun droit de débit ni de remboursement) ;
    - référence marchande fournie par nous et retrouvable ;
    - capacités de capture de chaque méthode documentées (`direct` / `widget` / `redirect`), pour les inscrire par migration ;
    - support qui répond à une question technique concrète.
@@ -296,7 +295,7 @@ tests/fixtures/<passerelle>/
 ```
 
 **Critères de validation :**
-- [ ] **Qualification de FeexPay réussie avant tout code** : serveur sans IP fixe accepté, GET authentifié du statut, clés limitées à l'encaissement, référence marchande fournie par nous, capacités de capture de chaque méthode documentées, support qui répond à une question technique concrète — sinon PayDunya, qualifié par la même grille (dont un vrai appel API depuis Vercel) ; en dernier recours seulement, FedaPay + passerelle factice de contrat
+- [ ] **Qualification de FeexPay réussie avant tout code** : serveur sans IP fixe accepté, GET authentifié du statut, référence marchande fournie par nous, capacités de capture de chaque méthode documentées, support qui répond à une question technique concrète — sinon PayDunya, qualifié par la même grille (dont un vrai appel API depuis Vercel) ; en dernier recours seulement, FedaPay + passerelle factice de contrat
 - [ ] La passerelle qualifiée (FeexPay, ou PayDunya en repli) implémentant `PaymentGateway` sans modifier le noyau
 - [ ] Un paiement réel testé sur cette passerelle
 - [ ] Mapping des statuts unifié entre les deux gateways

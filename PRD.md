@@ -94,11 +94,10 @@ Concrètement : le vendeur crée son compte chez l'agrégateur de son choix, fai
 
 **Conséquences directes :**
 - L'argent arrive directement sur le compte du vendeur, jamais sur un compte SioPay
-- SioPay ne peut techniquement pas prélever de commission — les clés API des agrégateurs sont généralement restreintes à l'encaissement, sans droit de débit
 - Le vendeur garde la relation contractuelle avec son agrégateur, ses conditions tarifaires, ses délais de retrait
 - Les retraits se passent entre le vendeur et son agrégateur, sur l'interface de ce dernier. SioPay n'a ni la visibilité technique (beaucoup d'agrégateurs n'exposent aucun statut au-delà du paiement reçu) ni l'intérêt de les afficher : montrer un statut de retrait laisserait croire que l'argent transite par SioPay, ce qui contredirait frontalement la promesse du produit
 
-Cette même absence de droit de débit est un choix assumé, pas seulement une contrainte technique : SioPay ne propose aucun mécanisme de remboursement en V1, précisément parce que rembourser exigerait une capacité de débit qui n'existe délibérément pas.
+SioPay n'appelle jamais un endpoint de débit, de transfert sortant ni de remboursement, sur aucune passerelle : il ne fait que créer des encaissements et lire leur statut — on ne peut pas contrôler les droits de la clé d'un vendeur, c'est donc SioPay qui s'interdit tout débit (décision d'Amen du 19 déc.). C'est un choix assumé : SioPay ne propose aucun mécanisme de remboursement en V1, précisément parce que rembourser exigerait une capacité de débit que SioPay s'interdit délibérément.
 
 ### L'invariant : SioPay ne détient jamais l'argent
 

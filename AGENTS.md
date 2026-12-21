@@ -269,6 +269,8 @@ Règles applicables à chaque contribution :
 | FeexPay | à ajouter à son arrivée (S5) |
 | PayDunya | à ajouter à son arrivée (repli S5) |
 
+**FedaPay — widget (Checkout.js)** : la page officielle Checkout.js demande d'autoriser le domaine du site dans le compte FedaPay ; **prouvé en réel le 21 déc. : le widget fonctionne sur un domaine jamais déclaré** (préversion Vercel). Ne pas ajouter cette exigence. À l'ouverture, `checkout.js` soumet un formulaire POST (`site_domain`, `public_key`, `environment`, `transaction[id]`…) à `https://checkout.fedapay.com` dans une iframe ; « Modèle V1::Account non trouvé » = clé publique non reconnue (voir les faits prouvés).
+
 **FedaPay — capture directe (paiement sans redirection)** : `POST https://api.fedapay.com/v1/{mode}`, corps `{ "token": "<jeton de la transaction>", "phone_number": { "number": "<numéro>", "country": "<code pays>" } }`, `mode` = l'identifiant de la méthode dans notre table des capacités (`mtn_open`, `moov`, `sbin`, `mtn_ci`, `togocel`, `moov_tg`, `free_sn`). Vérifié dans le guide officiel « Gestion des collectes » (exemple `POST https://sandbox-api.fedapay.com/v1/METHODE_PAIEMENT`) et par l'intégration FedaPay existante d'Amen. **Attention** : la page de référence « Send payment to user » indique `/v1/transactions/{mode}` — ce chemin a répondu **HTTP 404 en réel** (21 déc., MTN et Moov Bénin). Le nouvel endpoint reste à prouver par un paiement réel. Un `mode` est un identifiant simple (`^[a-z0-9_]+$`), jamais le nom d'une autre ressource FedaPay (`payouts` surtout, qui est un débit) : refusé avant tout appel.
 
 ## Paiements : règles prouvées (8 déc. 2026)
@@ -286,7 +288,20 @@ Règles applicables à chaque contribution :
 - Fermer le widget sans payer ne change pas le statut : la transaction reste `pending`, rouvrable et payable. `updated_at` change à l'ouverture du widget : ce n'est **pas** un signal.
 - `onComplete.reason` vaut `CHECKOUT COMPLETE` ou `DIALOG DISMISSED`.
 - L'objet `onComplete` contient des données personnelles (`metadata.paid_customer` : nom, prénom, e-mail).
-- `last_error_code` vaut `API_ERROR` même sur une transaction `approved`.
+- `last_error_code` vaut `API_ERROR` sur **toutes** les transactions — approuvées, en attente, annulées (8 et 21 déc.) : ce n'est **pas** un code d'échec. `normalizeFedaPayFailureReason` le traite comme absent, le statut sert alors de repli.
+- **Solde insuffisant** (21 déc., MTN Bénin, capture directe, transaction 115052500) : webhook `name = "transaction.canceled"`, `entity.status = "canceled"`, `entity.last_error_code = "INSUFFICIENT_FUND_ERROR"`. La tentative est passée en `failed` en 7 s, la session est restée ouverte. Ce code est désormais classé `insufficient_balance` (à l'époque : `unknown`, code non reconnu — la ligne en base n'est pas corrigée à la main).
+- **Régénérer les clés** dans le tableau de bord FedaPay remplace la **paire entière** (21 déc.) : l'ancienne clé publique cesse de fonctionner (le widget affiche « Modèle V1::Account non trouvé »), l'ancienne clé secrète renvoie HTTP 401.
+- **Transactions jamais présentées à un opérateur** (`mode` null) : 6 sont restées `pending` chez FedaPay plus de 3 h après leur création (21 déc.) ; deux GET à 2 minutes d'écart n'ont rien changé. FedaPay ne les fait pas expirer : seul notre polling les clôt chez nous (`expired` après N vérifications).
+- **Annulation sur le téléphone** (21 déc., MTN Bénin, transaction 115052249) : FedaPay est restée `pending` 22 minutes, puis est passée `canceled` une seconde après un GET authentifié (15:22:51 → 15:22:52, heure locale), `last_error_code = "API_ERROR"`, aucun message. Aucun webhook n'a mis notre base à jour. **Hypothèse, sur un seul cas, en cours de vérification** (pas un fait) : FedaPay rafraîchirait le statut auprès de l'opérateur au moment du GET.
+
+#### Codes d'échec FedaPay observés
+
+À compléter à chaque nouveau code réel (correspondance dans `FEDAPAY_FAILURE_CODES`, `lib/payments/gateways/fedapay/config.ts`).
+
+| `last_error_code` | Statut FedaPay | Méthode | Date | Transaction | `failure_reason` SioPay |
+|---|---|---|---|---|---|
+| `INSUFFICIENT_FUND_ERROR` | `canceled` | MTN Bénin (`mtn_open`), capture directe | 21 déc. 2026 | 115052500 | `insufficient_balance` |
+| `API_ERROR` (pas un code d'échec) | `canceled` (annulée sur le téléphone) | MTN Bénin (`mtn_open`), capture directe | 21 déc. 2026 | 115052249 | `unknown` (repli sur le statut) |
 - `GET /v1/transactions` (liste) est obsolète (HTTP 400) ; la liste passe par `/v1/transactions/search`, qui **ignore** `merchant_reference`, `q` et `query` (renvoie tout le compte). Retrouver une transaction par référence : `GET /v1/transactions/merchant/{merchant_reference}` (404 si inconnue).
 - Le widget préremplit e-mail et téléphone (modifiables par l'acheteur) et ne redemande pas nom/prénom s'ils ont été fournis à la création.
 - `DELETE /v1/transactions/{id}` supprime une transaction `pending` (HTTP 200, puis GET → 404). **Non utilisé** : option seulement.
@@ -319,13 +334,14 @@ Le webhook n'est qu'un signal qui peut ne jamais arriver : chaque tentative acti
 - **Cadence tenue en base, pas en mémoire** : `transactions.next_poll_at` / `poll_count` (migration 0031). Avant son GET, une exécution **réserve** la tentative en repoussant `next_poll_at` par compare-and-swap (`.select('id')` + `data.length`, jamais `count`) ; une exécution concurrente obtient 0 ligne et passe. L'anti-rafale en mémoire (`recentChecks`) n'est pas la cadence du polling.
 - **N = 7** vérifications à ~1, 2, 3, 5, 10, 15, 30 min après la création ; un GET en échec (passerelle injoignable) **compte** dans N. Une échéance dépassée (déclencheur en panne) est replanifiée à partir de maintenant, jamais dans le passé.
 - **Arrêt** : dès un statut définitif ; sinon, au 7e essai, `pending`/`processing` → `expired`. Une tentative `expired` n'est plus jamais sélectionnée : **seul un webhook tardif** peut la débloquer (`late_webhook_*`).
+- **Indispensable, prouvé le 21 déc.** : FedaPay ne fait pas expirer une transaction jamais présentée à un opérateur (restée `pending` plus de 3 h) — seul notre polling la clôt chez nous. Et une annulation sur le téléphone n'est apparue chez FedaPay qu'au moment d'un GET (hypothèse sur un seul cas, voir « Faits prouvés sur FedaPay »).
 - **Toutes les tentatives actives de toutes les sessions** sont vérifiées, pas seulement la plus récente d'une session.
 - **Sentry Crons** : **un seul moniteur au total**, slug `poll-payments` (quota du forfait gratuit : 1), check-in **en production seulement** (`VERCEL_ENV === 'production'`) — jamais depuis un serveur local, une préversion ou un test. Alerte si l'échéance due la plus ancienne a plus de 10 min de retard (log `payment_polling_late` + Sentry).
 - **L'expiration des sessions** passera par le même endpoint et le même moniteur, jamais par un second moniteur.
 
 ### Webhook FedaPay : format
 
-- Corps attendu : un événement `{ name, entity }`. Le nom d'événement (`transaction.approved`, `transaction.declined`…) est confirmé par la documentation FedaPay ; **le chemin de l'id (`entity.id`) reste à confirmer par un vrai webhook reçu**. Seul l'id est extrait (`lib/payments/gateways/fedapay/webhook.ts`) ; un corps d'une autre forme est ignoré (200), le polling prend le relais.
+- **Format prouvé par de vrais paiements** (21 déc. : 115051345, 115051946, 115052500) : `{ name, object: "transaction", entity: { id, reference, status, last_error_code, mode, metadata… } }`, `name` = `transaction.<événement>` (ex. `transaction.canceled`). **L'id à extraire est bien `entity.id`.** Seul l'id est extrait (`lib/payments/gateways/fedapay/webhook.ts`) ; statut, code d'erreur et `metadata` ne sont jamais lus — `metadata.paid_customer` contient des données personnelles, à ignorer. Un corps d'une autre forme est ignoré (200), le polling prend le relais.
 
 ### Stratégie de capture (décisions d'Amen du 9 déc. 2026)
 
