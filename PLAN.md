@@ -256,6 +256,17 @@ lib/rate-limit.ts                               ← rate limiting basique (rempl
 - [ ] Échec réel provoqué, avec `failure_reason` normalisé
 - [ ] Aucune donnée sensible dans les logs (contrôle final dans Sentry)
 - [ ] Rate limiting basique actif sur `/api/webhooks/*` et `/c/[slug]`
+- [ ] Tentatives sœurs d'une session payée passées en `expired` sans appel sortant, y compris quand la session était déjà `reussie` ; le polling expire sans GET une tentative active d'une session `reussie` (décisions d'Amen du 21-22 déc.)
+- [ ] Journal `webhook_decision` : une ligne par webhook reçu, ids seulement (décision d'Amen du 21-22 déc.)
+
+**Avant fusion de la PR n° 2** (même liste que dans `AGENTS.md`, tenue à jour aux deux endroits) :
+- [ ] `supabase/config.toml` construit depuis les réglages de **production** (lecture autorisée par Amen), liste des écarts aux valeurs par défaut relue ligne à ligne.
+- [ ] Alignement de version PostgREST entre la production (14.17) et les branches (17.2) — `lib/db/types.ts` a été généré depuis la branche.
+- [ ] pg_cron + Vault : secrets nommés `siopay_cron_secret` et `siopay_app_url`, puis `cron.schedule` du polling (`POST /api/cron/poll-payments`), jamais avant la fusion.
+- [ ] Moniteur Sentry Crons `poll-payments` : désactivé (Disable) le 21 déc. — à **réactiver À LA MAIN** à la fusion.
+- [ ] Intégration Supabase ↔ GitHub : « Deploy to production » reste **OFF**.
+- [ ] Variables Supabase dans Vercel en « All Environments » : à repasser en **Production seule**.
+- [ ] Migration vers les clés Supabase **publishable / secret** (à la place de `anon` / `service_role`) avant début 2027.
 
 ---
 
@@ -405,6 +416,8 @@ components/checkout/
 - [ ] Abandon détecté sur la session (règle décidée avec Amen en début de S7) et enregistré avec l'étape d'abandon
 - [ ] Testé sur mobile bas de gamme, connexion lente
 - [ ] Message sur le checkout indiquant que le montant débité peut différer du prix affiché (frais de passerelle) ; aucun calcul ni affichage de pourcentage (décision d'Amen du 8 déc.)
+- [ ] Message d'échec explicite par cause : `insufficient_balance`, `operator_timeout`, `user_cancelled`, `invalid_number`, et un message générique pour `unknown` — le message actuel « La demande précédente n'a pas abouti » est trop vague (demande d'Amen du 22 déc.)
+- [ ] Erreurs Sentry côté navigateur du checkout : activer `tunnelRoute` de `@sentry/nextjs` pour qu'elles passent malgré les bloqueurs de publicités des acheteurs (constaté le 22 déc. sur la page d'exemple Sentry)
 
 ---
 

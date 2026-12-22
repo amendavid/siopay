@@ -292,7 +292,8 @@ Règles applicables à chaque contribution :
 - **Solde insuffisant** (21 déc., MTN Bénin, capture directe, transaction 115052500) : webhook `name = "transaction.canceled"`, `entity.status = "canceled"`, `entity.last_error_code = "INSUFFICIENT_FUND_ERROR"`. La tentative est passée en `failed` en 7 s, la session est restée ouverte. Ce code est désormais classé `insufficient_balance` (à l'époque : `unknown`, code non reconnu — la ligne en base n'est pas corrigée à la main).
 - **Régénérer les clés** dans le tableau de bord FedaPay remplace la **paire entière** (21 déc.) : l'ancienne clé publique cesse de fonctionner (le widget affiche « Modèle V1::Account non trouvé »), l'ancienne clé secrète renvoie HTTP 401.
 - **Transactions jamais présentées à un opérateur** (`mode` null) : 6 sont restées `pending` chez FedaPay plus de 3 h après leur création (21 déc.) ; deux GET à 2 minutes d'écart n'ont rien changé. FedaPay ne les fait pas expirer : seul notre polling les clôt chez nous (`expired` après N vérifications).
-- **Annulation sur le téléphone** (21 déc., MTN Bénin, transaction 115052249) : FedaPay est restée `pending` 22 minutes, puis est passée `canceled` une seconde après un GET authentifié (15:22:51 → 15:22:52, heure locale), `last_error_code = "API_ERROR"`, aucun message. Aucun webhook n'a mis notre base à jour. **Hypothèse, sur un seul cas, en cours de vérification** (pas un fait) : FedaPay rafraîchirait le statut auprès de l'opérateur au moment du GET.
+- **Annulation sur le téléphone** (21 déc., MTN Bénin) : une demande MTN annulée sur le téléphone **reste validable chez l'opérateur**, puis FedaPay la passe `canceled` au bout d'environ 5 min, sans aucun GET de notre part — 115052917 : créée 15:42:10, `canceled` à 15:47:18, webhook livré, notre base passée `failed` à 15:47:20. Le payload contient `metadata.expire_schedule_jobid`. **L'hypothèse « FedaPay ne verrait l'annulation qu'au moment du GET » est RÉFUTÉE.**
+- **Raté inexpliqué** (21 déc., 115052249) : passée `canceled` à 15:22:52 (`last_error_code = "API_ERROR"`), webhook `transaction.canceled` livré à 15:22:54 et acquitté en 200, mais notre base est restée `processing` (le même webhook renvoyé à 16:07 depuis le tableau de bord l'a bien passée `failed`). Cause non établie : timing (GET de vérification lisant encore `pending`) ou erreur avalée (Sentry était muet sur Vercel). Le journal `webhook_decision` (décision du 21-22 déc.) est là pour trancher au prochain cas.
 
 #### Codes d'échec FedaPay observés
 
@@ -302,6 +303,8 @@ Règles applicables à chaque contribution :
 |---|---|---|---|---|---|
 | `INSUFFICIENT_FUND_ERROR` | `canceled` | MTN Bénin (`mtn_open`), capture directe | 21 déc. 2026 | 115052500 | `insufficient_balance` |
 | `API_ERROR` (pas un code d'échec) | `canceled` (annulée sur le téléphone) | MTN Bénin (`mtn_open`), capture directe | 21 déc. 2026 | 115052249 | `unknown` (repli sur le statut) |
+| `INSUFFICIENT_FUND_ERROR` | `canceled` | MTN Bénin (`mtn_open`), capture directe | 22 déc. 2026 | 115064773 | `insufficient_balance` (enregistré ainsi en réel, après le correctif) |
+
 - `GET /v1/transactions` (liste) est obsolète (HTTP 400) ; la liste passe par `/v1/transactions/search`, qui **ignore** `merchant_reference`, `q` et `query` (renvoie tout le compte). Retrouver une transaction par référence : `GET /v1/transactions/merchant/{merchant_reference}` (404 si inconnue).
 - Le widget préremplit e-mail et téléphone (modifiables par l'acheteur) et ne redemande pas nom/prénom s'ils ont été fournis à la création.
 - `DELETE /v1/transactions/{id}` supprime une transaction `pending` (HTTP 200, puis GET → 404). **Non utilisé** : option seulement.
@@ -319,6 +322,7 @@ Règles applicables à chaque contribution :
 7. **Double envoi d'un même clic** : le navigateur génère une `attempt_key` par clic « Payer » et la renvoie telle quelle si ce clic part deux fois. Même instance : une seule création chez la passerelle. Deux instances : le perdant est rejeté par l'index unique `(session_id, attempt_key)` (migration 0030), sa transaction passerelle orpheline est signalée à Sentry (nos deux ids) et expire seule — le `DELETE` passerelle n'est **pas** intégré.
 8. **Paiement sur une tentative déjà close** (expirée chez nous) : **enregistré** et **signalé** (log structuré `payment_on_closed_attempt` + Sentry avec notre id et l'`external_id`), jamais ignoré, jamais un succès silencieux.
    **Double succès dans une session** : les deux tentatives sont enregistrées, la session passe en `reussie` **une seule fois**, la seconde est signalée (log structuré `double_payment_on_session` + Sentry : id de session, nos ids, `external_id`s). Le paiement tardif suit strictement les machines à états S3.
+   **Tentatives sœurs d'une session payée** (décision d'Amen du 21-22 déc.) : dès qu'une tentative passe `succeeded` (session `reussie`), les **autres** tentatives actives de la session (`pending` / `processing`) passent **immédiatement** en `expired` — `expireSiblingAttempts` dans `syncSession`, y compris quand la session était déjà `reussie` ; une seule écriture conditionnelle, **aucun appel sortant** (journal `sibling_attempts_expired`). Un échec de cette écriture n'annule **jamais** le succès : alerte Sentry, ids seulement ; le polling rattrape (expiration sans GET). Une sœur déjà terminale (`failed`, `succeeded`) n'est pas touchée.
 9. **Fermeture du widget** : le navigateur envoie seulement un déclencheur. Ne lire ni `transaction_id` ni `transaction_status` de `onComplete`, ne jamais logger ni envoyer cet objet au serveur. Le serveur re-vérifie par GET et décide seul. Une fermeture ne passe **jamais** la session en `abandonnee` (elle expire par son propre délai).
    **Retour à l'étape 1 sans perdre la session** (décision d'Amen du 21 déc.) : la page de test — et plus tard le vrai checkout — permet de revenir à l'étape 1 pour changer de numéro ou de pays : **même session**, mise à jour du téléphone et du pays, nouvelles tentatives ; les tentatives déjà créées restent attachées à la session. L'identité (e-mail) ne change pas.
 10. **Côté navigateur** : comparer `reason` aux constantes `FedaPay.CHECKOUT_COMPLETED` / `FedaPay.DIALOG_DISMISSED`, jamais aux chaînes en dur.
@@ -334,13 +338,29 @@ Le webhook n'est qu'un signal qui peut ne jamais arriver : chaque tentative acti
 - **Cadence tenue en base, pas en mémoire** : `transactions.next_poll_at` / `poll_count` (migration 0031). Avant son GET, une exécution **réserve** la tentative en repoussant `next_poll_at` par compare-and-swap (`.select('id')` + `data.length`, jamais `count`) ; une exécution concurrente obtient 0 ligne et passe. L'anti-rafale en mémoire (`recentChecks`) n'est pas la cadence du polling.
 - **N = 7** vérifications à ~1, 2, 3, 5, 10, 15, 30 min après la création ; un GET en échec (passerelle injoignable) **compte** dans N. Une échéance dépassée (déclencheur en panne) est replanifiée à partir de maintenant, jamais dans le passé.
 - **Arrêt** : dès un statut définitif ; sinon, au 7e essai, `pending`/`processing` → `expired`. Une tentative `expired` n'est plus jamais sélectionnée : **seul un webhook tardif** peut la débloquer (`late_webhook_*`).
-- **Indispensable, prouvé le 21 déc.** : FedaPay ne fait pas expirer une transaction jamais présentée à un opérateur (restée `pending` plus de 3 h) — seul notre polling la clôt chez nous. Et une annulation sur le téléphone n'est apparue chez FedaPay qu'au moment d'un GET (hypothèse sur un seul cas, voir « Faits prouvés sur FedaPay »).
-- **Toutes les tentatives actives de toutes les sessions** sont vérifiées, pas seulement la plus récente d'une session.
-- **Sentry Crons** : **un seul moniteur au total**, slug `poll-payments` (quota du forfait gratuit : 1), check-in **en production seulement** (`VERCEL_ENV === 'production'`) — jamais depuis un serveur local, une préversion ou un test. Alerte si l'échéance due la plus ancienne a plus de 10 min de retard (log `payment_polling_late` + Sentry).
+- **Indispensable, prouvé le 21 déc.** : FedaPay ne fait pas expirer une transaction jamais présentée à un opérateur (restée `pending` plus de 3 h) — seul notre polling la clôt chez nous.
+- **Toutes les tentatives actives de toutes les sessions** sont vérifiées, pas seulement la plus récente d'une session — **sauf celles d'une session déjà `reussie`** (décision d'Amen du 21-22 déc.) : `pollAttempt` les passe en `expired` **sans aucun GET** (journal `sibling_expired_by_polling`), en défense en profondeur de l'expiration des tentatives sœurs faite au paiement (règle 8).
+- **Pas de revérification après un webhook, pas de contrôle tardif** (décision d'Amen du 21-22 déc., options 7 et 8 rejetées) : une tentative `expired` n'est **jamais** revérifiée par le polling ; seul un webhook tardif la débloque (règle de S3, confirmée).
+- **Sentry Crons** : **un seul moniteur au total**, slug `poll-payments` (quota du forfait gratuit : 1) — **désactivé (Disable) le 21 déc., à réactiver À LA MAIN à la fusion** (liste « Avant fusion de la PR n° 2 ») —, check-in **en production seulement** (`VERCEL_ENV === 'production'`) — jamais depuis un serveur local, une préversion ou un test. Alerte si l'échéance due la plus ancienne a plus de 10 min de retard (log `payment_polling_late` + Sentry).
 - **L'expiration des sessions** passera par le même endpoint et le même moniteur, jamais par un second moniteur.
 
 ### Webhook FedaPay : format
 
+- **Journal de décision** (décision d'Amen du 21-22 déc.) : **une ligne `webhook_decision` par webhook reçu** — passerelle, id passerelle (`externalId`), nom d'événement (copié, assaini, jamais lu pour décider), décision : `ignored_unknown` / `ignored_terminal` / `throttled` / `verified_unchanged` / `status_written` / `error` (avec le **nom** de l'erreur seulement, ex. `UnverifiableStatus`, `InvalidTransition`, `TypeError`). Jamais de payload ni de donnée personnelle. `verifyAndFetchStatus` et `handleGatewayWebhook` renvoient une issue explicite (`decision`), jamais `null`.
+- **Webhooks tardifs** (décision d'Amen du 21-22 déc.) : ils continuent de mettre à jour les tentatives, même celles d'une session payée — `expired` → `succeeded` / `failed` après GET authentifié (prouvé en réel le 21 déc. sur 115052249) ; `succeeded` = double paiement, enregistré et signalé (règle 8).
+- **Réponse toujours 200**, y compris aux événements non suivis, pour que FedaPay ne considère jamais le point de terminaison comme en panne (FedaPay attend un 2xx et réessaie jusqu'à 9 fois sinon — doc webhooks). Seule exception existante : HTTP 429 du rate limiting (voir « Questions ouvertes »).
+- **Événements suivis** (décision d'Amen du 21-22 déc.) : choisis d'avance **dans la configuration du webhook côté FedaPay**, jamais dans notre code (le nom d'événement n'est jamais lu pour décider). Liste exhaustive des événements `transaction.*` de la [doc FedaPay « Webhooks and Events »](https://docs.fedapay.com/en/integration-api/webhooks) : `transaction.created`, `transaction.approved`, `transaction.declined`, `transaction.canceled`, `transaction.transferred`, `transaction.updated`.
+
+  | Événement | À cocher | Pourquoi |
+  |---|---|---|
+  | `transaction.approved` | **Oui** | paiement validé (statut final) |
+  | `transaction.declined` | **Oui** | paiement refusé (statut final) |
+  | `transaction.canceled` | **Oui** | annulé avant finalisation (statut final ; solde insuffisant et annulation sur le téléphone arrivent par lui) |
+  | `transaction.transferred` | Non | arrive après `approved` (fonds reversés) : la tentative est déjà terminale chez nous, ce serait un appel inutile |
+  | `transaction.created` | Non | aucune information de statut ; la ligne existe déjà chez nous |
+  | `transaction.updated` | Non | déclenché à chaque mise à jour : un GET par modification, sans valeur ajoutée — le polling couvre les tentatives restées en attente |
+
+  **Instruction de configuration pour les vendeurs** : « Dans votre tableau de bord FedaPay (mode Live), créez un webhook avec l'URL fournie par SioPay et, au lieu de recevoir tous les événements, cochez uniquement : `transaction.approved`, `transaction.declined`, `transaction.canceled`. N'ajoutez ce webhook qu'en plus de vos webhooks existants, sans les modifier. »
 - **Format prouvé par de vrais paiements** (21 déc. : 115051345, 115051946, 115052500) : `{ name, object: "transaction", entity: { id, reference, status, last_error_code, mode, metadata… } }`, `name` = `transaction.<événement>` (ex. `transaction.canceled`). **L'id à extraire est bien `entity.id`.** Seul l'id est extrait (`lib/payments/gateways/fedapay/webhook.ts`) ; statut, code d'erreur et `metadata` ne sont jamais lus — `metadata.paid_customer` contient des données personnelles, à ignorer. Un corps d'une autre forme est ignoré (200), le polling prend le relais.
 
 ### Stratégie de capture (décisions d'Amen du 9 déc. 2026)
@@ -424,7 +444,27 @@ Le webhook n'est qu'un signal qui peut ne jamais arriver : chaque tentative acti
 
 ---
 
+## Observabilité (Sentry)
+
+- `NEXT_PUBLIC_SENTRY_DSN` n'existait dans **aucun** environnement Vercel avant le 21 déc. à 16 h 17 (seulement dans `.env.local`) : toutes les alertes Sentry du code étaient muettes sur Vercel jusque-là. Ajoutée en **Production + Preview** par Amen, préversion redéployée (variable figée au build).
+- **Fait prouvé le 22 déc. à 09:46** : une erreur serveur de la préversion (route `/api/sentry-example-api`) est bien arrivée dans Sentry — les alertes serveur ne sont plus muettes.
+- Côté navigateur, les erreurs Sentry sont bloquées par les bloqueurs de publicités (constaté le 22 déc. sur la page d'exemple) : `tunnelRoute` de `@sentry/nextjs` est prévu en S7 pour le checkout.
+
+## Avant fusion de la PR n° 2
+
+Même liste que dans `PLAN.md` (S4), tenue à jour aux deux endroits.
+
+- [ ] `supabase/config.toml` construit depuis les réglages de **production** (lecture autorisée par Amen), liste des écarts aux valeurs par défaut relue ligne à ligne.
+- [ ] Alignement de version PostgREST entre la production (14.17) et les branches (17.2) — `lib/db/types.ts` a été généré depuis la branche.
+- [ ] pg_cron + Vault : secrets nommés `siopay_cron_secret` et `siopay_app_url`, puis `cron.schedule` du polling (`POST /api/cron/poll-payments`), jamais avant la fusion.
+- [ ] Moniteur Sentry Crons `poll-payments` : désactivé (Disable) le 21 déc. — à **réactiver À LA MAIN** à la fusion.
+- [ ] Intégration Supabase ↔ GitHub : « Deploy to production » reste **OFF**.
+- [ ] Variables Supabase dans Vercel en « All Environments » : à repasser en **Production seule**.
+- [ ] Migration vers les clés Supabase **publishable / secret** (à la place de `anon` / `service_role`) avant début 2027.
+
 ## Questions ouvertes
+
+- **Rate limiting du webhook et « toujours 200 »** : la route répond HTTP 429 au-delà de 60 appels/min par IP (garde-fou S3), alors que la décision du 21-22 déc. veut une réponse toujours 200 ; FedaPay considère un 429 comme un échec et réessaie (jusqu'à 9 fois). À trancher par Amen (par exemple : limiter sans répondre 429). Non modifié.
 
 - **Framework de test** : aucun runner configuré. Avant de travailler sur le noyau de paiement, choisir et installer (Vitest recommandé pour la compatibilité avec l'écosystème Next.js / Vite).
 - **`tracesSampleRate: 1`** dans les configs Sentry : 100 % en production est coûteux — à ajuster avant le lancement.
