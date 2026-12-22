@@ -179,22 +179,27 @@ describe.skipIf(SKIP)('test checkout page — real DB', () => {
         .from('transactions')
         .insert({ session_id: sessionId, space_id: session.space_id, external_id: `edit-${ts}`, amount: 100, currency: 'XOF' })
       if (txErr) throw txErr
-      const { count: before } = await db.from('checkout_sessions').select('id', { count: 'exact', head: true }).eq('customer_id', session.customer_id)
+      // Cleanup in finally: a failing assertion must never leave this row behind
+      // (it did once: edit-1797857024576, kept in the branch database).
+      try {
+        const { count: before } = await db.from('checkout_sessions').select('id', { count: 'exact', head: true }).eq('customer_id', session.customer_id)
 
-      const result = await updateTestSessionContact(sessionId, { phone: '90000010', country: 'TG' })
+        const result = await updateTestSessionContact(sessionId, { phone: '90000010', country: 'TG' })
 
-      expect(result).toBe(sessionId)
-      const { data: after } = await db.from('checkout_sessions').select('status, metadata, customer_id').eq('id', sessionId).single()
-      expect(after).toMatchObject({ status: 'ouverte', metadata: { country: 'TG' }, customer_id: session.customer_id })
-      const { data: customer } = await db.from('customers').select('phone').eq('id', session.customer_id).single()
-      expect(customer.phone).toBe('90000010')
-      const { data: attempts } = await db.from('transactions').select('session_id').eq('external_id', `edit-${ts}`)
-      expect(attempts).toEqual([{ session_id: sessionId }])
-      const { count: sessionsAfter } = await db.from('checkout_sessions').select('id', { count: 'exact', head: true }).eq('customer_id', session.customer_id)
-      expect(sessionsAfter).toBe(before)
-      // Step 2 now reflects the new contact.
-      expect((await loadTestCheckout(sessionId))?.phone).toEqual({ number: '90000010', country: 'TG' })
-      await db.from('transactions').delete().eq('external_id', `edit-${ts}`)
+        expect(result).toBe(sessionId)
+        const { data: after } = await db.from('checkout_sessions').select('status, metadata, customer_id').eq('id', sessionId).single()
+        expect(after).toMatchObject({ status: 'ouverte', metadata: { country: 'TG' }, customer_id: session.customer_id })
+        const { data: customer } = await db.from('customers').select('phone').eq('id', session.customer_id).single()
+        expect(customer.phone).toBe('90000010')
+        const { data: attempts } = await db.from('transactions').select('session_id').eq('external_id', `edit-${ts}`)
+        expect(attempts).toEqual([{ session_id: sessionId }])
+        const { count: sessionsAfter } = await db.from('checkout_sessions').select('id', { count: 'exact', head: true }).eq('customer_id', session.customer_id)
+        expect(sessionsAfter).toBe(before)
+        // Step 2 now reflects the new contact.
+        expect((await loadTestCheckout(sessionId))?.phone).toEqual({ number: '90000010', country: 'TG' })
+      } finally {
+        await db.from('transactions').delete().eq('external_id', `edit-${ts}`)
+      }
     })
 
     it.each([

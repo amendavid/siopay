@@ -374,7 +374,7 @@ describe.skipIf(SKIP)('payment_status expired / failed — real DB', () => {
         result,
         sentryAlerts: vi.mocked(Sentry.captureException).mock.calls.length,
         dbStatus: (await readRow(txId)).payment_status,
-      }).toEqual({ result: null, sentryAlerts: 0, dbStatus: 'processing' })
+      }).toEqual({ result: { decision: 'verified_unchanged' }, sentryAlerts: 0, dbStatus: 'processing' })
     })
   })
 

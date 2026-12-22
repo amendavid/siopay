@@ -158,13 +158,13 @@ describe.skipIf(SKIP)('handleGatewayWebhook — real DB, simulated gateway', () 
 
     const result = await handleGatewayWebhook(gatewayCode, forgedApproved(a.externalId), deps)
 
-    expect(result?.newStatus).toBe('succeeded')
+    expect(result).toMatchObject({ decision: 'status_written', newStatus: 'succeeded', externalId: a.externalId, eventName: 'transaction.approved' })
     expect(await state(a)).toEqual({ payment_status: 'succeeded', session: 'reussie' })
   })
 
   it('unknown reference → nothing loaded, no outbound call', async () => {
     const result = await handleGatewayWebhook(gatewayCode, forgedApproved('123456789012'), deps)
-    expect({ result, loadCalls, statusCalls }).toEqual({ result: null, loadCalls: 0, statusCalls: [] })
+    expect({ decision: result.decision, loadCalls, statusCalls }).toEqual({ decision: 'ignored_unknown', loadCalls: 0, statusCalls: [] })
   })
 
   it('terminal attempt (already succeeded) → no credential decrypted, no outbound call', async () => {
@@ -173,23 +173,25 @@ describe.skipIf(SKIP)('handleGatewayWebhook — real DB, simulated gateway', () 
 
     const result = await handleGatewayWebhook(gatewayCode, forgedApproved(a.externalId), deps)
 
-    expect({ result, loadCalls, statusCalls }).toEqual({ result: null, loadCalls: 0, statusCalls: [] })
+    expect({ decision: result.decision, loadCalls, statusCalls }).toEqual({ decision: 'ignored_terminal', loadCalls: 0, statusCalls: [] })
   })
 
   it('reference known but under ANOTHER gateway code → treated as unknown, no outbound call', async () => {
     const a = await pendingAttempt()
     const result = await handleGatewayWebhook(otherGatewayCode, forgedApproved(a.externalId), deps)
-    expect({ result, loadCalls, statusCalls }).toEqual({ result: null, loadCalls: 0, statusCalls: [] })
+    expect({ decision: result.decision, loadCalls, statusCalls }).toEqual({ decision: 'ignored_unknown', loadCalls: 0, statusCalls: [] })
   })
 
   it('burst of webhooks on one reference → anti-rafale: a single outbound call', async () => {
     const a = await pendingAttempt()
-    for (let i = 0; i < 5; i++) await handleGatewayWebhook(gatewayCode, forgedApproved(a.externalId), deps)
+    const decisions: string[] = []
+    for (let i = 0; i < 5; i++) decisions.push((await handleGatewayWebhook(gatewayCode, forgedApproved(a.externalId), deps)).decision)
     expect(statusCalls).toEqual([a.externalId])
+    expect(decisions.slice(1)).toEqual(['throttled', 'throttled', 'throttled', 'throttled'])
   })
 
   it('non-transaction event → ignored before any DB read or outbound call', async () => {
     const result = await handleGatewayWebhook(gatewayCode, { name: 'customer.created', entity: { id: 1 } }, deps)
-    expect({ result, loadCalls, statusCalls }).toEqual({ result: null, loadCalls: 0, statusCalls: [] })
+    expect({ result, loadCalls, statusCalls }).toEqual({ result: { decision: 'ignored_unknown', externalId: null, eventName: null }, loadCalls: 0, statusCalls: [] })
   })
 })

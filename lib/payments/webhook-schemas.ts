@@ -12,6 +12,8 @@
 
 export interface ParsedWebhookRef {
   externalId: string
+  /** Event name, for the webhook_decision journal ONLY — never read to decide anything. */
+  eventName?: string
 }
 
 export interface WebhookSchema {

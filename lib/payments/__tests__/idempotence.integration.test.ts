@@ -246,13 +246,13 @@ describe.skipIf(SKIP)('upsertTransaction — concurrent integration (real DB)', 
     // --- Replay 3: poll (provider reports succeeded while we're still processing) ---
     // Gateway already resolved the payment; our DB is still in "processing".
     const r3 = await verifyAndFetchStatus(chaosExternalId, mockProvider, 5_000)
-    expect(r3).not.toBeNull()
+    expect(r3.decision).toBe('status_written')
     expect(r3!.newStatus).toBe(TransactionStatus.succeeded)
     expect(providerCalls).toBe(1)
 
     // --- Replay 4: poll again within 5 s → anti-rafale throttled ---
     const r4 = await verifyAndFetchStatus(chaosExternalId, mockProvider, 5_000)
-    expect(r4).toBeNull()
+    expect(r4.decision).toBe('throttled')
     expect(providerCalls).toBe(1) // no new outbound call
 
     // --- Replay 5: stale start_processing webhook → terminal, rejected ---
@@ -276,7 +276,7 @@ describe.skipIf(SKIP)('upsertTransaction — concurrent integration (real DB)', 
 
     // --- Replay 9: poll with interval=0 → terminal short-circuit ---
     const r9 = await verifyAndFetchStatus(chaosExternalId, mockProvider, 0)
-    expect(r9).toBeNull()
+    expect(r9.decision).toBe('ignored_terminal')
     expect(providerCalls).toBe(1) // terminal check prevented outbound call
 
     // --- Replay 10: final duplicate succeeded → terminal, rejected ---

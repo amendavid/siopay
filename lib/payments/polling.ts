@@ -3,7 +3,7 @@ import { createServerClient } from '@/lib/db/client'
 import type { PaymentGateway } from './gateway'
 import { loadGateway as loadRegisteredGateway } from './gateways'
 import { writeTransactionStatus } from './idempotence'
-import { TransactionStatus } from './types'
+import { SessionStatus, TransactionStatus } from './types'
 import { verifyAndFetchStatus } from './verify-transaction'
 
 /**
@@ -132,6 +132,13 @@ export async function pollAttempt(attempt: DueAttempt, deps: PollDeps = defaultD
   if (claimError) throw claimError
   if (!claimed || claimed.length === 0) return 'skipped'
 
+  // Defence in depth (decision of 21-22 Dec): an active attempt of a session
+  // already reussie is expired WITHOUT any GET — in case the expiry done when
+  // the session was paid failed. Never re-checked afterwards: only a late
+  // webhook can still resolve it.
+  const paidSession = await expireIfSessionPaid(db, attempt)
+  if (paidSession) return paidSession
+
   // Interval 0: the cadence is held by next_poll_at in the database, not by
   // the in-memory anti-rafale (not shared between instances).
   const provider = {
@@ -166,6 +173,23 @@ export async function pollAttempt(attempt: DueAttempt, deps: PollDeps = defaultD
   const planned = new Date(attempt.created_at).getTime() + POLL_SCHEDULE_MINUTES[checks] * MINUTE
   await updateSchedule(db, attempt.id, { poll_count: checks, next_poll_at: new Date(Math.max(planned, Date.now())).toISOString() })
   return 'rescheduled'
+}
+
+/** 'expired' / 'resolved' when the session is already reussie; null otherwise (normal check). */
+async function expireIfSessionPaid(db: ReturnType<typeof createServerClient>, attempt: DueAttempt): Promise<'expired' | 'resolved' | null> {
+  const { data, error } = await db
+    .from('transactions')
+    .select('payment_status, session_id, checkout_sessions!inner(status)')
+    .eq('id', attempt.id)
+    .single()
+  if (error) throw error
+  const status = data.payment_status as TransactionStatus
+  if (data.checkout_sessions.status !== SessionStatus.reussie || !ACTIVE.includes(status as (typeof ACTIVE)[number])) return null
+
+  const moved = await writeTransactionStatus(attempt.id, status, 'expire')
+  if (!moved) return 'resolved' // a concurrent writer resolved it first
+  console.warn(JSON.stringify({ event: 'sibling_expired_by_polling', sessionId: data.session_id, transactionId: attempt.id, externalId: attempt.external_id }))
+  return 'expired'
 }
 
 async function updateSchedule(

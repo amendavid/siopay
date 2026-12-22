@@ -52,6 +52,37 @@ export async function listSucceededAttempts(sessionId: string): Promise<{ id: st
   return data
 }
 
+const ACTIVE_STATUSES = ['pending', 'processing'] as const satisfies readonly TransactionStatus[]
+
+/**
+ * Decision of 21 Dec: once an attempt succeeded (session reussie), the OTHER
+ * active attempts of the session (pending / processing) are expired at once —
+ * no outbound call. One compare-and-swap UPDATE on the active statuses
+ * (.select + data.length, never count): an attempt that a concurrent writer
+ * already resolved is left alone. Polling never re-checks an expired attempt;
+ * only a late webhook can still resolve it (S3).
+ */
+export async function expireSiblingAttempts(
+  sessionId: string,
+  succeededTransactionId: string,
+): Promise<{ id: string; external_id: string }[]> {
+  // Both transitions are legal, checked by the state machine anyway.
+  for (const status of ACTIVE_STATUSES) {
+    const next = transitionTransaction(status, 'expire')
+    if (next instanceof Error) throw next
+  }
+  const db = createServerClient()
+  const { data, error } = await db
+    .from('transactions')
+    .update({ payment_status: 'expired' })
+    .eq('session_id', sessionId)
+    .neq('id', succeededTransactionId)
+    .in('payment_status', [...ACTIVE_STATUSES])
+    .select('id, external_id')
+  if (error) throw error
+  return data ?? []
+}
+
 /**
  * Validates that `event` is a legal transition from `expectedCurrentStatus`,
  * then performs a compare-and-swap write on payment_status.

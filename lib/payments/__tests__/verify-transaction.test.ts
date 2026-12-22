@@ -7,6 +7,7 @@ vi.mock('@/lib/payments/idempotence', () => ({
   findTransactionByExternalId: vi.fn(),
   writeTransactionStatus: vi.fn(),
   listSucceededAttempts: vi.fn(),
+  expireSiblingAttempts: vi.fn(async () => []),
 }))
 
 // Mock Sentry to avoid initialisation errors in test env.
@@ -21,7 +22,9 @@ import {
   findTransactionByExternalId,
   writeTransactionStatus,
   listSucceededAttempts,
+  expireSiblingAttempts,
 } from '@/lib/payments/idempotence'
+const mockExpireSiblings = vi.mocked(expireSiblingAttempts)
 const mockListSucceeded = vi.mocked(listSucceededAttempts)
 
 const mockFind = vi.mocked(findTransactionByExternalId)
@@ -52,26 +55,26 @@ beforeEach(() => {
 })
 
 describe('verifyAndFetchStatus — silent rejections (no outbound call)', () => {
-  it('returns null for an unknown reference', async () => {
+  it('unknown reference → decision ignored_unknown', async () => {
     mockFind.mockResolvedValue(null)
     const result = await verifyAndFetchStatus(uniq(), mockProvider, 0)
-    expect(result).toBeNull()
+    expect(result).toEqual({ decision: 'ignored_unknown' })
     expect(mockProvider.getTransactionStatus).not.toHaveBeenCalled()
   })
 
-  it('returns null when the transaction is already succeeded', async () => {
+  it('already succeeded → decision ignored_terminal', async () => {
     const ref = uniq()
     mockFind.mockResolvedValue(makeTx(TransactionStatus.succeeded, ref))
     const result = await verifyAndFetchStatus(ref, mockProvider, 0)
-    expect(result).toBeNull()
+    expect(result).toEqual({ decision: 'ignored_terminal' })
     expect(mockProvider.getTransactionStatus).not.toHaveBeenCalled()
   })
 
-  it('returns null when the transaction is already failed', async () => {
+  it('already failed → decision ignored_terminal', async () => {
     const ref = uniq()
     mockFind.mockResolvedValue(makeTx(TransactionStatus.failed, ref))
     const result = await verifyAndFetchStatus(ref, mockProvider, 0)
-    expect(result).toBeNull()
+    expect(result).toEqual({ decision: 'ignored_terminal' })
     expect(mockProvider.getTransactionStatus).not.toHaveBeenCalled()
   })
 })
@@ -113,11 +116,11 @@ describe('verifyAndFetchStatus — anti-rafale', () => {
 
     // First call — succeeds and stamps the Map.
     const first = await verifyAndFetchStatus(ref, mockProvider, 60_000)
-    expect(first).not.toBeNull()
+    expect(first.decision).toBe('status_written')
 
     // Second call within 60 s → throttled.
     const second = await verifyAndFetchStatus(ref, mockProvider, 60_000)
-    expect(second).toBeNull()
+    expect(second).toEqual({ decision: 'throttled' })
     expect(mockProvider.getTransactionStatus).toHaveBeenCalledTimes(1)
   })
 
@@ -178,7 +181,7 @@ describe('verifyAndFetchStatus — event derived from the current stored status'
     mockFind.mockResolvedValue(makeTx(TransactionStatus.expired, ref))
     mockProvider.getTransactionStatus.mockResolvedValue({ status: 'processing' })
 
-    expect(await verifyAndFetchStatus(ref, mockProvider, 0)).toBeNull()
+    expect(await verifyAndFetchStatus(ref, mockProvider, 0)).toEqual({ decision: 'verified_unchanged' })
     expect(mockWrite).not.toHaveBeenCalled()
   })
 
@@ -211,12 +214,12 @@ describe('verifyAndFetchStatus — event derived from the current stored status'
 })
 
 describe('verifyAndFetchStatus — redundant status is a no-op', () => {
-  it('processing + gateway processing → no write, no Sentry, returns null', async () => {
+  it('processing + gateway processing → no write, no Sentry, decision verified_unchanged', async () => {
     const ref = uniq()
     mockFind.mockResolvedValue(makeTx(TransactionStatus.processing, ref))
     mockProvider.getTransactionStatus.mockResolvedValue({ status: 'processing' })
 
-    expect(await verifyAndFetchStatus(ref, mockProvider, 0)).toBeNull()
+    expect(await verifyAndFetchStatus(ref, mockProvider, 0)).toEqual({ decision: 'verified_unchanged' })
     expect(mockWrite).not.toHaveBeenCalled()
     expect(Sentry.captureException).not.toHaveBeenCalled()
   })
@@ -317,5 +320,111 @@ describe('verifyAndFetchStatus — several successful attempts on one session', 
       extra: { sessionId: 'sess-1', transactionIds: ['tx-1'], externalIds: [ref] },
     })
     warn.mockRestore()
+  })
+})
+
+describe('verifyAndFetchStatus — decisions (webhook_decision journal, 21-22 Dec)', () => {
+  it('status written → decision status_written with the transaction and its new status', async () => {
+    const ref = uniq()
+    mockFind.mockResolvedValue(makeTx(TransactionStatus.processing, ref))
+    mockProvider.getTransactionStatus.mockResolvedValue({ status: 'failed', failureReason: 'unknown' })
+    mockWrite.mockResolvedValue(TransactionStatus.failed)
+    const result = await verifyAndFetchStatus(ref, mockProvider, 0)
+    expect(result).toMatchObject({ decision: 'status_written', newStatus: TransactionStatus.failed, transaction: { id: 'tx-1' } })
+  })
+
+  it('the gateway cannot produce a trustworthy status (null) → decision error, UnverifiableStatus', async () => {
+    const ref = uniq()
+    mockFind.mockResolvedValue(makeTx(TransactionStatus.processing, ref))
+    mockProvider.getTransactionStatus.mockResolvedValue(null)
+    expect(await verifyAndFetchStatus(ref, mockProvider, 0)).toEqual({ decision: 'error', errorName: 'UnverifiableStatus' })
+  })
+
+  it('illegal transition refused by the state machine → decision error, InvalidTransition (and Sentry)', async () => {
+    const ref = uniq()
+    mockFind.mockResolvedValue(makeTx(TransactionStatus.processing, ref))
+    mockProvider.getTransactionStatus.mockResolvedValue({ status: 'succeeded' })
+    mockWrite.mockRejectedValueOnce(new Error('Invalid transaction transition: processing → payment_succeeded'))
+    expect(await verifyAndFetchStatus(ref, mockProvider, 0)).toEqual({ decision: 'error', errorName: 'InvalidTransition' })
+    expect(Sentry.captureException).toHaveBeenCalled()
+  })
+})
+
+describe('sibling attempts of a paid session (decision of 21 Dec)', () => {
+  function succeed(ref: string) {
+    mockFind.mockResolvedValue(makeTx(TransactionStatus.processing, ref))
+    mockProvider.getTransactionStatus.mockResolvedValue({ status: 'succeeded' })
+    mockWrite.mockResolvedValue(TransactionStatus.succeeded)
+  }
+
+  it('first success → session reussie, then the other active attempts are expired (session id, the succeeded attempt excluded)', async () => {
+    const ref = uniq()
+    succeed(ref)
+    mockMarkSession.mockResolvedValueOnce({ status: 'reussie', alreadySucceeded: false })
+    mockExpireSiblings.mockResolvedValueOnce([{ id: 'tx-2', external_id: 'ref-sib' }])
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    await verifyAndFetchStatus(ref, mockProvider, 0)
+
+    expect(mockExpireSiblings).toHaveBeenCalledWith('sess-1', 'tx-1')
+    expect(mockMarkSession.mock.invocationCallOrder[0]).toBeLessThan(mockExpireSiblings.mock.invocationCallOrder[0])
+    expect(warn).toHaveBeenCalledWith(
+      JSON.stringify({ event: 'sibling_attempts_expired', sessionId: 'sess-1', succeededTransactionId: 'tx-1', transactionIds: ['tx-2'], externalIds: ['ref-sib'] }),
+    )
+    warn.mockRestore()
+  })
+
+  it('session ALREADY reussie (second success) → siblings expired too, double payment still reported', async () => {
+    const ref = uniq()
+    succeed(ref)
+    mockMarkSession.mockResolvedValueOnce({ status: 'reussie', alreadySucceeded: true })
+    mockListSucceeded.mockResolvedValueOnce([{ id: 'tx-0', external_id: 'ref-first' }, { id: 'tx-1', external_id: ref }])
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    await verifyAndFetchStatus(ref, mockProvider, 0)
+
+    expect(mockExpireSiblings).toHaveBeenCalledWith('sess-1', 'tx-1')
+    expect(Sentry.captureMessage).toHaveBeenCalledWith('Several successful attempts on one checkout session', expect.anything())
+    warn.mockRestore()
+  })
+
+  it('no sibling to expire → no sibling log', async () => {
+    const ref = uniq()
+    succeed(ref)
+    mockMarkSession.mockResolvedValueOnce({ status: 'reussie', alreadySucceeded: false })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    await verifyAndFetchStatus(ref, mockProvider, 0)
+    expect(warn).not.toHaveBeenCalled()
+    warn.mockRestore()
+  })
+
+  it('expiring the siblings fails → the success is NEVER undone; Sentry alert with ids only', async () => {
+    const ref = uniq()
+    succeed(ref)
+    mockMarkSession.mockResolvedValueOnce({ status: 'reussie', alreadySucceeded: false })
+    mockExpireSiblings.mockRejectedValueOnce(new Error('db down'))
+
+    const result = await verifyAndFetchStatus(ref, mockProvider, 0)
+
+    expect(result).toMatchObject({ decision: 'status_written', newStatus: TransactionStatus.succeeded })
+    expect(mockWrite).toHaveBeenCalledTimes(1)
+    expect(Sentry.captureException).toHaveBeenCalledWith(expect.any(Error), { extra: { sessionId: 'sess-1', succeededTransactionId: 'tx-1' } })
+  })
+
+  it('the session could not be marked reussie → siblings left alone (the decision follows the session)', async () => {
+    const ref = uniq()
+    succeed(ref)
+    mockMarkSession.mockRejectedValueOnce(new Error('db down'))
+    await verifyAndFetchStatus(ref, mockProvider, 0)
+    expect(mockExpireSiblings).not.toHaveBeenCalled()
+  })
+
+  it('a failed attempt never expires its siblings', async () => {
+    const ref = uniq()
+    mockFind.mockResolvedValue(makeTx(TransactionStatus.processing, ref))
+    mockProvider.getTransactionStatus.mockResolvedValue({ status: 'failed', failureReason: 'unknown' })
+    mockWrite.mockResolvedValue(TransactionStatus.failed)
+    await verifyAndFetchStatus(ref, mockProvider, 0)
+    expect(mockExpireSiblings).not.toHaveBeenCalled()
   })
 })
