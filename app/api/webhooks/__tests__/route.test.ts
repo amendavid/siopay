@@ -136,3 +136,38 @@ describe('webhook_decision — one line per webhook received, ids only (decision
     expect(decisionLines()[0]).toMatchObject({ gateway: 'invalid', decision: 'ignored_unknown' })
   })
 })
+
+describe('rate limiting (decision of 22 Dec): ALWAYS 200, never 429 — over the threshold, not processed', () => {
+  const sameIp = (body: string) =>
+    new Request('https://siopay.test/api/webhooks/fedapay', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': '10.9.9.9' },
+      body,
+    })
+
+  it(`up to ${600} webhooks per minute from one IP → all processed; beyond → 200, NO verification (no GET), one rate_limited line each, ONE Sentry alert (ids and counter only)`, async () => {
+    mockHandle.mockResolvedValue({ decision: 'verified_unchanged', externalId: '42', eventName: 'transaction.canceled' })
+
+    for (let i = 0; i < 600; i++) expect((await POST(sameIp(JSON.stringify(PAYLOAD)), ctx)).status).toBe(200)
+    expect(mockHandle).toHaveBeenCalledTimes(600)
+    info.mockClear()
+    warn.mockClear()
+
+    const over1 = await POST(sameIp(JSON.stringify(PAYLOAD)), ctx)
+    const over2 = await POST(sameIp(JSON.stringify(PAYLOAD)), ctx)
+
+    expect([over1.status, over2.status]).toEqual([200, 200])
+    expect(mockHandle).toHaveBeenCalledTimes(600)
+    expect(decisionLines()).toEqual([
+      { event: 'webhook_decision', gateway: 'fedapay', externalId: '42', eventName: 'transaction.canceled', decision: 'rate_limited' },
+      { event: 'webhook_decision', gateway: 'fedapay', externalId: '42', eventName: 'transaction.canceled', decision: 'rate_limited' },
+    ])
+    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1)
+    expect(Sentry.captureMessage).toHaveBeenCalledWith('Webhook rate limit exceeded: webhooks not processed, polling takes over', {
+      level: 'warning',
+      extra: { gateway: 'fedapay', externalId: '42', count: 601, max: 600, windowMs: 60_000 },
+    })
+    expect(JSON.stringify(vi.mocked(Sentry.captureMessage).mock.calls)).not.toContain('10.9.9.9')
+    expectNoPayloadInLogs()
+  })
+})

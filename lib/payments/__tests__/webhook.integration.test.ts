@@ -16,6 +16,7 @@ import { handleGatewayWebhook } from '../webhook'
 import { registerWebhookSchema } from '../webhook-schemas'
 import { fedapayWebhookSchema } from '../gateways/fedapay/webhook'
 import { upsertTransaction, writeTransactionStatus } from '../idempotence'
+import { pollAttempt } from '../polling'
 import type { NormalizedStatus, PaymentGateway } from '../gateway'
 import { FailureReason, TransactionStatus } from '../types'
 
@@ -193,5 +194,46 @@ describe.skipIf(SKIP)('handleGatewayWebhook — real DB, simulated gateway', () 
   it('non-transaction event → ignored before any DB read or outbound call', async () => {
     const result = await handleGatewayWebhook(gatewayCode, { name: 'customer.created', entity: { id: 1 } }, deps)
     expect({ result, loadCalls, statusCalls }).toEqual({ result: { decision: 'ignored_unknown', externalId: null, eventName: null }, loadCalls: 0, statusCalls: [] })
+  })
+
+  // --- Resilience to ANY event configuration (decision of 22 Dec): SioPay never
+  // depends on the events the vendor ticked; the event name is never read. ----
+  describe('whatever the events ticked by the vendor', () => {
+    const event = (name: string, id: string | number) => ({ name, object: 'transaction', entity: { id: Number(id), status: 'whatever' } })
+
+    it('transaction.created on a reference not yet in our base → ignored_unknown, zero outbound call', async () => {
+      const result = await handleGatewayWebhook(gatewayCode, event('transaction.created', '987654321098'), deps)
+      expect({ decision: result.decision, loadCalls, statusCalls }).toEqual({ decision: 'ignored_unknown', loadCalls: 0, statusCalls: [] })
+    })
+
+    it('transaction.updated (several) on an active attempt → ONE GET, the anti-rafale holds', async () => {
+      const a = await pendingAttempt()
+      const decisions: string[] = []
+      for (let i = 0; i < 3; i++) decisions.push((await handleGatewayWebhook(gatewayCode, event('transaction.updated', a.externalId), deps)).decision)
+      expect(statusCalls).toEqual([a.externalId])
+      expect(decisions).toEqual(['status_written', 'throttled', 'throttled'])
+    })
+
+    it('transaction.transferred after approved → ignored_terminal, zero outbound call', async () => {
+      const a = await pendingAttempt()
+      await writeTransactionStatus(a.id, TransactionStatus.pending, 'payment_succeeded')
+      const result = await handleGatewayWebhook(gatewayCode, event('transaction.transferred', a.externalId), deps)
+      expect({ decision: result.decision, loadCalls, statusCalls }).toEqual({ decision: 'ignored_terminal', loadCalls: 0, statusCalls: [] })
+    })
+
+    it('an attempt without ANY webhook (none configured) → resolved by the polling alone', async () => {
+      const a = await pendingAttempt()
+      await db.from('transactions').update({ next_poll_at: new Date(Date.now() - 1000).toISOString() }).eq('id', a.id)
+      const { data } = await db.from('transactions').select('poll_count, next_poll_at, created_at').eq('id', a.id).single()
+      reported = { status: 'succeeded', money: MONEY }
+
+      const outcome = await pollAttempt(
+        { id: a.id, external_id: a.externalId, poll_count: data.poll_count, next_poll_at: data.next_poll_at, created_at: data.created_at, credential: { id: credentialId, gateway: gatewayCode } },
+        deps,
+      )
+
+      expect(outcome).toBe('resolved')
+      expect(await state(a)).toEqual({ payment_status: 'succeeded', session: 'reussie' })
+    })
   })
 })
