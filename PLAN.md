@@ -252,9 +252,11 @@ lib/rate-limit.ts                               ← rate limiting basique (rempl
 - [ ] Un vrai paiement de 100 FCFA enregistré, session `reussie` et `closed_at` posé
 - [ ] Retry réel : échec volontaire (solde insuffisant) puis réussite dans la MÊME session, deux transactions pour une session
 - [ ] Polling minimal en place (actif après fusion)
-- [ ] Flag `is_test` fonctionnel, sessions de test exclues des stats
+- [ ] Flag `is_test` fonctionnel, sessions de test exclues des stats — *22 déc. : aucune statistique n'existe encore (inventaire dans `AGENTS.md`) ; la règle et la garantie (vue `live_transactions`, plan seulement) sont posées pour S12*
 - [ ] Échec réel provoqué, avec `failure_reason` normalisé
-- [ ] Aucune donnée sensible dans les logs (contrôle final dans Sentry)
+- [ ] Aucune donnée sensible dans les logs (contrôle final dans Sentry) — *22 déc. : audit du code fait et prouvé par un test de parcours complet ; écart majeur corrigé (collecte Sentry par défaut) ; reste le contrôle final dans Sentry et la purge des données reçues depuis le 21 déc. 16 h 17*
+- [ ] Anti-rafale sans perte de signal : un webhook freiné n'est jamais jeté, une seule revérification à la fin de la fenêtre (décision d'Amen du 22 déc.)
+- [ ] Cause d'échec normalisée (`failureReason`) dans toute réponse `new_attempt_required` d'une tentative `failed` (décision d'Amen du 22 déc.)
 - [ ] Rate limiting basique actif sur `/api/webhooks/*` et `/c/[slug]`
 - [ ] Tentatives sœurs d'une session payée passées en `expired` sans appel sortant, y compris quand la session était déjà `reussie` ; le polling expire sans GET une tentative active d'une session `reussie` (décisions d'Amen du 21-22 déc.)
 - [ ] Journal `webhook_decision` : une ligne par webhook reçu, ids seulement (décision d'Amen du 21-22 déc.)
@@ -625,6 +627,7 @@ components/analytics/
 - [ ] Répartition des causes d'échec (`failure_reason`)
 - [ ] Performance par offre et par lien de paiement
 - [ ] Filtre temporel fonctionnel (7j / 30j / 90j)
+- [ ] Sessions de test (`is_test`) exclues de toutes les statistiques, par une source unique (vue `live_transactions` ou équivalent, prévue le 22 déc.), prouvé par un test d'intégration
 
 ---
 
