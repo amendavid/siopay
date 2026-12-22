@@ -150,6 +150,19 @@ describe('PaymentStep — step 2 of the S4 test checkout', () => {
     expect(link.getAttribute('href')).toBe(`/test-checkout?session=${SESSION}&edit=1`)
   })
 
+  it('a failed attempt: the raw normalised cause is shown (test page, decision of 22 Dec)', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    answers.attempts = [{ status: 200, body: { awaitingConfirmation: true } }]
+    answers.reopen = [{ status: 409, body: { error: 'new_attempt_required', failureReason: 'insufficient_balance' } }]
+    render(<PaymentStep {...props} />)
+    fireEvent.click(screen.getByRole('button', { name: /MTN Mobile Money Bénin/ }))
+    await screen.findByText(/Confirmez le paiement sur votre téléphone/)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000)
+    })
+    await screen.findByText(/cause : insufficient_balance/)
+  })
+
   it('no direct method available → only the widget option is offered', () => {
     render(<PaymentStep {...props} directChoices={[]} />)
     expect(screen.queryByRole('button', { name: /MTN/ })).toBeNull()

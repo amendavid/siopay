@@ -319,7 +319,7 @@ describe.skipIf(SKIP)('reopenPayment / startNewAttempt / onWidgetClosed — real
       expect(fake.initiateCalls).toHaveLength(1)
       expect(await rows(sess)).toEqual([])
       expect(Sentry.captureException).toHaveBeenCalledWith(
-        expect.any(DuplicateMerchantReferenceError),
+        expect.objectContaining({ name: 'DuplicateMerchantReferenceError' }),
         expect.objectContaining({ extra: expect.objectContaining({ transactionId: fake.initiateCalls[0].transactionId }) }),
       )
     })
@@ -484,7 +484,8 @@ describe.skipIf(SKIP)('reopenPayment / startNewAttempt / onWidgetClosed — real
       await startNewAttempt(sess, randomUUID(), deps())
       fake.statusOf = () => failed(FailureReason.operator_timeout)
 
-      expect(await reopenPayment(sess, deps())).toEqual({ kind: 'new_attempt_required' })
+      // Decision of 22 Dec: the normalised cause travels with the answer.
+      expect(await reopenPayment(sess, deps())).toEqual({ kind: 'new_attempt_required', failureReason: 'operator_timeout' })
       expect(fake.initiateCalls).toHaveLength(1)
       expect((await rows(sess)).map((r) => r.payment_status)).toEqual(['failed'])
     })
@@ -494,13 +495,16 @@ describe.skipIf(SKIP)('reopenPayment / startNewAttempt / onWidgetClosed — real
       await startNewAttempt(sess, randomUUID(), deps())
       const [row] = await rows(sess)
       if (status === 'failed') {
-        await writeTransactionStatus(row.id, TransactionStatus.pending, 'payment_failed', { failureReason: FailureReason.unknown })
+        await writeTransactionStatus(row.id, TransactionStatus.pending, 'payment_failed', { failureReason: FailureReason.insufficient_balance })
       } else {
         await expireAttempt(row)
       }
       fake.statusCalls = []
 
-      expect(await reopenPayment(sess, deps())).toEqual({ kind: 'new_attempt_required' })
+      // A failed attempt carries its stored cause (decision of 22 Dec); an expired one has none.
+      expect(await reopenPayment(sess, deps())).toEqual(
+        status === 'failed' ? { kind: 'new_attempt_required', failureReason: 'insufficient_balance' } : { kind: 'new_attempt_required' },
+      )
       expect(fake.statusCalls).toHaveLength(0)
       expect(fake.initiateCalls).toHaveLength(1)
       expect(await rows(sess)).toHaveLength(1)

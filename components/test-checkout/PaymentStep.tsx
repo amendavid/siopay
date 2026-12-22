@@ -27,6 +27,13 @@ const ERRORS: Record<string, string> = {
 }
 const GENERIC_ERROR = 'Le paiement est momentanément indisponible. Réessayez.'
 
+/** Error message + the raw normalised cause, if any (test page only; per-cause messages come in S7). */
+function noticeFor(body: Record<string, unknown>): string {
+  const message = ERRORS[String(body.error)] ?? GENERIC_ERROR
+  const cause = typeof body.failureReason === 'string' && /^[a-z_]+$/.test(body.failureReason) ? body.failureReason : null
+  return cause ? `${message} (cause : ${cause})` : message
+}
+
 /** The gateway's own refusal, sent for TEST sessions only (decision of 21 Dec). */
 interface GatewayError {
   httpStatus: number
@@ -72,7 +79,7 @@ export function PaymentStep({ sessionId, title, price, directChoices, phone }: P
       setPhase('paid')
       setNotice(null)
     } else if (!res.ok && typeof body.error === 'string' && body.error !== 'payment_unavailable') {
-      setNotice(ERRORS[body.error] ?? GENERIC_ERROR)
+      setNotice(noticeFor(body))
       setPhase('choose')
     }
   }, [base])
@@ -114,7 +121,7 @@ export function PaymentStep({ sessionId, title, price, directChoices, phone }: P
         })
         return
       }
-      setNotice(ERRORS[String(body.error)] ?? GENERIC_ERROR)
+      setNotice(noticeFor(body))
       setGatewayError(gatewayErrorFrom(body))
     } catch {
       setNotice(GENERIC_ERROR)

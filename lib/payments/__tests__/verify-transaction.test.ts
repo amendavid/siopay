@@ -120,7 +120,8 @@ describe('verifyAndFetchStatus — anti-rafale', () => {
 
     // Second call within 60 s → throttled.
     const second = await verifyAndFetchStatus(ref, mockProvider, 60_000)
-    expect(second).toEqual({ decision: 'throttled' })
+    expect(second).toMatchObject({ decision: 'throttled' })
+    expect(second.decision === 'throttled' && second.retryInMs).toBeGreaterThan(0)
     expect(mockProvider.getTransactionStatus).toHaveBeenCalledTimes(1)
   })
 

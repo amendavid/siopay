@@ -121,6 +121,13 @@ describe.each(actions)('POST payment/$name — shared answers', ({ route, mock, 
     expect(await res.json()).toEqual({ error: 'new_attempt_required' })
   })
 
+  it('new attempt required after a FAILED attempt → the normalised cause only (decision of 22 Dec)', async () => {
+    mock.mockResolvedValue({ kind: 'new_attempt_required', failureReason: 'insufficient_balance' })
+    const res = await route(post(body), ctx())
+    expect(res.status).toBe(409)
+    expect(await res.json()).toEqual({ error: 'new_attempt_required', failureReason: 'insufficient_balance' })
+  })
+
   it('malformed session id → 400 without touching the payment logic', async () => {
     const res = await route(post(body), ctx('not-a-uuid'))
     expect(res.status).toBe(400)

@@ -322,7 +322,8 @@ describe('getTransactionStatus', () => {
   it('refunded status → null + Sentry exception', async () => {
     const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: mockFetchOk(fedapayResponse({ status: 'refunded' })) })
     expect(await gw.getTransactionStatus('123456')).toBeNull()
-    expect(Sentry.captureException).toHaveBeenCalledWith(expect.any(UnexpectedGatewayStatusError), expect.anything())
+    // Sentry receives safeError(err): same name and message, no own property.
+    expect(Sentry.captureException).toHaveBeenCalledWith(expect.objectContaining({ name: 'UnexpectedGatewayStatusError' }), expect.anything())
   })
 
   // Hand-built, anonymised fixture of an approved FedaPay transaction (shape
@@ -758,5 +759,16 @@ describe('FedaPay module — no environment access', () => {
   it.each(['index.ts', 'config.ts'])('%s contains no process.env reference', (file) => {
     const source = readFileSync(resolve(__dirname, '..', file), 'utf8')
     expect(source).not.toMatch(/process\.env/)
+  })
+})
+
+describe('refusal diagnostic — never the buyer data (audit of 22 Dec)', () => {
+  it('phone numbers and e-mails quoted by FedaPay are masked in the test-page diagnostic', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({ message: 'Numéro +2290166000000 refusé pour guard@example.test', errors: { phone_number: ['0166000000 invalide'] } }), { status: 422 }),
+    )
+    const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
+    const err = (await gw.captureDirect({ externalId: '1', paymentToken: 'tok_x', gatewayMethodCode: 'mtn_open' }).catch((e: Error) => e)) as FedaPayApiError
+    expect(err.refusal).toMatchObject({ message: 'Numéro [numéro] refusé pour [e-mail]', fields: [{ name: 'phone_number', messages: ['[numéro] invalide'] }] })
   })
 })

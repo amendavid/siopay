@@ -1,4 +1,5 @@
 import * as Sentry from '@sentry/nextjs'
+import { safeError } from '@/lib/observability/safe-error'
 import {
   CaptureRejectedError,
   InitiationRejectedError,
@@ -13,7 +14,10 @@ import type { GatewayRefusal } from './gateway'
 /** HTTP answer for a reopen / new-attempt result. */
 export function paymentResponse(result: PaymentResult): Response {
   if (result.kind === 'already_paid') return Response.json({ alreadyPaid: true })
-  if (result.kind === 'new_attempt_required') return Response.json({ error: 'new_attempt_required' }, { status: 409 })
+  // The normalised cause of a failed attempt goes with it (decision of 22 Dec) — never the gateway's text.
+  if (result.kind === 'new_attempt_required') {
+    return Response.json({ error: 'new_attempt_required', ...(result.failureReason ? { failureReason: result.failureReason } : {}) }, { status: 409 })
+  }
   // Direct capture: the buyer confirms on the phone; nothing else to send.
   if (result.kind === 'awaiting_confirmation') return Response.json({ awaitingConfirmation: true })
   // Exactly these three fields reach the browser: the widget is opened with
@@ -37,7 +41,7 @@ export function paymentErrorResponse(err: unknown): Response {
   // Creation clearly refused: nothing exists at the gateway, a new attempt
   // (new reference) can be offered at once. Already reported to Sentry.
   if (err instanceof InitiationRejectedError) return Response.json(withTestDiagnostic('initiation_rejected', err.testDiagnostic), { status: 422 })
-  Sentry.captureException(err)
+  Sentry.captureException(safeError(err))
   return Response.json({ error: 'payment_unavailable' }, { status: 500 })
 }
 

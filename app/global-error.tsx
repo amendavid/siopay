@@ -1,6 +1,7 @@
 "use client";
 
 import * as Sentry from "@sentry/nextjs";
+import { safeError } from '@/lib/observability/safe-error'
 import NextError from "next/error";
 import { useEffect } from "react";
 
@@ -10,7 +11,7 @@ export default function GlobalError({
   error: Error & { digest?: string };
 }) {
   useEffect(() => {
-    Sentry.captureException(error);
+    Sentry.captureException(safeError(error));
   }, [error]);
 
   return (

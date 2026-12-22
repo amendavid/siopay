@@ -1,4 +1,5 @@
 import * as Sentry from '@sentry/nextjs'
+import { maskPersonalData, safeError } from '@/lib/observability/safe-error'
 import { z } from 'zod'
 import { createServerClient } from '@/lib/db/client'
 import { decryptJson, fromBytea } from '@/lib/crypto/encrypt'
@@ -52,7 +53,8 @@ const MAX_FIELDS = 20
 function masked(text: string, secrets: readonly string[]): string {
   let out = text
   for (const secret of secrets) if (secret) out = out.split(secret).join(MASK)
-  return out.replace(KEY_PATTERN, MASK).slice(0, MAX_TEXT)
+  // The gateway's words may quote the buyer (phone, e-mail): masked too (22 Dec).
+  return maskPersonalData(out.replace(KEY_PATTERN, MASK)).slice(0, MAX_TEXT)
 }
 
 /** FedaPay error body → diagnostic. The body shape is not documented: only `message`, `error_code`/`code` and `errors` are read. */
@@ -308,7 +310,7 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
       try {
         status = mapFedaPayStatus(tx.status)
       } catch (err) {
-        Sentry.captureException(err, { extra: { transactionId: local.id, externalId } })
+        Sentry.captureException(safeError(err), { extra: { transactionId: local.id, externalId } })
         return null
       }
 

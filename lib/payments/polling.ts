@@ -1,4 +1,5 @@
 import * as Sentry from '@sentry/nextjs'
+import { safeError } from '@/lib/observability/safe-error'
 import { createServerClient } from '@/lib/db/client'
 import type { PaymentGateway } from './gateway'
 import { loadGateway as loadRegisteredGateway } from './gateways'
@@ -96,7 +97,7 @@ export async function pollDueAttempts(
         outcome = await pollAttempt(next, deps)
       } catch (err) {
         // One broken attempt must not stop the others; ids only.
-        Sentry.captureException(err, { extra: { transactionId: next.id, externalId: next.external_id } })
+        Sentry.captureException(safeError(err), { extra: { transactionId: next.id, externalId: next.external_id } })
         outcome = 'error'
       }
       if (outcome === 'error') summary.errors++

@@ -1,4 +1,5 @@
 import * as Sentry from '@sentry/nextjs'
+import { safeError } from '@/lib/observability/safe-error'
 import {
   expireSiblingAttempts,
   findTransactionByExternalId,
@@ -38,7 +39,9 @@ export type VerifyDecision = 'ignored_unknown' | 'ignored_terminal' | 'throttled
 
 export type VerifyOutcome =
   | { decision: 'status_written'; transaction: TransactionRow; newStatus: TransactionStatus; errorName?: undefined }
-  | { decision: Exclude<VerifyDecision, 'status_written' | 'error'>; transaction?: undefined; newStatus?: undefined; errorName?: undefined }
+  | { decision: Exclude<VerifyDecision, 'status_written' | 'error' | 'throttled'>; transaction?: undefined; newStatus?: undefined; errorName?: undefined }
+  /** retryInMs: time left before this reference's anti-rafale window closes (for the deferred re-check). */
+  | { decision: 'throttled'; retryInMs: number; transaction?: undefined; newStatus?: undefined; errorName?: undefined }
   | { decision: 'error'; errorName: string; transaction?: undefined; newStatus?: undefined }
 
 const UNCHANGED: VerifyOutcome = { decision: 'verified_unchanged' }
@@ -99,7 +102,7 @@ export async function verifyAndFetchStatus(
   //    Stamp *before* the DB read so even unknown-reference floods are throttled.
   const lastCheck = recentChecks.get(externalId)
   if (lastCheck !== undefined && Date.now() - lastCheck < minIntervalMs) {
-    return { decision: 'throttled' }
+    return { decision: 'throttled', retryInMs: minIntervalMs - (Date.now() - lastCheck) }
   }
   recentChecks.set(externalId, Date.now())
 
@@ -131,7 +134,7 @@ export async function applyGatewayStatus(tx: TransactionRow, gatewayResult: Gate
   try {
     await recordReportedMethod(tx, gatewayResult.reportedMethod)
   } catch (err) {
-    Sentry.captureException(err, { extra: { transactionId: tx.id, externalId: tx.external_id } })
+    Sentry.captureException(safeError(err), { extra: { transactionId: tx.id, externalId: tx.external_id } })
   }
 
   const writeOptions = gatewayResult.status === 'failed' ? { failureReason: gatewayResult.failureReason } : {}
@@ -146,7 +149,7 @@ export async function applyGatewayStatus(tx: TransactionRow, gatewayResult: Gate
     next = await writeTransactionStatus(tx.id, tx.payment_status as TransactionStatus, event, writeOptions)
   } catch (err) {
     // Illegal transition (e.g. processing → start_processing): log, silent 200.
-    Sentry.captureException(err, { extra: { externalId: tx.external_id, currentStatus: tx.payment_status } })
+    Sentry.captureException(safeError(err), { extra: { externalId: tx.external_id, currentStatus: tx.payment_status } })
     return { decision: 'error', errorName: 'InvalidTransition' }
   }
 
@@ -225,7 +228,7 @@ async function syncSession(result: VerifyResult): Promise<VerifyResult> {
     if (session.alreadySucceeded) await reportDoublePayment(result.transaction)
   } catch (err) {
     // The transaction is already succeeded — never undo it; alert instead.
-    Sentry.captureException(err, {
+    Sentry.captureException(safeError(err), {
       extra: { transactionId: result.transaction.id, sessionId: result.transaction.session_id },
     })
     return result
@@ -254,6 +257,6 @@ async function expireSiblings(tx: TransactionRow): Promise<void> {
       }),
     )
   } catch (err) {
-    Sentry.captureException(err, { extra: { sessionId: tx.session_id, succeededTransactionId: tx.id } })
+    Sentry.captureException(safeError(err), { extra: { sessionId: tx.session_id, succeededTransactionId: tx.id } })
   }
 }

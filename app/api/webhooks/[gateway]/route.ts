@@ -1,11 +1,11 @@
 import * as Sentry from '@sentry/nextjs'
+import { safeError } from '@/lib/observability/safe-error'
 import { handleGatewayWebhook, type WebhookOutcome } from '@/lib/payments/webhook'
-import { logEvent } from '@/lib/analytics/events'
 import { consumeRateLimit } from '@/lib/rate-limit'
 import { parseIncomingWebhook } from '@/lib/payments/webhook-schemas'
 // Registers every gateway's webhook schema (also used before any verification).
 import '@/lib/payments/gateways'
-import { TransactionStatus } from '@/lib/payments/types'
+import { emitPaymentEvent, logWebhookDecision as logDecision } from '@/lib/payments/webhook-journal'
 
 // Rate limit (decision of 22 Dec): 600 webhooks per minute per IP. In
 // production the webhooks of ALL vendors come from the same FedaPay IPs, so a
@@ -15,26 +15,6 @@ import { TransactionStatus } from '@/lib/payments/types'
 // anti-rafale stays the main protection.
 const RATE_LIMIT = { windowMs: 60_000, max: 600 }
 const GATEWAY_CODE = /^[a-z0-9_]{1,32}$/
-
-type Decision = Pick<WebhookOutcome, 'externalId' | 'eventName' | 'errorName'> & { decision: WebhookOutcome['decision'] | 'rate_limited' }
-
-/**
- * Decision of 21-22 Dec: ONE line per webhook received — gateway, gateway id,
- * event name, decision (and the error NAME only). Never the payload, never
- * personal data: the event name and the id are the only body fields copied.
- */
-function logDecision(gateway: string, d: Decision): void {
-  const line = JSON.stringify({
-    event: 'webhook_decision',
-    gateway: GATEWAY_CODE.test(gateway) ? gateway : 'invalid',
-    externalId: d.externalId,
-    eventName: d.eventName,
-    decision: d.decision,
-    ...(d.errorName ? { errorName: d.errorName } : {}),
-  })
-  if (d.decision === 'error') console.warn(line)
-  else console.info(line)
-}
 
 /**
  * Incoming gateway webhook — a "you may verify" signal, never a source of
@@ -80,37 +60,13 @@ export async function POST(
   try {
     result = await handleGatewayWebhook(gateway, rawBody)
   } catch (err) {
-    Sentry.captureException(err)
+    Sentry.captureException(safeError(err))
     logDecision(gateway, { decision: 'error', errorName: err instanceof Error ? err.name : 'UnknownError', externalId: null, eventName: null })
     return new Response(null, { status: 200 })
   }
   logDecision(gateway, result)
 
-  if (result.decision !== 'status_written') return new Response(null, { status: 200 })
-
-  // Emit the analytics event for a VERIFIED outcome only.
-  const { transaction, newStatus } = result
-  try {
-    if (newStatus === TransactionStatus.succeeded) {
-      await logEvent({
-        type: 'payment_succeeded',
-        space_id: transaction.space_id,
-        session_id: transaction.session_id,
-        transaction_id: transaction.id,
-      })
-    } else if (newStatus === TransactionStatus.failed) {
-      await logEvent({
-        type: 'payment_failed',
-        space_id: transaction.space_id,
-        session_id: transaction.session_id,
-        transaction_id: transaction.id,
-      })
-    }
-  } catch (err) {
-    Sentry.captureException(err)
-    // logEvent failure must never turn a 200 into a 5xx —
-    // the transaction is already updated.
-  }
-
+  // Analytics event for a VERIFIED outcome only (never turns the 200 into an error).
+  if (result.decision === 'status_written') await emitPaymentEvent(result)
   return new Response(null, { status: 200 })
 }

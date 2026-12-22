@@ -1,6 +1,7 @@
 'use server'
 
 import * as Sentry from '@sentry/nextjs'
+import { safeError } from '@/lib/observability/safe-error'
 import { redirect } from 'next/navigation'
 import type { IdentityFormState } from '@/components/test-checkout/IdentityForm'
 import {
@@ -43,7 +44,7 @@ export async function startTestSession(_state: IdentityFormState, formData: Form
     sessionId = await timed('step1_identity', () => startTestCheckoutSession(link, parsed.identity))
   } catch (err) {
     if (err instanceof TestCheckoutError) return { error: 'Lien de paiement ou pays inconnu.' }
-    Sentry.captureException(err)
+    Sentry.captureException(safeError(err))
     return { error: 'Impossible de démarrer la session de paiement.' }
   }
   redirect(`/test-checkout?session=${sessionId}`)
@@ -66,7 +67,7 @@ export async function updateTestContact(_state: IdentityFormState, formData: For
     await updateTestSessionContact(session, parsed.contact)
   } catch (err) {
     if (err instanceof TestCheckoutError) return { error: 'Session close ou pays inconnu : impossible de modifier les informations.' }
-    Sentry.captureException(err)
+    Sentry.captureException(safeError(err))
     return { error: 'Impossible de modifier les informations.' }
   }
   redirect(`/test-checkout?session=${session}`)

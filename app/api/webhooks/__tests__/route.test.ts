@@ -96,7 +96,8 @@ describe('webhook_decision — one line per webhook received, ids only (decision
   it.each([
     ['ignored_unknown', { decision: 'ignored_unknown', externalId: '42', eventName: 'transaction.canceled' }],
     ['ignored_terminal', { decision: 'ignored_terminal', externalId: '42', eventName: 'transaction.canceled' }],
-    ['throttled', { decision: 'throttled', externalId: '42', eventName: 'transaction.canceled' }],
+    ['throttled_deferred', { decision: 'throttled_deferred', externalId: '42', eventName: 'transaction.canceled' }],
+    ['throttled_coalesced', { decision: 'throttled_coalesced', externalId: '42', eventName: 'transaction.canceled' }],
     ['verified_unchanged', { decision: 'verified_unchanged', externalId: '42', eventName: 'transaction.canceled' }],
     ['status_written', { decision: 'status_written', externalId: '42', eventName: 'transaction.canceled', transaction: { ...tx, payment_status: 'failed' as const }, newStatus: 'failed' as const }],
   ] as const)('%s → exactly one line: gateway, gateway id, event name, decision', async (decision, outcome) => {

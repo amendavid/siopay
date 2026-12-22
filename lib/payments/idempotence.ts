@@ -14,6 +14,8 @@ export interface TransactionRow {
   currency: string
   /** Frozen at creation; reopen, polling and webhook read it, never the config. */
   capture_strategy?: string | null
+  /** Normalised cause of a failed attempt (FailureReason), null otherwise. */
+  failure_reason?: string | null
 }
 
 /**

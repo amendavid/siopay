@@ -1,4 +1,5 @@
 import * as Sentry from '@sentry/nextjs'
+import { safeError } from '@/lib/observability/safe-error'
 import { createServerClient } from '@/lib/db/client'
 import type { Json } from '@/lib/db/types'
 
@@ -45,7 +46,7 @@ export async function logEvent(input: LogEventInput): Promise<void> {
   })
 
   if (error) {
-    Sentry.captureException(error, { extra: { event_type: input.type } })
+    Sentry.captureException(safeError(error), { extra: { event_type: input.type } })
     throw error
   }
 }

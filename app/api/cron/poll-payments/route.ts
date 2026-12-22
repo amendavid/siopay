@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import * as Sentry from '@sentry/nextjs'
+import { safeError } from '@/lib/observability/safe-error'
 import { pollDueAttempts } from '@/lib/payments/polling'
 
 // Called every minute by pg_cron + pg_net (Supabase), Inngest in S10. The
@@ -44,7 +45,7 @@ export async function POST(request: Request) {
         : await pollDueAttempts()
     return Response.json(summary)
   } catch (err) {
-    Sentry.captureException(err)
+    Sentry.captureException(safeError(err))
     return Response.json({ error: 'polling_failed' }, { status: 500 })
   }
 }

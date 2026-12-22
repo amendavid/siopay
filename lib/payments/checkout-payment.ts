@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import * as Sentry from '@sentry/nextjs'
+import { safeError } from '@/lib/observability/safe-error'
 import { createServerClient } from '@/lib/db/client'
 import { classifyCaptureError } from './capture-outcome'
 import { resolveCaptureStrategy, type ResolvedCapture } from './capture-strategy'
@@ -7,7 +8,7 @@ import { normalizePhoneNumber, phoneForGateway, type CountryPhoneRules } from '@
 import { gatewayRefusalOf, type GatewayRefusal, type PaymentGateway } from './gateway'
 import { loadGateway as loadRegisteredGateway } from './gateways'
 import { upsertTransaction, type TransactionRow } from './idempotence'
-import { SessionStatus, TransactionStatus } from './types'
+import { FailureReason, SessionStatus, TransactionStatus } from './types'
 import { validateAmount } from './validation'
 import { applyGatewayStatus, verifyAndFetchStatus } from './verify-transaction'
 
@@ -100,7 +101,8 @@ export type PaymentResult =
   | WidgetResult
   | { kind: 'awaiting_confirmation' }
   | { kind: 'already_paid' }
-  | { kind: 'new_attempt_required' }
+  /** failureReason: the NORMALISED cause of a failed attempt (decision of 22 Dec), never the gateway's text. */
+  | { kind: 'new_attempt_required'; failureReason?: FailureReason }
 
 export interface CheckoutPaymentDeps {
   loadGateway: (credential: { id: string; gateway: string }) => Promise<PaymentGateway>
@@ -110,9 +112,17 @@ const defaultDeps: CheckoutPaymentDeps = { loadGateway: loadRegisteredGateway }
 
 const ALREADY_PAID: PaymentResult = { kind: 'already_paid' }
 const NEW_ATTEMPT_REQUIRED: PaymentResult = { kind: 'new_attempt_required' }
+const KNOWN_FAILURE_REASONS: ReadonlySet<string> = new Set(Object.values(FailureReason))
+
+/** "New attempt required", with the normalised cause when the attempt failed (decision of 22 Dec). */
+function newAttemptRequired(failureReason: string | null | undefined): PaymentResult {
+  return failureReason && KNOWN_FAILURE_REASONS.has(failureReason)
+    ? { kind: 'new_attempt_required', failureReason: failureReason as FailureReason }
+    : NEW_ATTEMPT_REQUIRED
+}
 const AWAITING_CONFIRMATION: PaymentResult = { kind: 'awaiting_confirmation' }
 
-const ATTEMPT_COLUMNS = 'id, session_id, space_id, external_id, gateway_credential_id, payment_status, amount, currency, capture_strategy'
+const ATTEMPT_COLUMNS = 'id, session_id, space_id, external_id, gateway_credential_id, payment_status, amount, currency, capture_strategy, failure_reason'
 const ATTEMPT_KEY_INDEX = 'transactions_session_attempt_key_unique'
 
 type Db = ReturnType<typeof createServerClient>
@@ -133,9 +143,8 @@ export async function reopenPayment(sessionId: string, deps: Partial<CheckoutPay
 
   // Terminal on our side: no outbound call (S3 rule).
   if (latest.payment_status === TransactionStatus.succeeded) return ALREADY_PAID
-  if (latest.payment_status === TransactionStatus.failed || latest.payment_status === TransactionStatus.expired) {
-    return NEW_ATTEMPT_REQUIRED
-  }
+  if (latest.payment_status === TransactionStatus.failed) return newAttemptRequired(latest.failure_reason)
+  if (latest.payment_status === TransactionStatus.expired) return NEW_ATTEMPT_REQUIRED
 
   // A closed widget leaves its attempt pending and payable: the gateway
   // decides whether this same transaction can still be shown.
@@ -146,7 +155,7 @@ export async function reopenPayment(sessionId: string, deps: Partial<CheckoutPay
 
   if (status.status === 'succeeded') return ALREADY_PAID
   if (status.status === 'processing') return stillPayable(gateway, latest)
-  return NEW_ATTEMPT_REQUIRED
+  return newAttemptRequired(status.failureReason)
 }
 
 // Same-instance double send of one click shares one run: without this, both
@@ -280,7 +289,7 @@ async function createAttempt(
   } catch (err) {
     // Includes a duplicate merchant_reference: surfaced, never retried with
     // the same reference, and no row is written.
-    Sentry.captureException(err, { extra: { transactionId, sessionId: session.id } })
+    Sentry.captureException(safeError(err), { extra: { transactionId, sessionId: session.id } })
     // A clear refusal (4xx, same rule as for the capture): nothing exists at
     // the gateway, the next attempt gets a new reference.
     if (classifyCaptureError(err) === 'rejected') {
@@ -316,7 +325,7 @@ async function createAttempt(
     }
     // Typically the session closed between the gateway call and the insert
     // (trigger 0018). Ids only: this is what a human needs to reconcile.
-    Sentry.captureException(err, { extra: { transactionId, externalId, sessionId: session.id } })
+    Sentry.captureException(safeError(err), { extra: { transactionId, externalId, sessionId: session.id } })
     throw new AttemptNotRecordedError(transactionId, externalId)
   }
 
@@ -339,14 +348,14 @@ async function createAttempt(
       const outcome = classifyCaptureError(err)
       const extra = { transactionId, externalId, sessionId: session.id, outcome }
       if (outcome === 'rejected') {
-        Sentry.captureException(err, { extra })
+        Sentry.captureException(safeError(err), { extra })
         reportGatewayRefusal('capture', err, { transactionId, externalId, sessionId: session.id })
         throw new CaptureRejectedError(transactionId, externalId, session.is_test ? gatewayRefusalOf(err) : null)
       }
       // Uncertain: the prompt may be on the phone. Telling the buyer to check
       // it (rather than offering a new attempt) avoids a second prompt and a
       // double payment; polling settles this attempt.
-      Sentry.captureException(err, { level: 'warning', extra })
+      Sentry.captureException(safeError(err), { level: 'warning', extra })
     }
     return AWAITING_CONFIRMATION
   }
@@ -411,9 +420,8 @@ function reportUnverifiablePreviousAttempt(row: TransactionRow, reason: 'unverif
 /** Answer for an attempt that already exists for this click (no GET: the click is the same). */
 async function resultFor(db: Db, row: TransactionRow, deps: CheckoutPaymentDeps): Promise<PaymentResult> {
   if (row.payment_status === TransactionStatus.succeeded) return ALREADY_PAID
-  if (row.payment_status === TransactionStatus.failed || row.payment_status === TransactionStatus.expired) {
-    return NEW_ATTEMPT_REQUIRED
-  }
+  if (row.payment_status === TransactionStatus.failed) return newAttemptRequired(row.failure_reason)
+  if (row.payment_status === TransactionStatus.expired) return NEW_ATTEMPT_REQUIRED
   if (row.capture_strategy === 'direct') return AWAITING_CONFIRMATION
   return widget(await gatewayFor(db, row, deps), row.external_id)
 }

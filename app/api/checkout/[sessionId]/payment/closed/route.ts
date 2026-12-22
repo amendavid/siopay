@@ -1,4 +1,5 @@
 import * as Sentry from '@sentry/nextjs'
+import { safeError } from '@/lib/observability/safe-error'
 import { z } from 'zod'
 import { onWidgetClosed } from '@/lib/payments/checkout-payment'
 import { checkRateLimit } from '@/lib/rate-limit'
@@ -22,7 +23,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ ses
     await onWidgetClosed(parsed.data)
     return new Response(null, { status: 204 })
   } catch (err) {
-    Sentry.captureException(err)
+    Sentry.captureException(safeError(err))
     return Response.json({ error: 'verification_failed' }, { status: 500 })
   }
 }

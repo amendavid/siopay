@@ -7,10 +7,11 @@
  * 20 Sept). Only the reference is extracted; the status always comes from the
  * vendor-authenticated GET. The gateway is simulated; the database is real.
  */
-import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
 import { createClient } from '@supabase/supabase-js'
 
 vi.mock('@sentry/nextjs', () => ({ captureException: vi.fn(), captureMessage: vi.fn() }))
+import * as Sentry from '@sentry/nextjs'
 
 import { handleGatewayWebhook } from '../webhook'
 import { registerWebhookSchema } from '../webhook-schemas'
@@ -36,6 +37,7 @@ describe.skipIf(SKIP)('handleGatewayWebhook — real DB, simulated gateway', () 
 
   let loadCalls: number
   let statusCalls: string[]
+  let statusCallTimes: number[] = []
   let reported: NormalizedStatus | null
   const fakeGateway: PaymentGateway = {
     name: 'fake',
@@ -48,11 +50,13 @@ describe.skipIf(SKIP)('handleGatewayWebhook — real DB, simulated gateway', () 
     },
     getTransactionStatus: async (externalId) => {
       statusCalls.push(externalId)
+      statusCallTimes.push(Date.now())
       return reported
     },
     normalizeFailureReason: () => FailureReason.unknown,
   }
-  const deps = { loadGateway: async () => { loadCalls++; return fakeGateway } }
+  // defer: deferred re-checks are not run in the tests that only look at the window itself.
+  const deps = { loadGateway: async () => { loadCalls++; return fakeGateway }, defer: () => {} }
 
   beforeAll(async () => {
     db = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!, {
@@ -109,6 +113,7 @@ describe.skipIf(SKIP)('handleGatewayWebhook — real DB, simulated gateway', () 
   beforeEach(() => {
     loadCalls = 0
     statusCalls = []
+    statusCallTimes = []
     reported = { status: 'processing', money: MONEY }
   })
 
@@ -188,7 +193,8 @@ describe.skipIf(SKIP)('handleGatewayWebhook — real DB, simulated gateway', () 
     const decisions: string[] = []
     for (let i = 0; i < 5; i++) decisions.push((await handleGatewayWebhook(gatewayCode, forgedApproved(a.externalId), deps)).decision)
     expect(statusCalls).toEqual([a.externalId])
-    expect(decisions.slice(1)).toEqual(['throttled', 'throttled', 'throttled', 'throttled'])
+    // Never dropped (decision of 22 Dec): one deferred re-check, the others coalesced.
+    expect(decisions.slice(1)).toEqual(['throttled_deferred', 'throttled_coalesced', 'throttled_coalesced', 'throttled_coalesced'])
   })
 
   it('non-transaction event → ignored before any DB read or outbound call', async () => {
@@ -211,7 +217,7 @@ describe.skipIf(SKIP)('handleGatewayWebhook — real DB, simulated gateway', () 
       const decisions: string[] = []
       for (let i = 0; i < 3; i++) decisions.push((await handleGatewayWebhook(gatewayCode, event('transaction.updated', a.externalId), deps)).decision)
       expect(statusCalls).toEqual([a.externalId])
-      expect(decisions).toEqual(['status_written', 'throttled', 'throttled'])
+      expect(decisions).toEqual(['status_written', 'throttled_deferred', 'throttled_coalesced'])
     })
 
     it('transaction.transferred after approved → ignored_terminal, zero outbound call', async () => {
@@ -234,6 +240,106 @@ describe.skipIf(SKIP)('handleGatewayWebhook — real DB, simulated gateway', () 
 
       expect(outcome).toBe('resolved')
       expect(await state(a)).toEqual({ payment_status: 'succeeded', session: 'reussie' })
+    })
+  })
+
+  // --- Anti-rafale WITHOUT signal loss (decision of 22 Dec, option A): a
+  // throttled webhook is never dropped — ONE re-check at the end of the window.
+  describe('throttled webhooks are deferred, never dropped', () => {
+    const WINDOW = 3_000 // ms: the real 5 s window, shortened — still longer than a webhook's DB round trips
+    let pending: Promise<void>[]
+    let lines: Record<string, unknown>[]
+    let spies: ReturnType<typeof vi.spyOn>[]
+    const deferDeps = () => ({
+      ...deps,
+      minIntervalMs: WINDOW,
+      defer: (task: () => Promise<void>, delayMs: number) => {
+        pending.push(new Promise<void>((r) => setTimeout(r, delayMs)).then(task))
+      },
+    })
+    const event = (name: string, id: string) => ({ name, object: 'transaction', entity: { id: Number(id) } })
+    const settle = async () => {
+      while (pending.length) await Promise.all(pending.splice(0))
+    }
+    const journal = () => lines.filter((l) => String(l.decision).startsWith('deferred_') || String(l.decision).startsWith('throttled'))
+
+    beforeEach(() => {
+      pending = []
+      lines = []
+      spies = (['info', 'warn'] as const).map((m) =>
+        vi.spyOn(console, m).mockImplementation((...args: unknown[]) => {
+          const line = args[0]
+          if (typeof line === 'string' && line.includes('"webhook_decision"')) lines.push(JSON.parse(line))
+        }),
+      )
+    })
+    afterEach(() => spies.forEach((s) => s.mockRestore()))
+
+    it('created then canceled ~3 s later (real sequence of 22 Dec) → the re-check writes failed WITH its cause', async () => {
+      const a = await pendingAttempt()
+      reported = { status: 'processing', money: MONEY }
+      expect((await handleGatewayWebhook(gatewayCode, event('transaction.created', a.externalId), deferDeps())).decision).toBe('status_written')
+
+      reported = { status: 'failed', money: MONEY, failureReason: FailureReason.insufficient_balance }
+      expect((await handleGatewayWebhook(gatewayCode, event('transaction.canceled', a.externalId), deferDeps())).decision).toBe('throttled_deferred')
+      await settle()
+
+      const { data } = await db.from('transactions').select('payment_status, failure_reason').eq('id', a.id).single()
+      expect(data).toEqual({ payment_status: 'failed', failure_reason: 'insufficient_balance' })
+      expect(journal()).toEqual([expect.objectContaining({ externalId: a.externalId, decision: 'deferred_status_written' })])
+    })
+
+    it('three webhooks in the window → ONE re-check only', async () => {
+      const a = await pendingAttempt()
+      const decisions: string[] = []
+      for (let i = 0; i < 4; i++) decisions.push((await handleGatewayWebhook(gatewayCode, event('transaction.updated', a.externalId), deferDeps())).decision)
+      await settle()
+      expect(decisions).toEqual(['status_written', 'throttled_deferred', 'throttled_coalesced', 'throttled_coalesced'])
+      expect(statusCalls).toEqual([a.externalId, a.externalId])
+    })
+
+    it('throttled webhook on an EXPIRED sibling, then approved → succeeded, double payment reported', async () => {
+      const winner = await pendingAttempt()
+      const { data: w } = await db.from('transactions').select('session_id').eq('id', winner.id).single()
+      const { row: sibling } = await upsertTransaction({ session_id: w.session_id, space_id: spaceId, external_id: String(900_000_000 + Math.floor(Math.random() * 99_999_999)), gateway_credential_id: credentialId, amount: 100, currency: 'XOF' })
+      reported = { status: 'succeeded', money: MONEY }
+      await handleGatewayWebhook(gatewayCode, event('transaction.approved', winner.externalId), deferDeps())
+      expect((await db.from('transactions').select('payment_status').eq('id', sibling.id).single()).data.payment_status).toBe('expired')
+
+      reported = { status: 'processing', money: MONEY }
+      await handleGatewayWebhook(gatewayCode, event('transaction.updated', sibling.external_id), deferDeps())
+      reported = { status: 'succeeded', money: MONEY }
+      vi.mocked(Sentry.captureMessage).mockClear()
+      expect((await handleGatewayWebhook(gatewayCode, event('transaction.approved', sibling.external_id), deferDeps())).decision).toBe('throttled_deferred')
+      await settle()
+
+      expect((await db.from('transactions').select('payment_status').eq('id', sibling.id).single()).data.payment_status).toBe('succeeded')
+      expect(vi.mocked(Sentry.captureMessage).mock.calls.map(([m]) => m)).toContain('Several successful attempts on one checkout session')
+    })
+
+    it('reference turned terminal before the re-check → deferred_ignored_terminal, no second GET', async () => {
+      const a = await pendingAttempt()
+      await handleGatewayWebhook(gatewayCode, event('transaction.updated', a.externalId), deferDeps())
+      expect((await handleGatewayWebhook(gatewayCode, event('transaction.approved', a.externalId), deferDeps())).decision).toBe('throttled_deferred')
+      await writeTransactionStatus(a.id, TransactionStatus.processing, 'payment_succeeded')
+      await settle()
+      expect(statusCalls).toEqual([a.externalId])
+      expect(journal()).toEqual([expect.objectContaining({ decision: 'deferred_ignored_terminal' })])
+    })
+
+    it('flood of forged webhooks on one reference → never more than one GET per window', async () => {
+      const a = await pendingAttempt()
+      for (let i = 0; i < 20; i++) await handleGatewayWebhook(gatewayCode, event('transaction.approved', a.externalId), deferDeps())
+      await settle()
+      // 20 webhooks over several windows: one GET per window at most, and the
+      // last signal is never dropped (a deferred re-check closes the flood).
+      expect(statusCalls.length).toBeGreaterThanOrEqual(2)
+      expect(statusCalls.length).toBeLessThan(20)
+      // The window is measured when the decision is taken, BEFORE the DB read
+      // that precedes the GET: GET times carry that read's latency jitter
+      // (tolerance 1 s), the decisions themselves are a full window apart.
+      for (let i = 1; i < statusCallTimes.length; i++) expect(statusCallTimes[i] - statusCallTimes[i - 1]).toBeGreaterThanOrEqual(WINDOW - 1_000)
+      expect(journal().filter((l) => String(l.decision).startsWith('deferred_')).length).toBeGreaterThanOrEqual(1)
     })
   })
 })
