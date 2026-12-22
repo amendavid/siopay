@@ -251,7 +251,7 @@ lib/rate-limit.ts                               ← rate limiting basique (rempl
 - [ ] Widget ouvert sur la transaction créée côté serveur (`transaction.id` seul, jamais `amount`), confirmé par GET authentifié
 - [ ] Un vrai paiement de 100 FCFA enregistré, session `reussie` et `closed_at` posé
 - [ ] Retry réel : échec volontaire (solde insuffisant) puis réussite dans la MÊME session, deux transactions pour une session
-- [ ] Polling minimal en place (actif après fusion)
+- [ ] Polling minimal en place (actif après fusion) — *22 déc. : prouvé de bout en bout sur la branche de préversion (pg_cron → préversion Vercel, 7 vérifications puis `expired` à +30 min, 115075463), cron arrêté ; reste l'activation en production après fusion*
 - [ ] Flag `is_test` fonctionnel, sessions de test exclues des stats — *22 déc. : aucune statistique n'existe encore (inventaire dans `AGENTS.md`) ; la règle et la garantie (vue `live_transactions`, plan seulement) sont posées pour S12*
 - [ ] Échec réel provoqué, avec `failure_reason` normalisé
 - [ ] Aucune donnée sensible dans les logs (contrôle final dans Sentry) — *22 déc. : audit du code fait et prouvé par un test de parcours complet ; écart majeur corrigé (collecte Sentry par défaut) ; reste le contrôle final dans Sentry et la purge des données reçues depuis le 21 déc. 16 h 17*
@@ -266,10 +266,17 @@ lib/rate-limit.ts                               ← rate limiting basique (rempl
 **Avant fusion de la PR n° 2** (même liste que dans `AGENTS.md`, tenue à jour aux deux endroits) :
 - [ ] `supabase/config.toml` construit depuis les réglages de **production** (lecture autorisée par Amen), liste des écarts aux valeurs par défaut relue ligne à ligne.
 - [ ] Alignement de version PostgREST entre la production (14.17) et les branches (17.2) — `lib/db/types.ts` a été généré depuis la branche.
-- [ ] pg_cron + Vault : secrets nommés `siopay_cron_secret` et `siopay_app_url`, puis `cron.schedule` du polling (`POST /api/cron/poll-payments`), jamais avant la fusion.
+- [x] Preuve du polling sur la branche de préversion (étape 0, décision d'Amen du 22 déc.) : faite le 22 déc. — voir « Polling autonome (S4) ».
+- [ ] **Ordre imposé** : migrations 0038 et 0039 appliquées en **production AVANT la fusion** (aperçu `db push --dry-run` puis application, autorisation nommée) — le code fusionné lit les colonnes de 0038 et Vercel le déploie dès la fusion, alors que « Deploy to production » est OFF.
+- [ ] Vérifier en lecture sur la production que les requêtes à filtre imbriqué (`resolveCaptureStrategies`) passent sous PostgREST 14.17.
+- [ ] Variables Vercel **Production** : `CRON_SECRET` (même valeur que le secret Vault `siopay_cron_secret` de production) et `ENCRYPTION_KEY` présentes ; `ENABLE_TEST_CHECKOUT` **absente**.
+- [ ] pg_cron + Vault en production : secrets nommés `siopay_cron_secret` et `siopay_app_url` (`https://app.siopay.io`, sans en-tête de contournement : domaine personnalisé non protégé), puis `cron.schedule` du polling (`POST /api/cron/poll-payments`) **juste après** la fusion, une fois le déploiement de production prêt ; preuve par `cron.job_run_details` et `net._http_response`.
 - [ ] Moniteur Sentry Crons `poll-payments` : désactivé (Disable) le 21 déc. — à **réactiver À LA MAIN** à la fusion.
+- [ ] `tracesSampleRate` : à décider avant d'activer le cron de production — à 1, le seul cron produit 1 440 traces/jour (~43 000/mois), au-delà du quota de traces probable du forfait gratuit Sentry (à lire dans Sentry). `PLAN.md` prévoit 0,1 en S17.
+- [ ] Webhook FedaPay de production `https://app.siopay.io/api/webhooks/fedapay` ajouté (sans contournement), en plus de l'existant ; webhook #12790 de la préversion supprimé à la clôture de la branche, secret de contournement Vercel régénéré (FedaPay le détient dans un en-tête de ce webhook).
 - [ ] Intégration Supabase ↔ GitHub : « Deploy to production » reste **OFF**.
 - [ ] Variables Supabase dans Vercel en « All Environments » : à repasser en **Production seule**.
+- [ ] Purge dans Sentry des données personnelles reçues entre le 21 déc. 16 h 17 et le correctif de collecte (Amen).
 - [ ] Migration vers les clés Supabase **publishable / secret** (à la place de `anon` / `service_role`) avant début 2027.
 
 ---
