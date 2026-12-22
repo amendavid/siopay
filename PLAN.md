@@ -258,6 +258,8 @@ lib/rate-limit.ts                               ← rate limiting basique (rempl
 - [ ] Rate limiting basique actif sur `/api/webhooks/*` et `/c/[slug]`
 - [ ] Tentatives sœurs d'une session payée passées en `expired` sans appel sortant, y compris quand la session était déjà `reussie` ; le polling expire sans GET une tentative active d'une session `reussie` (décisions d'Amen du 21-22 déc.)
 - [ ] Journal `webhook_decision` : une ligne par webhook reçu, ids seulement (décision d'Amen du 21-22 déc.)
+- [ ] Route webhook : toujours 200, jamais 429 ; au-delà de 600 webhooks/min par IP, non traité (aucun GET), ligne `rate_limited`, une alerte Sentry par fenêtre, le polling prend le relais (décision d'Amen du 22 déc.)
+- [ ] SioPay correct quels que soient les événements cochés par le vendeur (tous, certains, aucun, aucun webhook) ; `approved` / `declined` / `canceled` sont une recommandation, jamais une condition (décision d'Amen du 22 déc.) — limite connue et acceptée : une sœur `expired` n'est suivie que par le webhook
 
 **Avant fusion de la PR n° 2** (même liste que dans `AGENTS.md`, tenue à jour aux deux endroits) :
 - [ ] `supabase/config.toml` construit depuis les réglages de **production** (lecture autorisée par Amen), liste des écarts aux valeurs par défaut relue ligne à ligne.
@@ -830,7 +832,7 @@ next.config.ts                  ← headers de sécurité
 - [ ] RLS étanche confirmée cross-account
 - [ ] Secrets uniquement en variables d'environnement
 - [ ] Headers de sécurité HTTP configurés (HSTS, CSP, X-Frame-Options)
-- [ ] Rate limiting Upstash actif sur tous les endpoints publics (remplace le compteur en mémoire de S4)
+- [ ] Rate limiting Upstash actif sur tous les endpoints publics (remplace le compteur en mémoire de S4) — la route webhook garde la règle du 22 déc. : toujours 200, jamais 429, webhook non traité au-delà du seuil
 - [ ] Tests de charge validés (pas de dégradation sous 50 req/s)
 - [ ] Erreurs Sentry critiques traitées, `tracesSampleRate` à 0.1
 

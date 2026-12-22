@@ -250,7 +250,7 @@ Cette procédure est une proposition technique, pas encore exécutée ni testée
 Règles applicables à chaque contribution :
 
 1. **Aucune donnée sensible dans les logs** — pas de clé API, token, numéro de téléphone, ni contenu de webhook en clair
-2. **Webhook entrant = simple signal « tu peux vérifier »** — seul l'`external_id` est extrait du payload, aucun statut n'y est jamais lu ; le statut vient toujours du GET authentifié avec les clés du vendeur. Garde-fous S3 : référence inconnue ou terminale → aucun appel sortant, anti-rafale par tentative, rate limiting de l'endpoint. Pas de vérification de signature (abandonnée le 20 sept, PRD « Fiabilité du noyau de paiement »)
+2. **Webhook entrant = simple signal « tu peux vérifier »** — seul l'`external_id` est extrait du payload, aucun statut n'y est jamais lu ; le statut vient toujours du GET authentifié avec les clés du vendeur. Garde-fous S3 : référence inconnue ou terminale → aucun appel sortant, anti-rafale par tentative, **rate limiting sans jamais répondre 429** (décision d'Amen du 22 déc.) : au-delà de 600 webhooks/min par IP, le webhook n'est **pas traité** (aucune lecture en base, aucun GET), la route répond quand même **200**, écrit une ligne `webhook_decision` `rate_limited` et envoie **une** alerte Sentry par fenêtre (passerelle, id passerelle, compteur) ; le polling prend le relais. Raison : en production, les webhooks de **tous** les vendeurs arrivent depuis les mêmes IP de FedaPay — un plafond par IP est un plafond global — et un 429 déclencherait jusqu'à 9 renvois FedaPay. L'anti-rafale par transaction reste la protection principale. Pas de vérification de signature (abandonnée le 20 sept, PRD « Fiabilité du noyau de paiement »)
 3. **Idempotence sur le noyau de paiement** — un même webhook reçu plusieurs fois ne crée qu'une seule transaction
 4. **Isolation des données vendeurs** — RLS en BDD, vérification d'ownership dans chaque server action qui touche une ressource
 5. **Validation à l'entrée** — parser et valider tout ce qui vient de l'extérieur (formulaires, webhooks, params URL) ; faire confiance au code interne
@@ -346,21 +346,23 @@ Le webhook n'est qu'un signal qui peut ne jamais arriver : chaque tentative acti
 
 ### Webhook FedaPay : format
 
-- **Journal de décision** (décision d'Amen du 21-22 déc.) : **une ligne `webhook_decision` par webhook reçu** — passerelle, id passerelle (`externalId`), nom d'événement (copié, assaini, jamais lu pour décider), décision : `ignored_unknown` / `ignored_terminal` / `throttled` / `verified_unchanged` / `status_written` / `error` (avec le **nom** de l'erreur seulement, ex. `UnverifiableStatus`, `InvalidTransition`, `TypeError`). Jamais de payload ni de donnée personnelle. `verifyAndFetchStatus` et `handleGatewayWebhook` renvoient une issue explicite (`decision`), jamais `null`.
+- **Journal de décision** (décision d'Amen du 21-22 déc.) : **une ligne `webhook_decision` par webhook reçu** — passerelle, id passerelle (`externalId`), nom d'événement (copié, assaini, jamais lu pour décider), décision : `ignored_unknown` / `ignored_terminal` / `throttled` (anti-rafale) / `rate_limited` (seuil de la route, décision du 22 déc.) / `verified_unchanged` / `status_written` / `error` (avec le **nom** de l'erreur seulement, ex. `UnverifiableStatus`, `InvalidTransition`, `TypeError`). Jamais de payload ni de donnée personnelle. `verifyAndFetchStatus` et `handleGatewayWebhook` renvoient une issue explicite (`decision`), jamais `null`.
 - **Webhooks tardifs** (décision d'Amen du 21-22 déc.) : ils continuent de mettre à jour les tentatives, même celles d'une session payée — `expired` → `succeeded` / `failed` après GET authentifié (prouvé en réel le 21 déc. sur 115052249) ; `succeeded` = double paiement, enregistré et signalé (règle 8).
-- **Réponse toujours 200**, y compris aux événements non suivis, pour que FedaPay ne considère jamais le point de terminaison comme en panne (FedaPay attend un 2xx et réessaie jusqu'à 9 fois sinon — doc webhooks). Seule exception existante : HTTP 429 du rate limiting (voir « Questions ouvertes »).
-- **Événements suivis** (décision d'Amen du 21-22 déc.) : choisis d'avance **dans la configuration du webhook côté FedaPay**, jamais dans notre code (le nom d'événement n'est jamais lu pour décider). Liste exhaustive des événements `transaction.*` de la [doc FedaPay « Webhooks and Events »](https://docs.fedapay.com/en/integration-api/webhooks) : `transaction.created`, `transaction.approved`, `transaction.declined`, `transaction.canceled`, `transaction.transferred`, `transaction.updated`.
+- **Réponse toujours 200**, sans exception — événements non suivis, corps illisible, erreur, et **rate limiting compris** (décision d'Amen du 22 déc., voir « Sécurité », règle 2) — pour que FedaPay ne considère jamais le point de terminaison comme en panne (FedaPay attend un 2xx et réessaie jusqu'à 9 fois sinon — doc webhooks). Seuil : 600/min par IP, compteur en mémoire par instance (`consumeRateLimit`, `lib/rate-limit.ts`), à porter tel quel sur Upstash en S17.
+- **SioPay ne dépend jamais des événements cochés par le vendeur** (décision d'Amen du 22 déc.) : on ne peut pas garantir ce qu'il cochera ; l'architecture reste correcte **quels que soient les événements cochés — tous, certains, aucun, ou aucun webhook configuré** (le polling suffit seul). Le nom d'événement n'est jamais lu pour décider. Liste exhaustive des événements `transaction.*` de la [doc FedaPay « Webhooks and Events »](https://docs.fedapay.com/en/integration-api/webhooks) : `transaction.created`, `transaction.approved`, `transaction.declined`, `transaction.canceled`, `transaction.transferred`, `transaction.updated`. Ce qui se passe chez nous pour chacun (prouvé par les tests de résilience, `webhook.integration.test.ts`) :
 
-  | Événement | À cocher | Pourquoi |
+  | Événement | Recommandé | Ce que fait SioPay à sa réception |
   |---|---|---|
-  | `transaction.approved` | **Oui** | paiement validé (statut final) |
-  | `transaction.declined` | **Oui** | paiement refusé (statut final) |
-  | `transaction.canceled` | **Oui** | annulé avant finalisation (statut final ; solde insuffisant et annulation sur le téléphone arrivent par lui) |
-  | `transaction.transferred` | Non | arrive après `approved` (fonds reversés) : la tentative est déjà terminale chez nous, ce serait un appel inutile |
-  | `transaction.created` | Non | aucune information de statut ; la ligne existe déjà chez nous |
-  | `transaction.updated` | Non | déclenché à chaque mise à jour : un GET par modification, sans valeur ajoutée — le polling couvre les tentatives restées en attente |
+  | `transaction.approved` | **Oui** | GET authentifié → statut final écrit (`status_written`) |
+  | `transaction.declined` | **Oui** | GET authentifié → statut final écrit |
+  | `transaction.canceled` | **Oui** | GET authentifié → statut final écrit (solde insuffisant, annulation sur le téléphone) |
+  | `transaction.transferred` | Non | tentative déjà `succeeded` chez nous → `ignored_terminal`, aucun appel sortant |
+  | `transaction.created` | Non | référence souvent pas encore en base → `ignored_unknown`, aucun appel sortant ; sinon un GET qui ne change rien |
+  | `transaction.updated` | Non | un GET par tentative active, borné par l'anti-rafale (5 s) — appels en plus, jamais d'erreur |
+  | aucun webhook | — | le polling seul résout la tentative (`pollAttempt`) |
 
-  **Instruction de configuration pour les vendeurs** : « Dans votre tableau de bord FedaPay (mode Live), créez un webhook avec l'URL fournie par SioPay et, au lieu de recevoir tous les événements, cochez uniquement : `transaction.approved`, `transaction.declined`, `transaction.canceled`. N'ajoutez ce webhook qu'en plus de vos webhooks existants, sans les modifier. »
+  **Recommandation aux vendeurs** (jamais une condition de fonctionnement) : « Dans votre tableau de bord FedaPay (mode Live), créez un webhook avec l'URL fournie par SioPay. Nous vous recommandons de cocher `transaction.approved`, `transaction.declined` et `transaction.canceled` pour limiter les appels inutiles ; SioPay fonctionne aussi avec tous les événements, ou sans webhook. Ajoutez ce webhook en plus de vos webhooks existants, sans les modifier. »
+- **Limite connue, acceptée en l'état** (22 déc.) : une tentative sœur passée en `expired` (décision du 21 déc.) n'est plus suivie **que par le webhook** (le polling ne revérifie jamais une tentative `expired`). Si le vendeur n'a pas coché `transaction.approved` (ou n'a aucun webhook) et que l'acheteur valide tard l'ancienne demande sur son téléphone, ce paiement — un double paiement — **n'est pas détecté**. Cas rare.
 - **Format prouvé par de vrais paiements** (21 déc. : 115051345, 115051946, 115052500) : `{ name, object: "transaction", entity: { id, reference, status, last_error_code, mode, metadata… } }`, `name` = `transaction.<événement>` (ex. `transaction.canceled`). **L'id à extraire est bien `entity.id`.** Seul l'id est extrait (`lib/payments/gateways/fedapay/webhook.ts`) ; statut, code d'erreur et `metadata` ne sont jamais lus — `metadata.paid_customer` contient des données personnelles, à ignorer. Un corps d'une autre forme est ignoré (200), le polling prend le relais.
 
 ### Stratégie de capture (décisions d'Amen du 9 déc. 2026)
@@ -463,8 +465,6 @@ Même liste que dans `PLAN.md` (S4), tenue à jour aux deux endroits.
 - [ ] Migration vers les clés Supabase **publishable / secret** (à la place de `anon` / `service_role`) avant début 2027.
 
 ## Questions ouvertes
-
-- **Rate limiting du webhook et « toujours 200 »** : la route répond HTTP 429 au-delà de 60 appels/min par IP (garde-fou S3), alors que la décision du 21-22 déc. veut une réponse toujours 200 ; FedaPay considère un 429 comme un échec et réessaie (jusqu'à 9 fois). À trancher par Amen (par exemple : limiter sans répondre 429). Non modifié.
 
 - **Framework de test** : aucun runner configuré. Avant de travailler sur le noyau de paiement, choisir et installer (Vitest recommandé pour la compatibilité avec l'écosystème Next.js / Vite).
 - **`tracesSampleRate: 1`** dans les configs Sentry : 100 % en production est coûteux — à ajuster avant le lancement.
