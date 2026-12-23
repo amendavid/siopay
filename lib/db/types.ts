@@ -10,7 +10,7 @@ export type Database = {
   // Allows to automatically instantiate createClient with right options
   // instead of createClient<Database, { PostgrestVersion: 'XX' }>(URL, KEY)
   __InternalSupabase: {
-    PostgrestVersion: "14.5"
+    PostgrestVersion: "17.2"
   }
   public: {
     Tables: {
@@ -24,6 +24,7 @@ export type Database = {
           started_at: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           account_id: string
           created_at?: string
@@ -68,6 +69,7 @@ export type Database = {
           updated_at: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           currency_zone: string
@@ -110,12 +112,13 @@ export type Database = {
           expires_at: string
           id: string
           is_test: boolean
-          metadata: Json
+          metadata: NonNullable<Json>
           payment_link_id: string
           space_id: string
           status: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           closed_at?: string | null
           created_at?: string
@@ -124,7 +127,7 @@ export type Database = {
           expires_at: string
           id?: string
           is_test?: boolean
-          metadata?: Json
+          metadata?: NonNullable<Json>
           payment_link_id: string
           space_id: string
           status?: string
@@ -138,7 +141,7 @@ export type Database = {
           expires_at?: string
           id?: string
           is_test?: boolean
-          metadata?: Json
+          metadata?: NonNullable<Json>
           payment_link_id?: string
           space_id?: string
           status?: string
@@ -174,13 +177,22 @@ export type Database = {
           created_at: string
           currency_code: string
           name: string
+          phone_dial_code: string | null
+          phone_legacy_number_length: number | null
+          phone_legacy_prefix: string | null
+          phone_number_length: number | null
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           code: string
           created_at?: string
           currency_code: string
           name: string
+          phone_dial_code?: string | null
+          phone_legacy_number_length?: number | null
+          phone_legacy_prefix?: string | null
+          phone_number_length?: number | null
           updated_at?: string
         }
         Update: {
@@ -188,6 +200,10 @@ export type Database = {
           created_at?: string
           currency_code?: string
           name?: string
+          phone_dial_code?: string | null
+          phone_legacy_number_length?: number | null
+          phone_legacy_prefix?: string | null
+          phone_number_length?: number | null
           updated_at?: string
         }
         Relationships: [
@@ -207,6 +223,7 @@ export type Database = {
           name: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           code: string
           created_at?: string
@@ -230,6 +247,7 @@ export type Database = {
           space_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           email: string
@@ -271,6 +289,7 @@ export type Database = {
           updated_at: string
           visit_date: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           dimension_type: string
@@ -338,13 +357,14 @@ export type Database = {
           id: string
           integration_id: string | null
           last_error: string | null
-          payload: Json
+          payload: NonNullable<Json>
           provider: string
           session_id: string
           space_id: string
           status: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           attempts?: number
           created_at?: string
@@ -352,7 +372,7 @@ export type Database = {
           id?: string
           integration_id?: string | null
           last_error?: string | null
-          payload?: Json
+          payload?: NonNullable<Json>
           provider: string
           session_id: string
           space_id: string
@@ -366,7 +386,7 @@ export type Database = {
           id?: string
           integration_id?: string | null
           last_error?: string | null
-          payload?: Json
+          payload?: NonNullable<Json>
           provider?: string
           session_id?: string
           space_id?: string
@@ -402,17 +422,18 @@ export type Database = {
           created_at: string
           customer_id: string | null
           id: string
-          payload: Json
+          payload: NonNullable<Json>
           session_id: string | null
           space_id: string
           transaction_id: string | null
           type: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           customer_id?: string | null
           id?: string
-          payload?: Json
+          payload?: NonNullable<Json>
           session_id?: string | null
           space_id: string
           transaction_id?: string | null
@@ -422,7 +443,7 @@ export type Database = {
           created_at?: string
           customer_id?: string | null
           id?: string
-          payload?: Json
+          payload?: NonNullable<Json>
           session_id?: string | null
           space_id?: string
           transaction_id?: string | null
@@ -472,6 +493,7 @@ export type Database = {
           status_updated_at: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           credentials_encrypted: string
@@ -520,18 +542,203 @@ export type Database = {
           },
         ]
       }
+      gateway_method_policies: {
+        Row: {
+          allow_vendor_preference: boolean
+          change_reason: string | null
+          changed_by: string | null
+          created_at: string
+          gateway_code: string
+          id: string
+          is_enabled: boolean
+          payment_method_id: string
+          strategy: string
+          updated_at: string
+        }
+        ComputedFields: never
+        Insert: {
+          allow_vendor_preference?: boolean
+          change_reason?: string | null
+          changed_by?: string | null
+          created_at?: string
+          gateway_code: string
+          id?: string
+          is_enabled?: boolean
+          payment_method_id: string
+          strategy: string
+          updated_at?: string
+        }
+        Update: {
+          allow_vendor_preference?: boolean
+          change_reason?: string | null
+          changed_by?: string | null
+          created_at?: string
+          gateway_code?: string
+          id?: string
+          is_enabled?: boolean
+          payment_method_id?: string
+          strategy?: string
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "gateway_method_policies_gateway_code_payment_method_id_str_fkey"
+            columns: ["gateway_code", "payment_method_id", "strategy"]
+            isOneToOne: false
+            referencedRelation: "gateway_method_strategies"
+            referencedColumns: ["gateway_code", "payment_method_id", "strategy"]
+          },
+        ]
+      }
+      gateway_method_policy_changes: {
+        Row: {
+          change_reason: string | null
+          changed_at: string
+          changed_by: string
+          created_at: string
+          gateway_code: string
+          id: string
+          new_allow_vendor_preference: boolean | null
+          new_is_enabled: boolean | null
+          new_strategy: string | null
+          old_allow_vendor_preference: boolean | null
+          old_is_enabled: boolean | null
+          old_strategy: string | null
+          operation: string
+          payment_method_id: string
+          policy_id: string
+        }
+        ComputedFields: never
+        Insert: {
+          change_reason?: string | null
+          changed_at?: string
+          changed_by: string
+          created_at?: string
+          gateway_code: string
+          id?: string
+          new_allow_vendor_preference?: boolean | null
+          new_is_enabled?: boolean | null
+          new_strategy?: string | null
+          old_allow_vendor_preference?: boolean | null
+          old_is_enabled?: boolean | null
+          old_strategy?: string | null
+          operation: string
+          payment_method_id: string
+          policy_id: string
+        }
+        Update: {
+          change_reason?: string | null
+          changed_at?: string
+          changed_by?: string
+          created_at?: string
+          gateway_code?: string
+          id?: string
+          new_allow_vendor_preference?: boolean | null
+          new_is_enabled?: boolean | null
+          new_strategy?: string | null
+          old_allow_vendor_preference?: boolean | null
+          old_is_enabled?: boolean | null
+          old_strategy?: string | null
+          operation?: string
+          payment_method_id?: string
+          policy_id?: string
+        }
+        Relationships: []
+      }
+      gateway_method_strategies: {
+        Row: {
+          created_at: string
+          gateway_code: string
+          id: string
+          payment_method_id: string
+          strategy: string
+          updated_at: string
+        }
+        ComputedFields: never
+        Insert: {
+          created_at?: string
+          gateway_code: string
+          id?: string
+          payment_method_id: string
+          strategy: string
+          updated_at?: string
+        }
+        Update: {
+          created_at?: string
+          gateway_code?: string
+          id?: string
+          payment_method_id?: string
+          strategy?: string
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "gateway_method_strategies_gateway_code_payment_method_id_fkey"
+            columns: ["gateway_code", "payment_method_id"]
+            isOneToOne: false
+            referencedRelation: "gateway_methods"
+            referencedColumns: ["gateway_code", "payment_method_id"]
+          },
+        ]
+      }
+      gateway_methods: {
+        Row: {
+          created_at: string
+          gateway_code: string
+          gateway_method_code: string
+          id: string
+          payment_method_id: string
+          updated_at: string
+        }
+        ComputedFields: never
+        Insert: {
+          created_at?: string
+          gateway_code: string
+          gateway_method_code: string
+          id?: string
+          payment_method_id: string
+          updated_at?: string
+        }
+        Update: {
+          created_at?: string
+          gateway_code?: string
+          gateway_method_code?: string
+          id?: string
+          payment_method_id?: string
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "gateway_methods_gateway_code_fkey"
+            columns: ["gateway_code"]
+            isOneToOne: false
+            referencedRelation: "gateways"
+            referencedColumns: ["code"]
+          },
+          {
+            foreignKeyName: "gateway_methods_payment_method_id_fkey"
+            columns: ["payment_method_id"]
+            isOneToOne: false
+            referencedRelation: "payment_methods"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       gateways: {
         Row: {
           code: string
           created_at: string
+          direct_phone_keeps_national_prefix: boolean
           is_active: boolean
           logo_url: string | null
           name: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           code: string
           created_at?: string
+          direct_phone_keeps_national_prefix?: boolean
           is_active?: boolean
           logo_url?: string | null
           name: string
@@ -540,6 +747,7 @@ export type Database = {
         Update: {
           code?: string
           created_at?: string
+          direct_phone_keeps_national_prefix?: boolean
           is_active?: boolean
           logo_url?: string | null
           name?: string
@@ -559,6 +767,7 @@ export type Database = {
           status_updated_at: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           credentials_encrypted: string
@@ -597,7 +806,7 @@ export type Database = {
           base_price_currency: string
           compare_at_price_amount: number | null
           created_at: string
-          delivery_config: Json
+          delivery_config: NonNullable<Json>
           id: string
           payment_mode: string
           promo_active: boolean
@@ -608,12 +817,13 @@ export type Database = {
           title: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           base_price_amount?: number
           base_price_currency: string
           compare_at_price_amount?: number | null
           created_at?: string
-          delivery_config: Json
+          delivery_config: NonNullable<Json>
           id?: string
           payment_mode: string
           promo_active?: boolean
@@ -629,7 +839,7 @@ export type Database = {
           base_price_currency?: string
           compare_at_price_amount?: number | null
           created_at?: string
-          delivery_config?: Json
+          delivery_config?: NonNullable<Json>
           id?: string
           payment_mode?: string
           promo_active?: boolean
@@ -670,6 +880,7 @@ export type Database = {
           title: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           base_price_amount?: number | null
           created_at?: string
@@ -721,6 +932,7 @@ export type Database = {
           processor_code: string | null
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           country_code?: string | null
           created_at?: string
@@ -766,6 +978,7 @@ export type Database = {
           price_monthly_currency: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           credit_allowance: number
@@ -801,6 +1014,7 @@ export type Database = {
           name: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           code: string
           created_at?: string
@@ -826,6 +1040,7 @@ export type Database = {
           session_id: string
           space_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           customer_id: string
@@ -904,6 +1119,7 @@ export type Database = {
           updated_at: string
           uses_count: number
         }
+        ComputedFields: never
         Insert: {
           code: string
           created_at?: string
@@ -987,6 +1203,7 @@ export type Database = {
           updated_at: string
           value: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
@@ -1003,9 +1220,9 @@ export type Database = {
       }
       sales_pages: {
         Row: {
-          active_sections: Json
+          active_sections: NonNullable<Json>
           brand_color: string
-          content: Json
+          content: NonNullable<Json>
           created_at: string
           id: string
           payment_link_id: string
@@ -1015,10 +1232,11 @@ export type Database = {
           title: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
-          active_sections?: Json
+          active_sections?: NonNullable<Json>
           brand_color?: string
-          content?: Json
+          content?: NonNullable<Json>
           created_at?: string
           id?: string
           payment_link_id: string
@@ -1029,9 +1247,9 @@ export type Database = {
           updated_at?: string
         }
         Update: {
-          active_sections?: Json
+          active_sections?: NonNullable<Json>
           brand_color?: string
-          content?: Json
+          content?: NonNullable<Json>
           created_at?: string
           id?: string
           payment_link_id?: string
@@ -1058,6 +1276,52 @@ export type Database = {
           },
         ]
       }
+      space_gateway_method_preferences: {
+        Row: {
+          created_at: string
+          gateway_code: string
+          id: string
+          payment_method_id: string
+          space_id: string
+          strategy: string
+          updated_at: string
+        }
+        ComputedFields: never
+        Insert: {
+          created_at?: string
+          gateway_code: string
+          id?: string
+          payment_method_id: string
+          space_id: string
+          strategy: string
+          updated_at?: string
+        }
+        Update: {
+          created_at?: string
+          gateway_code?: string
+          id?: string
+          payment_method_id?: string
+          space_id?: string
+          strategy?: string
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "space_gateway_method_preferen_gateway_code_payment_method__fkey"
+            columns: ["gateway_code", "payment_method_id", "strategy"]
+            isOneToOne: false
+            referencedRelation: "gateway_method_strategies"
+            referencedColumns: ["gateway_code", "payment_method_id", "strategy"]
+          },
+          {
+            foreignKeyName: "space_gateway_method_preferences_space_id_fkey"
+            columns: ["space_id"]
+            isOneToOne: false
+            referencedRelation: "spaces"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       spaces: {
         Row: {
           account_id: string
@@ -1067,6 +1331,7 @@ export type Database = {
           slug: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           account_id: string
           created_at?: string
@@ -1096,45 +1361,64 @@ export type Database = {
       transactions: {
         Row: {
           amount: number
+          attempt_key: string | null
+          capture_strategy: string | null
           created_at: string
           currency: string
           external_id: string
           failure_reason: string | null
           gateway_credential_id: string | null
           id: string
+          next_poll_at: string
           payment_method_id: string | null
           payment_status: string
+          poll_count: number
           processor_code: string | null
+          reported_payment_method_id: string | null
+          reported_payment_method_raw: string | null
           session_id: string
           space_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           amount: number
+          attempt_key?: string | null
+          capture_strategy?: string | null
           created_at?: string
           currency: string
           external_id: string
           failure_reason?: string | null
           gateway_credential_id?: string | null
           id?: string
+          next_poll_at?: string
           payment_method_id?: string | null
           payment_status?: string
+          poll_count?: number
           processor_code?: string | null
+          reported_payment_method_id?: string | null
+          reported_payment_method_raw?: string | null
           session_id: string
           space_id: string
           updated_at?: string
         }
         Update: {
           amount?: number
+          attempt_key?: string | null
+          capture_strategy?: string | null
           created_at?: string
           currency?: string
           external_id?: string
           failure_reason?: string | null
           gateway_credential_id?: string | null
           id?: string
+          next_poll_at?: string
           payment_method_id?: string | null
           payment_status?: string
+          poll_count?: number
           processor_code?: string | null
+          reported_payment_method_id?: string | null
+          reported_payment_method_raw?: string | null
           session_id?: string
           space_id?: string
           updated_at?: string
@@ -1169,6 +1453,13 @@ export type Database = {
             referencedColumns: ["code"]
           },
           {
+            foreignKeyName: "transactions_reported_payment_method_id_fkey"
+            columns: ["reported_payment_method_id"]
+            isOneToOne: false
+            referencedRelation: "payment_methods"
+            referencedColumns: ["id"]
+          },
+          {
             foreignKeyName: "transactions_session_id_fkey"
             columns: ["session_id"]
             isOneToOne: false
@@ -1195,6 +1486,7 @@ export type Database = {
           visit_date: string
           visitor_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string

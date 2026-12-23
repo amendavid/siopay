@@ -586,7 +586,7 @@ Même pattern que l'invariant déjà posé sur `account_plans` (une seule ligne 
 | `amount` | `numeric(10,2)` | not null, check `>= 0` | Inchangé. Montant réellement débité (peut différer de `base_price_amount` en mode `prix_libre`). |
 | `currency` | `text` | not null, references `currencies(code)` on delete restrict | Inchangé — devise de passerelle réelle, pas automatiquement `currency_zone` (PRD §4). |
 | `payment_status` | `text` | not null, default `'pending'`, check dans `('pending','processing','succeeded','failed','abandoned','refunded')` | Inchangé — statut de **cette tentative**, pas du parcours entier (`checkout_sessions.status`). |
-| `failure_reason` | `text` | nullable, check dans `('solde_insuffisant', 'timeout_operateur', 'annulation_utilisateur', 'numero_invalide', 'inconnu')` | Inchangé. |
+| `failure_reason` | `text` | nullable, check dans `('insufficient_balance', 'operator_timeout', 'user_cancelled', 'invalid_number', 'unknown')` | **Révisé en S4 (migration `0026`)** : valeurs anglaises, identiques à `FailureReason` (`lib/payments/types.ts`), écrites telles quelles sans couche de conversion. Remplace le vocabulaire français initial de `0018`. |
 | `created_at` | `timestamptz` | not null, default `now()` | |
 | `updated_at` | `timestamptz` | not null, default `now()`, maintenu par trigger | |
 

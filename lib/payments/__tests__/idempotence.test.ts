@@ -62,6 +62,22 @@ describe('writeTransactionStatus — business validation', () => {
     ).rejects.toThrow()
     expect(mockFrom).not.toHaveBeenCalled()
   })
+
+  it('throws and never touches the DB when a transition to failed has no failureReason', async () => {
+    await expect(
+      writeTransactionStatus('tx-1', TransactionStatus.processing, 'payment_failed'),
+    ).rejects.toThrow(/requires a failureReason/)
+    expect(mockFrom).not.toHaveBeenCalled()
+  })
+
+  it('throws and never touches the DB when a failureReason is given for a non-failed transition', async () => {
+    await expect(
+      writeTransactionStatus('tx-1', TransactionStatus.processing, 'payment_succeeded', {
+        failureReason: 'unknown',
+      }),
+    ).rejects.toThrow(/only allowed on a transition to failed/)
+    expect(mockFrom).not.toHaveBeenCalled()
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -85,6 +101,28 @@ describe('upsertTransaction — idempotence', () => {
     expect(third.created).toBe(false)
     // All three calls attempted the upsert; only the first inserted.
     expect(mockUpsert).toHaveBeenCalledTimes(3)
+  })
+
+  it('inserts with OUR transaction id when given (it is the merchant_reference already sent to the gateway)', async () => {
+    mockUpsertSelect.mockResolvedValueOnce({ data: [{ ...baseRow, id: 'our-uuid' }], error: null })
+
+    const { row } = await upsertTransaction({ ...upsertPayload, id: 'our-uuid' })
+
+    expect(mockUpsert).toHaveBeenCalledWith(expect.objectContaining({ id: 'our-uuid' }), expect.any(Object))
+    expect(row.id).toBe('our-uuid')
+  })
+
+  it('inserts the attempt_key of the click that created the attempt', async () => {
+    mockUpsertSelect.mockResolvedValueOnce({ data: [baseRow], error: null })
+
+    await upsertTransaction({ ...upsertPayload, attempt_key: 'click-key-1' })
+
+    expect(mockUpsert).toHaveBeenCalledWith(expect.objectContaining({ attempt_key: 'click-key-1' }), expect.any(Object))
+  })
+
+  it.each(['', '   '])('refuses an empty external_id (%j) without touching the DB', async (externalId) => {
+    await expect(upsertTransaction({ ...upsertPayload, external_id: externalId })).rejects.toThrow(/external_id/)
+    expect(mockFrom).not.toHaveBeenCalled()
   })
 
   it('inserts with payment_status = pending', async () => {

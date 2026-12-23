@@ -15,6 +15,10 @@ describe('transitionTransaction — valid transitions', () => {
     expect(transitionTransaction(TransactionStatus.processing, 'payment_failed')).toBe(TransactionStatus.failed)
   })
 
+  it('pending → expire → expired (polling exhausted without any successful GET)', () => {
+    expect(transitionTransaction(TransactionStatus.pending, 'expire')).toBe(TransactionStatus.expired)
+  })
+
   it('processing → expire → expired', () => {
     expect(transitionTransaction(TransactionStatus.processing, 'expire')).toBe(TransactionStatus.expired)
   })

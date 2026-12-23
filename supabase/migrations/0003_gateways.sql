@@ -2,6 +2,7 @@
 -- logique d'intégration technique reste dans lib/payments/gateways/index.ts.
 -- Ajouter un gateway reste sans migration : un insert dans cette table, pas
 -- un alter table.
+-- Insert par migration versionnée, jamais à la main (décision d'Amen du 9 déc. 2026).
 create table gateways (
   code text primary key check (code ~ '^[a-z0-9_]+$'),
   name text not null,

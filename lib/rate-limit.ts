@@ -36,3 +36,19 @@ export function checkRateLimit(key: string, options: RateLimitOptions): boolean 
   entry.count++
   return true
 }
+
+/**
+ * Same window, but every call is counted — also those over the limit — so the
+ * caller can report how many were turned away and alert once per window
+ * (count === max + 1). Used by the webhook route, which never answers 429.
+ */
+export function consumeRateLimit(key: string, options: RateLimitOptions): { allowed: boolean; count: number } {
+  const now = Date.now()
+  const entry = store.get(key)
+  if (!entry || now >= entry.resetAt) {
+    store.set(key, { count: 1, resetAt: now + options.windowMs })
+    return { allowed: true, count: 1 }
+  }
+  entry.count++
+  return { allowed: entry.count <= options.max, count: entry.count }
+}

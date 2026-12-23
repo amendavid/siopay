@@ -18,7 +18,7 @@ Ce n'est pas un simple outil d'encaissement. C'est un système de vente complet 
 
 ## 2. Le contexte : vendre en ligne en Afrique
 
-SioPay est conçu pour le marché africain, en commençant par l'Afrique de l'Ouest francophone (Bénin, Sénégal, Côte d'Ivoire, Togo, Burkina Faso, Cameroun...).
+SioPay est conçu pour le marché africain, en commençant par l'Afrique de l'Ouest francophone (Bénin, Sénégal, Côte d'Ivoire, Togo, Burkina Faso...). La zone XAF (Cameroun, Congo Brazzaville…) n'est pas dans le scope V1 : sa couverture est évaluée comme un critère de choix de la passerelle, sans engagement (décision d'Amen du 8 déc.).
 
 **Le produit n'est pas limité par la langue, mais par les passerelles qu'il supporte.** Les besoins d'un vendeur digital sont les mêmes au Nigeria, au Ghana ou au Kenya qu'au Bénin : encaisser en Mobile Money, livrer automatiquement, relancer les acheteurs qui n'ont pas converti, comprendre pourquoi les paiements échouent. Ajouter le support d'un agrégateur anglophone ouvre immédiatement ces marchés — les pages de vente, le checkout et les automatisations restent identiques.
 
@@ -94,11 +94,10 @@ Concrètement : le vendeur crée son compte chez l'agrégateur de son choix, fai
 
 **Conséquences directes :**
 - L'argent arrive directement sur le compte du vendeur, jamais sur un compte SioPay
-- SioPay ne peut techniquement pas prélever de commission — les clés API des agrégateurs sont généralement restreintes à l'encaissement, sans droit de débit
 - Le vendeur garde la relation contractuelle avec son agrégateur, ses conditions tarifaires, ses délais de retrait
 - Les retraits se passent entre le vendeur et son agrégateur, sur l'interface de ce dernier. SioPay n'a ni la visibilité technique (beaucoup d'agrégateurs n'exposent aucun statut au-delà du paiement reçu) ni l'intérêt de les afficher : montrer un statut de retrait laisserait croire que l'argent transite par SioPay, ce qui contredirait frontalement la promesse du produit
 
-Cette même absence de droit de débit est un choix assumé, pas seulement une contrainte technique : SioPay ne propose aucun mécanisme de remboursement en V1, précisément parce que rembourser exigerait une capacité de débit qui n'existe délibérément pas.
+SioPay n'appelle jamais un endpoint de débit, de transfert sortant ni de remboursement, sur aucune passerelle : il ne fait que créer des encaissements et lire leur statut — on ne peut pas contrôler les droits de la clé d'un vendeur, c'est donc SioPay qui s'interdit tout débit (décision d'Amen du 19 déc.). C'est un choix assumé : SioPay ne propose aucun mécanisme de remboursement en V1, précisément parce que rembourser exigerait une capacité de débit que SioPay s'interdit délibérément.
 
 ### L'invariant : SioPay ne détient jamais l'argent
 
@@ -116,7 +115,7 @@ Cette règle s'applique à toute évolution future : cagnotte, split de paiement
 
 Les agrégateurs vont et viennent : un vendeur peut changer parce que les frais d'un concurrent sont meilleurs, parce que le sien couvre mal son pays, ou parce qu'il a eu un mauvais support. SioPay doit pouvoir ajouter ou retirer un agrégateur sans toucher au noyau.
 
-Chaque intégration implémente la même interface : créer un paiement, recevoir un webhook, vérifier une signature, normaliser un statut, normaliser une cause d'échec.
+Chaque intégration implémente la même interface : créer un paiement, extraire d'un webhook reçu le seul identifiant de référence (jamais son statut), obtenir le statut réel par une requête authentifiée, normaliser un statut, normaliser une cause d'échec.
 
 ### Fiabilité du noyau de paiement
 
@@ -415,7 +414,7 @@ SioPay manipule les clés API de passerelle de ses vendeurs, ainsi que les ident
 - Chiffrement au repos de tous les secrets : clés API des passerelles, identifiants des outils tiers connectés. Un secret dont la forme varie selon le fournisseur (une clé simple, un couple de clés, un jeton avec renouvellement) se traite comme un ensemble structuré chiffré comme un bloc unique, jamais comme des valeurs stockées séparément en clair
 - Isolation stricte des données entre comptes vendeurs — un vendeur ne doit jamais pouvoir accéder aux données d'un autre, y compris par erreur de requête
 - Aucune donnée sensible en clair dans les logs, jamais
-- Vérification de signature sur tous les webhooks entrants
+- Webhooks entrants traités comme un simple signal : seul l'identifiant de référence est extrait, le statut est toujours obtenu par une requête authentifiée avec les clés du vendeur — pas de vérification de signature (voir « Fiabilité du noyau de paiement »)
 - Protection des endpoints publics contre l'abus
 - Aucun secret chiffré n'est jamais exposé, même partiellement, à travers une interface accessible au vendeur lui-même — le déchiffrement n'a lieu que côté serveur, au moment précis où le secret doit être utilisé
 

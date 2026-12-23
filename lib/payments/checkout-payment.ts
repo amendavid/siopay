@@ -1,0 +1,598 @@
+import { randomUUID } from 'node:crypto'
+import * as Sentry from '@sentry/nextjs'
+import { safeError } from '@/lib/observability/safe-error'
+import { createServerClient } from '@/lib/db/client'
+import { classifyCaptureError } from './capture-outcome'
+import { resolveCaptureStrategy, type ResolvedCapture } from './capture-strategy'
+import { normalizePhoneNumber, phoneForGateway, type CountryPhoneRules } from '@/lib/phone'
+import { gatewayRefusalOf, type GatewayRefusal, type PaymentGateway } from './gateway'
+import { loadGateway as loadRegisteredGateway } from './gateways'
+import { upsertTransaction, type TransactionRow } from './idempotence'
+import { FailureReason, SessionStatus, TransactionStatus } from './types'
+import { validateAmount } from './validation'
+import { applyGatewayStatus, verifyAndFetchStatus } from './verify-transaction'
+
+export class SessionNotFoundError extends Error {
+  name = 'SessionNotFoundError'
+}
+
+export class SessionClosedError extends Error {
+  name = 'SessionClosedError'
+}
+
+/** The payment cannot be offered safely (configuration, unverifiable status). */
+export class PaymentUnavailableError extends Error {
+  name = 'PaymentUnavailableError'
+}
+
+/**
+ * The gateway created the payment but our row could not be written. Carries
+ * the two identifiers needed to reconcile by hand — never a token or a key.
+ */
+export class AttemptNotRecordedError extends Error {
+  name = 'AttemptNotRecordedError'
+  constructor(
+    readonly transactionId: string,
+    readonly externalId: string,
+  ) {
+    super(`Gateway transaction ${externalId} created for attempt ${transactionId} but not recorded`)
+  }
+}
+
+/**
+ * The gateway clearly refused the direct capture (4xx): the request was NOT
+ * sent to the phone, so a new attempt can be offered at once. Never retried
+ * automatically; the attempt stays pending and polling settles it. Ids only.
+ */
+export class CaptureRejectedError extends Error {
+  name = 'CaptureRejectedError'
+  /** What the gateway said — TEST sessions only (decision of 21 Dec), null otherwise. Not enumerable. */
+  declare readonly testDiagnostic: GatewayRefusal | null
+  constructor(
+    readonly transactionId: string,
+    readonly externalId: string,
+    testDiagnostic: GatewayRefusal | null = null,
+  ) {
+    super(`Direct capture refused by the gateway for attempt ${transactionId} (gateway transaction ${externalId})`)
+    Object.defineProperty(this, 'testDiagnostic', { value: testDiagnostic, enumerable: false })
+  }
+}
+
+/**
+ * The gateway clearly refused to CREATE the payment (4xx): nothing exists at
+ * the gateway, no row is written, a new attempt (new reference) can be offered
+ * at once. The classified gateway error is kept as `cause`.
+ */
+export class InitiationRejectedError extends Error {
+  name = 'InitiationRejectedError'
+  /** What the gateway said — TEST sessions only (decision of 21 Dec), null otherwise. Not enumerable. */
+  declare readonly testDiagnostic: GatewayRefusal | null
+  constructor(
+    readonly transactionId: string,
+    testDiagnostic: GatewayRefusal | null,
+    options?: { cause?: unknown },
+  ) {
+    super(`Payment creation refused by the gateway for attempt ${transactionId}`, options)
+    Object.defineProperty(this, 'testDiagnostic', { value: testDiagnostic, enumerable: false })
+  }
+}
+
+/** Direct capture needs a valid phone number AND a country we know; refused before any gateway call. */
+export class InvalidPhoneError extends Error {
+  name = 'InvalidPhoneError'
+}
+
+const COUNTRY_CODE = /^[A-Za-z]{2}$/
+
+/** What the buyer chose for a new attempt; no method means the gateway widget. */
+export interface AttemptChoice {
+  paymentMethodId?: string
+  phone?: { number: string; country: string }
+}
+
+// What the browser may receive. The widget is opened with the gateway
+// transaction id ALONE: passed an amount, the FedaPay widget ignores the id
+// and tries to create its own transaction (proven live, 8 Dec 2026). The
+// environment is always live, fixed here by the server (decision of 21 Dec:
+// SioPay never builds for a gateway test mode).
+export const WIDGET_ENVIRONMENT = 'live'
+export type WidgetResult = { kind: 'widget'; transactionId: string; publicKey: string; environment: typeof WIDGET_ENVIRONMENT }
+export type PaymentResult =
+  | WidgetResult
+  | { kind: 'awaiting_confirmation' }
+  | { kind: 'already_paid' }
+  /** failureReason: the NORMALISED cause of a failed attempt (decision of 22 Dec), never the gateway's text. */
+  | { kind: 'new_attempt_required'; failureReason?: FailureReason }
+
+export interface CheckoutPaymentDeps {
+  loadGateway: (credential: { id: string; gateway: string }) => Promise<PaymentGateway>
+}
+
+const defaultDeps: CheckoutPaymentDeps = { loadGateway: loadRegisteredGateway }
+
+const ALREADY_PAID: PaymentResult = { kind: 'already_paid' }
+const NEW_ATTEMPT_REQUIRED: PaymentResult = { kind: 'new_attempt_required' }
+const KNOWN_FAILURE_REASONS: ReadonlySet<string> = new Set(Object.values(FailureReason))
+
+/** "New attempt required", with the normalised cause when the attempt failed (decision of 22 Dec). */
+function newAttemptRequired(failureReason: string | null | undefined): PaymentResult {
+  return failureReason && KNOWN_FAILURE_REASONS.has(failureReason)
+    ? { kind: 'new_attempt_required', failureReason: failureReason as FailureReason }
+    : NEW_ATTEMPT_REQUIRED
+}
+const AWAITING_CONFIRMATION: PaymentResult = { kind: 'awaiting_confirmation' }
+
+const ATTEMPT_COLUMNS = 'id, session_id, space_id, external_id, gateway_credential_id, payment_status, amount, currency, capture_strategy, failure_reason'
+const ATTEMPT_KEY_INDEX = 'transactions_session_attempt_key_unique'
+
+type Db = ReturnType<typeof createServerClient>
+
+/**
+ * REOPEN the latest attempt (page reload, widget reopened). Never creates an
+ * attempt: reopening is not retrying.
+ */
+export async function reopenPayment(sessionId: string, deps: Partial<CheckoutPaymentDeps> = {}): Promise<PaymentResult> {
+  const resolved = { ...defaultDeps, ...deps }
+  const db = createServerClient()
+  const session = await loadSession(db, sessionId)
+  if (session.status === SessionStatus.reussie) return ALREADY_PAID
+  assertPayable(session)
+
+  const latest = await latestAttempt(db, sessionId)
+  if (!latest) return NEW_ATTEMPT_REQUIRED
+
+  // Terminal on our side: no outbound call (S3 rule).
+  if (latest.payment_status === TransactionStatus.succeeded) return ALREADY_PAID
+  if (latest.payment_status === TransactionStatus.failed) return newAttemptRequired(latest.failure_reason)
+  if (latest.payment_status === TransactionStatus.expired) return NEW_ATTEMPT_REQUIRED
+
+  // A closed widget leaves its attempt pending and payable: the gateway
+  // decides whether this same transaction can still be shown.
+  const gateway = await gatewayFor(db, latest, resolved)
+  const status = await gateway.getTransactionStatus(latest.external_id)
+  if (!status) throw new PaymentUnavailableError('The status of the current attempt could not be verified')
+  await applyGatewayStatus(latest, status)
+
+  if (status.status === 'succeeded') return ALREADY_PAID
+  if (status.status === 'processing') return stillPayable(gateway, latest)
+  return newAttemptRequired(status.failureReason)
+}
+
+// Same-instance double send of one click shares one run: without this, both
+// requests would call the gateway before either row exists. Across instances
+// the (session_id, attempt_key) index (migration 0030) is what holds.
+const inflight = new Map<string, Promise<PaymentResult>>()
+
+/**
+ * NEW ATTEMPT for one "Pay" click, identified by the browser's attempt_key
+ * (reused as is if the same click is sent twice). Always possible while the
+ * session is open and not past its deadline, even if an earlier attempt is
+ * still pending: the buyer may switch method or number while a push waits.
+ * Double payments are detected and reported, never prevented by refusing.
+ */
+export function startNewAttempt(
+  sessionId: string,
+  attemptKey: string,
+  deps: Partial<CheckoutPaymentDeps> = {},
+  choice: AttemptChoice = {},
+): Promise<PaymentResult> {
+  const flightKey = `${sessionId}:${attemptKey}`
+  const running = inflight.get(flightKey)
+  if (running) return running
+  const run = doStartNewAttempt(sessionId, attemptKey, { ...defaultDeps, ...deps }, choice).finally(() => inflight.delete(flightKey))
+  inflight.set(flightKey, run)
+  return run
+}
+
+async function doStartNewAttempt(sessionId: string, attemptKey: string, deps: CheckoutPaymentDeps, choice: AttemptChoice): Promise<PaymentResult> {
+  const db = createServerClient()
+  const session = await loadSession(db, sessionId)
+  if (session.status === SessionStatus.reussie) return ALREADY_PAID
+  assertPayable(session)
+
+  // Both reads depend on the session only (21 Dec: in parallel).
+  const [sameClick, active] = await Promise.all([attemptByKey(db, sessionId, attemptKey), activeAttempts(db, sessionId)])
+  // The same click already produced its attempt: answer with it, never a second one.
+  if (sameClick) return resultFor(db, sameClick, deps)
+
+  // Every active attempt is checked first: if one turns out paid, the buyer
+  // must not be charged again. A pending one does NOT block the new attempt,
+  // and neither does one we cannot verify (amount mismatch, unknown status,
+  // gateway unreachable): the buyer is never stuck — it is reported instead.
+  // The GETs run in PARALLEL (21 Dec); the outcomes are then applied in
+  // creation order, stopping at the first paid one — the same rule as before.
+  type Check = { status: Awaited<ReturnType<PaymentGateway['getTransactionStatus']>> } | { unreachable: true }
+  const checks = await Promise.all(
+    active.map(async (attempt): Promise<Check> => {
+      try {
+        const gateway = await gatewayFor(db, attempt, deps)
+        return { status: await gateway.getTransactionStatus(attempt.external_id) }
+      } catch {
+        return { unreachable: true }
+      }
+    }),
+  )
+  for (const [i, attempt] of active.entries()) {
+    const check = checks[i]
+    if ('unreachable' in check) {
+      reportUnverifiablePreviousAttempt(attempt, 'unreachable')
+      continue
+    }
+    if (!check.status) {
+      reportUnverifiablePreviousAttempt(attempt, 'unverifiable')
+      continue
+    }
+    await applyGatewayStatus(attempt, check.status)
+    if (check.status.status === 'succeeded') return ALREADY_PAID
+  }
+
+  return createAttempt(db, session, attemptKey, deps, choice)
+}
+
+async function createAttempt(
+  db: Db,
+  session: SessionRow,
+  attemptKey: string,
+  deps: CheckoutPaymentDeps,
+  choice: AttemptChoice,
+): Promise<PaymentResult> {
+  // Independent reads in parallel (21 Dec): one round trip each step.
+  const [credential, price, customer] = await Promise.all([
+    defaultCredential(db, session.space_id),
+    loadPrice(db, session.payment_link_id),
+    loadCustomer(db, session.customer_id),
+  ])
+  if (price.currency !== credential.currency) {
+    throw new PaymentUnavailableError('The offer currency differs from the gateway currency (no conversion in V1)')
+  }
+
+  // Decided once, here — only the method the buyer clicked, re-resolved
+  // server-side — then frozen on the attempt (capture_strategy).
+  const [gateway, capture] = await Promise.all([
+    deps.loadGateway(credential),
+    choice.paymentMethodId
+      ? resolveCaptureStrategy(credential.gateway, choice.paymentMethodId, session.space_id)
+      : Promise.resolve<ResolvedCapture>({ strategy: 'widget', gatewayMethodCode: null }),
+  ])
+  if (capture.strategy === 'redirect') throw new PaymentUnavailableError('Redirect capture is not available yet')
+  if (capture.strategy === 'widget' && !gateway.publicKey) {
+    throw new PaymentUnavailableError('The vendor gateway has no public key for the widget')
+  }
+  // Direct capture only: phone AND country, checked here before anything is
+  // created at the gateway. The country comes from the buyer and must exist
+  // in our reference data — never deduced from a dialing prefix. The number
+  // is normalized with the country's rules, then shaped for this gateway
+  // just before the calls (decision of 21 Dec; every rule is data, 0038).
+  const prepared = capture.strategy === 'direct' ? await validDirectPhone(db, choice.phone) : await optionalPhone(db, choice.phone)
+  const phone = prepared ? await phoneForThisGateway(db, credential.gateway, prepared) : undefined
+
+  // Our id exists before the gateway call and is sent as merchant_reference
+  // (a new one per attempt); the row is written only once the gateway
+  // answered, so it always carries both identifiers — never an empty external_id.
+  const transactionId = randomUUID()
+
+  let externalId: string
+  let paymentToken: string | null
+  try {
+    const init = await gateway.initiatePayment({
+      transactionId,
+      money: { amount: price.amount, currency: price.currency },
+      description: price.title,
+      // Names are not stored on customers, and a phone number cannot be sent
+      // without its country — only the e-mail is known for sure here.
+      customer: { email: customer.email, ...(phone ? { phone } : {}) },
+    })
+    // The token lives in this request only (direct capture below); paymentUrl
+    // is dropped. Neither is ever stored, logged or returned.
+    externalId = init.externalId
+    paymentToken = init.paymentToken
+  } catch (err) {
+    // Includes a duplicate merchant_reference: surfaced, never retried with
+    // the same reference, and no row is written.
+    Sentry.captureException(safeError(err), { extra: { transactionId, sessionId: session.id } })
+    // A clear refusal (4xx, same rule as for the capture): nothing exists at
+    // the gateway, the next attempt gets a new reference.
+    if (classifyCaptureError(err) === 'rejected') {
+      reportGatewayRefusal('create', err, { transactionId, externalId: null, sessionId: session.id })
+      throw new InitiationRejectedError(transactionId, session.is_test ? gatewayRefusalOf(err) : null, { cause: err })
+    }
+    throw err
+  }
+
+  try {
+    await upsertTransaction({
+      id: transactionId,
+      session_id: session.id,
+      space_id: session.space_id,
+      external_id: externalId,
+      gateway_credential_id: credential.id,
+      amount: price.amount,
+      currency: price.currency,
+      attempt_key: attemptKey,
+      capture_strategy: capture.strategy,
+      payment_method_id: choice.paymentMethodId ?? null,
+    })
+  } catch (err) {
+    if (isSameClickConflict(err)) {
+      // The same click won on another server instance: its attempt is the
+      // answer. Ours stays unused (pending) at the gateway and expires there.
+      Sentry.captureMessage('Same click created a second gateway transaction; left unused', {
+        level: 'warning',
+        extra: { transactionId, externalId, sessionId: session.id },
+      })
+      const winner = await attemptByKey(db, session.id, attemptKey)
+      if (winner) return resultFor(db, winner, deps)
+    }
+    // Typically the session closed between the gateway call and the insert
+    // (trigger 0018). Ids only: this is what a human needs to reconcile.
+    Sentry.captureException(safeError(err), { extra: { transactionId, externalId, sessionId: session.id } })
+    throw new AttemptNotRecordedError(transactionId, externalId)
+  }
+
+  if (capture.strategy === 'direct') {
+    // The row exists BEFORE the phone is asked, so webhook and polling can
+    // always find the payment; a failed insert above never reaches here, so
+    // no prompt is sent for an unrecorded attempt. One call, never retried:
+    // a second one would ring the phone again.
+    if (!paymentToken || !capture.gatewayMethodCode) {
+      // Nothing can have been sent: same answer as a clear refusal.
+      Sentry.captureMessage('Direct capture impossible: no token or gateway method identifier', {
+        level: 'error',
+        extra: { transactionId, externalId, sessionId: session.id },
+      })
+      throw new CaptureRejectedError(transactionId, externalId)
+    }
+    try {
+      await gateway.captureDirect({ externalId, paymentToken, gatewayMethodCode: capture.gatewayMethodCode, phone })
+    } catch (err) {
+      const outcome = classifyCaptureError(err)
+      const extra = { transactionId, externalId, sessionId: session.id, outcome }
+      if (outcome === 'rejected') {
+        Sentry.captureException(safeError(err), { extra })
+        reportGatewayRefusal('capture', err, { transactionId, externalId, sessionId: session.id })
+        throw new CaptureRejectedError(transactionId, externalId, session.is_test ? gatewayRefusalOf(err) : null)
+      }
+      // Uncertain: the prompt may be on the phone. Telling the buyer to check
+      // it (rather than offering a new attempt) avoids a second prompt and a
+      // double payment; polling settles this attempt.
+      Sentry.captureException(safeError(err), { level: 'warning', extra })
+    }
+    return AWAITING_CONFIRMATION
+  }
+
+  return widget(gateway, externalId)
+}
+
+/**
+ * The browser only says "the widget was closed". Nothing it could report
+ * (onComplete transaction id or status) is read: the server re-checks the
+ * attempt with one authenticated GET and decides alone. A closed widget never
+ * abandons the session — it expires on its own deadline, and the attempt
+ * stays payable meanwhile.
+ */
+export async function onWidgetClosed(sessionId: string, deps: Partial<CheckoutPaymentDeps> = {}): Promise<void> {
+  const resolved = { ...defaultDeps, ...deps }
+  const db = createServerClient()
+  const latest = await latestAttempt(db, sessionId)
+  if (!latest || !latest.gateway_credential_id) return
+  if (latest.payment_status === TransactionStatus.succeeded || latest.payment_status === TransactionStatus.failed) return
+
+  const gateway = await gatewayFor(db, latest, resolved)
+  await verifyAndFetchStatus(latest.external_id, gateway)
+}
+
+/**
+ * A gateway clearly refused a request (decision of 21 Dec): one structured
+ * server log, in every environment — HTTP status, the gateway's code and the
+ * NAMES of the contested fields, with our ids. Never the gateway's message,
+ * a phone number, a key or a token.
+ */
+function reportGatewayRefusal(
+  step: 'create' | 'capture',
+  err: unknown,
+  ids: { transactionId: string; externalId: string | null; sessionId: string },
+): void {
+  const refusal = gatewayRefusalOf(err)
+  const status = (err as { status?: unknown } | null)?.status
+  console.warn(
+    JSON.stringify({
+      event: 'gateway_request_refused',
+      step,
+      httpStatus: refusal?.httpStatus ?? (typeof status === 'number' ? status : null),
+      gatewayErrorCode: refusal?.code ?? null,
+      fields: refusal?.fields.map((field) => field.name) ?? [],
+      ...ids,
+    }),
+  )
+}
+
+/**
+ * An earlier attempt could not be checked before a new one was created: if it
+ * is paid later, the double-payment report will follow. Ids and a reason
+ * only — never the error text or a gateway payload.
+ */
+function reportUnverifiablePreviousAttempt(row: TransactionRow, reason: 'unverifiable' | 'unreachable'): void {
+  const fields = { reason, sessionId: row.session_id, transactionId: row.id, externalId: row.external_id }
+  console.warn(JSON.stringify({ event: 'unverifiable_previous_attempt', ...fields }))
+  Sentry.captureMessage('Previous attempt could not be verified before a new attempt', { level: 'warning', extra: fields })
+}
+
+/** Answer for an attempt that already exists for this click (no GET: the click is the same). */
+async function resultFor(db: Db, row: TransactionRow, deps: CheckoutPaymentDeps): Promise<PaymentResult> {
+  if (row.payment_status === TransactionStatus.succeeded) return ALREADY_PAID
+  if (row.payment_status === TransactionStatus.failed) return newAttemptRequired(row.failure_reason)
+  if (row.payment_status === TransactionStatus.expired) return NEW_ATTEMPT_REQUIRED
+  if (row.capture_strategy === 'direct') return AWAITING_CONFIRMATION
+  return widget(await gatewayFor(db, row, deps), row.external_id)
+}
+
+/**
+ * A still-payable attempt, answered by its FROZEN strategy — never by the
+ * configuration of the moment. A direct attempt is never captured again.
+ */
+function stillPayable(gateway: PaymentGateway, row: TransactionRow): PaymentResult {
+  return row.capture_strategy === 'direct' ? AWAITING_CONFIRMATION : widget(gateway, row.external_id)
+}
+
+function widget(gateway: PaymentGateway, externalId: string): WidgetResult {
+  if (!gateway.publicKey) throw new PaymentUnavailableError('The vendor gateway has no public key for the widget')
+  return { kind: 'widget', transactionId: externalId, publicKey: gateway.publicKey, environment: WIDGET_ENVIRONMENT }
+}
+
+function isSameClickConflict(err: unknown): boolean {
+  const e = err as { code?: unknown; message?: unknown } | null
+  return e?.code === '23505' && String(e.message).includes(ATTEMPT_KEY_INDEX)
+}
+
+// ---------------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------------
+
+interface SessionRow {
+  id: string
+  status: SessionStatus
+  expires_at: string
+  space_id: string
+  customer_id: string
+  payment_link_id: string
+  is_test: boolean
+}
+
+function assertPayable(session: SessionRow): void {
+  if (session.status !== SessionStatus.ouverte) throw new SessionClosedError(`Checkout session is ${session.status}`)
+  if (new Date(session.expires_at).getTime() <= Date.now()) throw new SessionClosedError('Checkout session is past its deadline')
+}
+
+async function loadSession(db: Db, sessionId: string): Promise<SessionRow> {
+  const { data, error } = await db
+    .from('checkout_sessions')
+    .select('id, status, expires_at, space_id, customer_id, payment_link_id, is_test')
+    .eq('id', sessionId)
+    .maybeSingle()
+  if (error) throw error
+  if (!data) throw new SessionNotFoundError('Checkout session not found')
+  return { ...data, status: data.status as SessionStatus }
+}
+
+async function latestAttempt(db: Db, sessionId: string): Promise<TransactionRow | null> {
+  const { data, error } = await db
+    .from('transactions')
+    .select(ATTEMPT_COLUMNS)
+    .eq('session_id', sessionId)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+  if (error) throw error
+  return data as TransactionRow | null
+}
+
+async function attemptByKey(db: Db, sessionId: string, attemptKey: string): Promise<TransactionRow | null> {
+  const { data, error } = await db
+    .from('transactions')
+    .select(ATTEMPT_COLUMNS)
+    .eq('session_id', sessionId)
+    .eq('attempt_key', attemptKey)
+    .maybeSingle()
+  if (error) throw error
+  return data as TransactionRow | null
+}
+
+async function activeAttempts(db: Db, sessionId: string): Promise<TransactionRow[]> {
+  const { data, error } = await db
+    .from('transactions')
+    .select(ATTEMPT_COLUMNS)
+    .eq('session_id', sessionId)
+    .in('payment_status', [TransactionStatus.pending, TransactionStatus.processing])
+    .order('created_at')
+  if (error) throw error
+  return data as TransactionRow[]
+}
+
+async function gatewayFor(db: Db, attempt: TransactionRow, deps: CheckoutPaymentDeps): Promise<PaymentGateway> {
+  if (!attempt.gateway_credential_id) throw new PaymentUnavailableError('Attempt has no gateway credential')
+  const { data, error } = await db
+    .from('gateway_credentials')
+    .select('id, gateway')
+    .eq('id', attempt.gateway_credential_id)
+    .single()
+  if (error) throw error
+  return deps.loadGateway(data)
+}
+
+async function defaultCredential(db: Db, spaceId: string): Promise<{ id: string; gateway: string; currency: string }> {
+  const { data, error } = await db
+    .from('gateway_credentials')
+    .select('id, gateway, currency')
+    .eq('space_id', spaceId)
+    .eq('is_default', true)
+    .eq('status', 'active')
+    .maybeSingle()
+  if (error) throw error
+  if (!data) throw new PaymentUnavailableError('No active default gateway for this space')
+  return data
+}
+
+async function loadPrice(db: Db, paymentLinkId: string): Promise<{ amount: number; currency: string; title: string }> {
+  const { data, error } = await db
+    .from('payment_links')
+    .select('title, base_price_amount, offers!inner(base_price_amount, base_price_currency)')
+    .eq('id', paymentLinkId)
+    .single()
+  if (error) throw error
+  // The link may override the offer price; the currency is always the offer's.
+  const amount = validateAmount(Number(data.base_price_amount ?? data.offers.base_price_amount))
+  if (amount instanceof Error) throw new PaymentUnavailableError('The payment link has no valid price')
+  return { amount, currency: data.offers.base_price_currency, title: data.title }
+}
+
+interface PreparedPhone {
+  number: string
+  country: string
+  rules: CountryPhoneRules
+}
+
+async function validDirectPhone(db: Db, phone: AttemptChoice['phone']): Promise<PreparedPhone> {
+  if (!phone) throw new InvalidPhoneError('A phone number and its country are required for a direct capture')
+  if (!COUNTRY_CODE.test(phone.country)) throw new InvalidPhoneError('Malformed country code')
+  const country = phone.country.toUpperCase()
+  const { data, error } = await db
+    .from('countries')
+    .select('code, phone_dial_code, phone_number_length, phone_legacy_number_length, phone_legacy_prefix')
+    .eq('code', country)
+    .maybeSingle()
+  if (error) throw error
+  if (!data) throw new InvalidPhoneError('Country not supported')
+  const rules: CountryPhoneRules = {
+    dialCode: data.phone_dial_code,
+    numberLength: data.phone_number_length,
+    legacyNumberLength: data.phone_legacy_number_length,
+    legacyPrefix: data.phone_legacy_prefix,
+  }
+  const normalized = normalizePhoneNumber(phone.number, rules)
+  if (!normalized.ok) throw new InvalidPhoneError('Malformed phone number')
+  return { number: normalized.number, country, rules }
+}
+
+/** Widget: the phone only prefills the gateway form — dropped, never blocking, when it does not fit. */
+async function optionalPhone(db: Db, phone: AttemptChoice['phone']): Promise<PreparedPhone | undefined> {
+  if (!phone) return undefined
+  try {
+    return await validDirectPhone(db, phone)
+  } catch (err) {
+    if (err instanceof InvalidPhoneError) return undefined
+    throw err
+  }
+}
+
+/** The number as this gateway accepts it in direct collection (gateways.direct_phone_keeps_national_prefix). */
+async function phoneForThisGateway(db: Db, gatewayCode: string, phone: PreparedPhone): Promise<{ number: string; country: string }> {
+  const { data, error } = await db.from('gateways').select('direct_phone_keeps_national_prefix').eq('code', gatewayCode).single()
+  if (error) throw error
+  return { number: phoneForGateway(phone.number, phone.rules, { keepsNationalPrefix: data.direct_phone_keeps_national_prefix }), country: phone.country }
+}
+
+async function loadCustomer(db: Db, customerId: string): Promise<{ email: string }> {
+  const { data, error } = await db.from('customers').select('email').eq('id', customerId).single()
+  if (error) throw error
+  return data
+}

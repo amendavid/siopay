@@ -24,12 +24,14 @@ describe.skipIf(SKIP)('upsertTransaction — concurrent integration (real DB)', 
   let db: any
   let userId: string
   let sessionId: string
+  let casSessionId: string | undefined
   let spaceId: string
   let paymentLinkId: string
   let gatewayCredentialId: string
   let gatewayCode: string
   let externalId: string
   let chaosExternalId: string
+  const extraSessionIds: string[] = []
 
   // -------------------------------------------------------------------------
   beforeAll(async () => {
@@ -142,6 +144,12 @@ describe.skipIf(SKIP)('upsertTransaction — concurrent integration (real DB)', 
     if (sessionId) {
       await db.from('checkout_sessions').delete().eq('id', sessionId)
     }
+    if (casSessionId) {
+      await db.from('checkout_sessions').delete().eq('id', casSessionId)
+    }
+    if (extraSessionIds.length) {
+      await db.from('checkout_sessions').delete().in('id', extraSessionIds)
+    }
     if (paymentLinkId) {
       await db.from('payment_links').delete().eq('id', paymentLinkId)
     }
@@ -154,6 +162,23 @@ describe.skipIf(SKIP)('upsertTransaction — concurrent integration (real DB)', 
       await db.from('gateways').delete().eq('code', gatewayCode)
     }
   })
+
+  /** Fresh customer + open session (one active attempt per session, migration 0029). */
+  async function createOpenSession(): Promise<string> {
+    const tag = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    const { data: cust, error: custErr } = await db
+      .from('customers')
+      .insert({ space_id: spaceId, email: `buyer-${tag}@integration.test` })
+      .select('id').single()
+    if (custErr) throw custErr
+    const { data: sess, error: sessErr } = await db
+      .from('checkout_sessions')
+      .insert({ payment_link_id: paymentLinkId, customer_id: cust.id, expires_at: new Date(Date.now() + 3_600_000).toISOString() })
+      .select('id').single()
+    if (sessErr) throw sessErr
+    extraSessionIds.push(sess.id)
+    return sess.id
+  }
 
   // -------------------------------------------------------------------------
   it('3 concurrent calls with the same (gateway_credential_id, external_id) create exactly one row in the DB', async () => {
@@ -189,6 +214,8 @@ describe.skipIf(SKIP)('upsertTransaction — concurrent integration (real DB)', 
 
   // -------------------------------------------------------------------------
   it('10 chaotic replays: 1 row, correct final status, anti-rafale respected', async () => {
+    // Shares the session of the test above, whose attempt is still pending:
+    // a session holds several attempts, a pending one never blocks another.
     const payload = {
       session_id: sessionId,
       space_id: spaceId,
@@ -219,13 +246,13 @@ describe.skipIf(SKIP)('upsertTransaction — concurrent integration (real DB)', 
     // --- Replay 3: poll (provider reports succeeded while we're still processing) ---
     // Gateway already resolved the payment; our DB is still in "processing".
     const r3 = await verifyAndFetchStatus(chaosExternalId, mockProvider, 5_000)
-    expect(r3).not.toBeNull()
+    expect(r3.decision).toBe('status_written')
     expect(r3!.newStatus).toBe(TransactionStatus.succeeded)
     expect(providerCalls).toBe(1)
 
     // --- Replay 4: poll again within 5 s → anti-rafale throttled ---
     const r4 = await verifyAndFetchStatus(chaosExternalId, mockProvider, 5_000)
-    expect(r4).toBeNull()
+    expect(r4.decision).toBe('throttled')
     expect(providerCalls).toBe(1) // no new outbound call
 
     // --- Replay 5: stale start_processing webhook → terminal, rejected ---
@@ -249,7 +276,7 @@ describe.skipIf(SKIP)('upsertTransaction — concurrent integration (real DB)', 
 
     // --- Replay 9: poll with interval=0 → terminal short-circuit ---
     const r9 = await verifyAndFetchStatus(chaosExternalId, mockProvider, 0)
-    expect(r9).toBeNull()
+    expect(r9.decision).toBe('ignored_terminal')
     expect(providerCalls).toBe(1) // terminal check prevented outbound call
 
     // --- Replay 10: final duplicate succeeded → terminal, rejected ---
@@ -287,8 +314,27 @@ describe.skipIf(SKIP)('upsertTransaction — concurrent integration (real DB)', 
   // -------------------------------------------------------------------------
   it('2 concurrent CAS writes on the same row: exactly one wins, DB reflects the winner', async () => {
     const casExternalId = `cas-race-${Date.now()}`
+
+    // Own open session: the chaos test above closes the shared one (a
+    // succeeded transaction moves its session to reussie).
+    const { data: casCust, error: casCustErr } = await db
+      .from('customers')
+      .insert({ space_id: spaceId, email: `buyer-cas-${Date.now()}@integration.test` })
+      .select('id').single()
+    if (casCustErr) throw casCustErr
+    const { data: casSess, error: casSessErr } = await db
+      .from('checkout_sessions')
+      .insert({
+        payment_link_id: paymentLinkId,
+        customer_id: casCust.id,
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      })
+      .select('id').single()
+    if (casSessErr) throw casSessErr
+    casSessionId = casSess.id
+
     const payload = {
-      session_id: sessionId,
+      session_id: casSess.id as string,
       space_id: spaceId,
       external_id: casExternalId,
       gateway_credential_id: gatewayCredentialId,
@@ -328,5 +374,73 @@ describe.skipIf(SKIP)('upsertTransaction — concurrent integration (real DB)', 
       .single()
     expect(error).toBeNull()
     expect(finalRow.payment_status).toBe(winner)
+  })
+
+  // -------------------------------------------------------------------------
+  describe('several attempts per session, double send neutralised by attempt_key (migration 0030)', () => {
+    const attempt = (session_id: string, external_id: string, attempt_key?: string) => ({
+      session_id,
+      space_id: spaceId,
+      external_id,
+      gateway_credential_id: gatewayCredentialId,
+      amount: 5000,
+      currency: 'XOF',
+      ...(attempt_key ? { attempt_key } : {}),
+    })
+
+    it.each(['pending', 'processing'])(
+      'a new attempt while the previous one is %s is accepted — 2 rows in the session',
+      async (firstStatus) => {
+        const sess = await createOpenSession()
+        const { row } = await upsertTransaction(attempt(sess, `multi-1-${firstStatus}-${Date.now()}`, crypto.randomUUID()))
+        if (firstStatus === 'processing') {
+          await writeTransactionStatus(row.id, TransactionStatus.pending, 'start_processing')
+        }
+
+        const second = await upsertTransaction(attempt(sess, `multi-2-${firstStatus}-${Date.now()}`, crypto.randomUUID()))
+
+        expect(second.created).toBe(true)
+        const { data, error } = await db.from('transactions').select('id').eq('session_id', sess)
+        expect(error).toBeNull()
+        expect(data).toHaveLength(2)
+      },
+    )
+
+    it('same attempt_key twice in one session (double send of one click) → rejected by the DB, one row', async () => {
+      const sess = await createOpenSession()
+      const key = crypto.randomUUID()
+      await upsertTransaction(attempt(sess, `key-1-${Date.now()}`, key))
+
+      await expect(upsertTransaction(attempt(sess, `key-2-${Date.now()}`, key)))
+        .rejects.toMatchObject({ code: '23505', message: expect.stringContaining('transactions_session_attempt_key_unique') })
+
+      const { data } = await db.from('transactions').select('id, attempt_key').eq('session_id', sess)
+      expect(data).toEqual([{ id: expect.any(String), attempt_key: key }])
+    })
+
+    it('the same attempt_key in two different sessions is not a conflict', async () => {
+      const key = crypto.randomUUID()
+      const a = await upsertTransaction(attempt(await createOpenSession(), `cross-1-${Date.now()}`, key))
+      const b = await upsertTransaction(attempt(await createOpenSession(), `cross-2-${Date.now()}`, key))
+      expect([a.created, b.created]).toEqual([true, true])
+    })
+
+    it('rows without attempt_key (legacy / server-side) never conflict with each other', async () => {
+      const sess = await createOpenSession()
+      const a = await upsertTransaction(attempt(sess, `nokey-1-${Date.now()}`))
+      const b = await upsertTransaction(attempt(sess, `nokey-2-${Date.now()}`))
+      expect([a.created, b.created]).toEqual([true, true])
+    })
+
+    it('replaying the creation of an attempt stays idempotent (same row, no error)', async () => {
+      const sess = await createOpenSession()
+      const ref = `replay-key-${Date.now()}`
+      const key = crypto.randomUUID()
+      const first = await upsertTransaction(attempt(sess, ref, key))
+
+      const replay = await upsertTransaction(attempt(sess, ref, key))
+
+      expect({ created: replay.created, id: replay.row.id }).toEqual({ created: false, id: first.row.id })
+    })
   })
 })

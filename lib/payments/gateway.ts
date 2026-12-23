@@ -1,0 +1,95 @@
+import type { FailureReason, Money } from './types'
+
+// Contract every payment gateway implements (PRD §4 "Abstraction des
+// passerelles"). Business code receives a PaymentGateway, never imports an
+// implementation directly — adding a gateway in S5 must not touch this file.
+//
+// No verifyWebhookSignature / parseWebhookPayload here, unlike the first draft
+// in PLAN.md S4: since S3 the webhook is only a trigger, never a source of
+// truth. Reference extraction lives in webhook-schemas.ts; the real status
+// always comes from getTransactionStatus().
+
+export interface InitiateParams {
+  /** Our transactions.id — sent to the gateway so the payment is traceable. */
+  transactionId: string
+  money: Money
+  description: string
+  customer: {
+    email: string
+    firstName?: string
+    lastName?: string
+    phone?: { number: string; country: string }
+  }
+  /** Where the gateway sends the buyer back after payment (redirect strategy only). */
+  callbackUrl?: string
+}
+
+export interface PaymentInitResult {
+  /** Gateway-side reference, stored as transactions.external_id. */
+  externalId: string
+  /** Hosted payment URL or token, depending on the gateway. */
+  paymentUrl: string | null
+  // Bearer-like secret for this one payment: lives only in the request that
+  // created it — never stored, logged, or sent to the browser.
+  paymentToken: string | null
+}
+
+/**
+ * `reportedMethod`: the payment method identifier the gateway reports, raw
+ * (FedaPay: `mode`). Informational only — never used to validate a payment.
+ */
+export type NormalizedStatus =
+  | { status: 'processing'; money: Money; reportedMethod?: string }
+  | { status: 'succeeded'; money: Money; reportedMethod?: string }
+  | { status: 'failed'; money: Money; failureReason: FailureReason; reportedMethod?: string }
+
+export interface DirectCaptureParams {
+  externalId: string
+  /** From initiatePayment, in memory within the same request — never stored. */
+  paymentToken: string
+  /** The method's identifier at the gateway (gateway_methods.gateway_method_code). */
+  gatewayMethodCode: string
+  phone?: { number: string; country: string }
+}
+
+/**
+ * What a gateway said when it refused a request (4xx), secrets masked.
+ * Shown on the TEST PAGE only (decision of 21 Dec) — never in the real
+ * checkout, never logged: its messages may quote buyer data. Logs keep the
+ * status, the code and the field NAMES.
+ */
+export interface GatewayRefusal {
+  httpStatus: number
+  /** The gateway's own error code, when it sends one. */
+  code: string | null
+  message: string | null
+  fields: { name: string; messages: string[] }[]
+}
+
+/** The refusal a gateway error carries, if any (gateway errors expose it as `refusal`). */
+export function gatewayRefusalOf(err: unknown): GatewayRefusal | null {
+  if (!err || typeof err !== 'object' || !('refusal' in err)) return null
+  const refusal = err.refusal
+  return refusal && typeof refusal === 'object' && 'httpStatus' in refusal ? (refusal as GatewayRefusal) : null
+}
+
+export interface PaymentGateway {
+  /** Registry key, matches gateways.code and the [gateway] URL segment. */
+  readonly name: string
+  /** The vendor's own browser-safe key for the widget, from its credentials; null if absent. */
+  readonly publicKey: string | null
+  initiatePayment(params: InitiateParams): Promise<PaymentInitResult>
+  /**
+   * Direct capture: asks the buyer's phone to confirm the payment. Sends a
+   * real prompt — called once per attempt, never retried, never on reopen.
+   */
+  captureDirect(params: DirectCaptureParams): Promise<void>
+  /**
+   * Authenticated status lookup — the same call serves webhook and polling.
+   * Returns null when no trustworthy status can be produced (unknown reference,
+   * unexpected gateway status, amount mismatch) — always alongside a Sentry
+   * alert, never silently.
+   */
+  getTransactionStatus(externalId: string): Promise<NormalizedStatus | null>
+  normalizeFailureReason(rawCode: string): FailureReason
+}

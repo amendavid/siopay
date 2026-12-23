@@ -26,3 +26,9 @@ export const FailureReason = {
   unknown: 'unknown',
 } as const
 export type FailureReason = (typeof FailureReason)[keyof typeof FailureReason]
+
+// A monetary amount never exists without its currency (PRD §4).
+export interface Money {
+  amount: number
+  currency: string
+}
