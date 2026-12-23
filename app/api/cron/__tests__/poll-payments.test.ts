@@ -2,10 +2,23 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { readFileSync } from 'fs'
 import { resolve } from 'path'
 
+// What the SDK does, in order: check-ins only QUEUED (as withMonitor does), flush sends the queue.
+const sentryOrder: string[] = []
 vi.mock('@sentry/nextjs', () => ({
-  captureException: vi.fn(),
+  captureException: vi.fn(() => sentryOrder.push('exception')),
   captureMessage: vi.fn(),
-  withMonitor: vi.fn((_slug: string, callback: () => unknown) => callback()),
+  withMonitor: vi.fn(async (_slug: string, callback: () => unknown) => {
+    sentryOrder.push('checkin:in_progress')
+    try {
+      const result = await callback()
+      sentryOrder.push('checkin:ok')
+      return result
+    } catch (err) {
+      sentryOrder.push('checkin:error')
+      throw err
+    }
+  }),
+  flush: vi.fn(async () => sentryOrder.push('flush')),
 }))
 import * as Sentry from '@sentry/nextjs'
 
@@ -29,6 +42,7 @@ let savedVercelEnv: string | undefined
 let consoleSpies: ReturnType<typeof vi.spyOn>[] = []
 beforeEach(() => {
   vi.clearAllMocks()
+  sentryOrder.length = 0
   saved = process.env.CRON_SECRET
   process.env.CRON_SECRET = SECRET
   savedVercelEnv = process.env.VERCEL_ENV
@@ -68,6 +82,41 @@ describe('POST /api/cron/poll-payments', () => {
       expect.objectContaining({ schedule: { type: 'crontab', value: '* * * * *' } }),
     )
     nothingLeaked(body)
+  })
+
+  it('production: the closing check-in is SENT before the answer — flushed after "ok", answer held until the flush ends, bounded (fix of 23 Dec)', async () => {
+    let release!: () => void
+    vi.mocked(Sentry.flush).mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+      sentryOrder.push('flush')
+      release = () => resolve(true)
+    }))
+    let answered = false
+    const pending = call(`Bearer ${SECRET}`).then((res) => { answered = true; return res })
+
+    await vi.waitFor(() => expect(Sentry.flush).toHaveBeenCalled())
+    await new Promise((r) => setTimeout(r, 20))
+    expect(answered).toBe(false) // not answered while the check-in is still being sent
+    release()
+    const res = await pending
+
+    expect(res.status).toBe(200)
+    expect(sentryOrder).toEqual(['checkin:in_progress', 'checkin:ok', 'flush'])
+    const [timeout] = vi.mocked(Sentry.flush).mock.calls[0] as [number]
+    expect(timeout).toBeGreaterThan(0)
+    expect(timeout).toBeLessThanOrEqual(2_000)
+  })
+
+  it('production, polling error: the "error" check-in and the exception are flushed before the 500', async () => {
+    mockPoll.mockRejectedValue(new Error('db down'))
+    const res = await call(`Bearer ${SECRET}`)
+    expect(res.status).toBe(500)
+    expect(sentryOrder).toEqual(['checkin:in_progress', 'checkin:error', 'exception', 'flush'])
+  })
+
+  it('outside production: no check-in, so nothing to flush', async () => {
+    process.env.VERCEL_ENV = 'preview'
+    await call(`Bearer ${SECRET}`)
+    expect(Sentry.flush).not.toHaveBeenCalled()
   })
 
   it.each([

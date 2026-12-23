@@ -33,19 +33,27 @@ function isAuthorized(request: Request): boolean {
   return timingSafeEqual(digest(header.slice('Bearer '.length)), digest(configured))
 }
 
+// withMonitor only QUEUES its closing check-in ("ok" / "error"). The SDK's
+// flush-after-response is added to route handlers by its webpack loader, which
+// a Turbopack build (Next 16's default) does not run; Vercel then suspends the
+// function once the response is sent and the closing check-in never leaves —
+// every check-in stayed "in_progress" (23 Dec). Flushed before answering,
+// bounded so the answer is never held for long.
+const CHECKIN_FLUSH_TIMEOUT_MS = 2_000
+
 export async function POST(request: Request) {
   if (!isAuthorized(request)) return Response.json({ error: 'unauthorized' }, { status: 401 })
 
+  // Only the production deployment checks in: a local server, a preview or
+  // a test must never create or feed the monitor.
+  const production = process.env.VERCEL_ENV === 'production'
   try {
-    // Only the production deployment checks in: a local server, a preview or
-    // a test must never create or feed the monitor.
-    const summary =
-      process.env.VERCEL_ENV === 'production'
-        ? await Sentry.withMonitor(MONITOR_SLUG, () => pollDueAttempts(), MONITOR)
-        : await pollDueAttempts()
+    const summary = production ? await Sentry.withMonitor(MONITOR_SLUG, () => pollDueAttempts(), MONITOR) : await pollDueAttempts()
     return Response.json(summary)
   } catch (err) {
     Sentry.captureException(safeError(err))
     return Response.json({ error: 'polling_failed' }, { status: 500 })
+  } finally {
+    if (production) await Sentry.flush(CHECKIN_FLUSH_TIMEOUT_MS)
   }
 }
