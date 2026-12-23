@@ -64,7 +64,10 @@ export async function resolveCaptureStrategies(gatewayCode: string, spaceId: str
     .eq('gateway_code', gatewayCode)
     .eq('gateway_method_strategies.space_gateway_method_preferences.space_id', spaceId)
   query = 'paymentMethodIds' in filter ? query.in('payment_method_id', filter.paymentMethodIds) : query.eq('payment_methods.country_code', filter.countryCode)
-  const { data, error } = await query
+  // Explicit order (decision of 23 Dec): the methods come back in the same
+  // order whatever the PostgREST version. The gateway identifier is unique
+  // per gateway (0034), so the order is total; own columns only, no new syntax.
+  const { data, error } = await query.order('gateway_method_code').order('payment_method_id')
   if (error) throw error
 
   return data.map((row) => {

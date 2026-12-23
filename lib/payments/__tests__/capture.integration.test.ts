@@ -18,7 +18,7 @@ import { createClient } from '@supabase/supabase-js'
 vi.mock('@sentry/nextjs', () => ({ captureException: vi.fn(), captureMessage: vi.fn() }))
 import * as Sentry from '@sentry/nextjs'
 
-import { resolveCaptureStrategy } from '../capture-strategy'
+import { resolveCaptureStrategy, resolveCaptureStrategies } from '../capture-strategy'
 import { startNewAttempt, reopenPayment, AttemptNotRecordedError, CaptureRejectedError, InitiationRejectedError, InvalidPhoneError } from '../checkout-payment'
 import { FedaPayApiError } from '../gateways/fedapay'
 import { upsertTransaction } from '../idempotence'
@@ -252,6 +252,15 @@ describe.skipIf(SKIP)('capture strategy — real DB, simulated gateway', () => {
       expect((await resolveCaptureStrategy(gatewayCode, m.direct, spaceId)).strategy).toBe('direct')
       await setPolicy(m.direct, { allow_vendor_preference: true })
       expect((await resolveCaptureStrategy(gatewayCode, m.direct, spaceId)).strategy).toBe('widget')
+    })
+
+    it('methods come back in an explicit, stable order (gateway identifier), whatever the request order (decision of 23 Dec)', async () => {
+      // Inserted d, w, o; requested in reverse — the answer follows the identifiers.
+      const resolved = await resolveCaptureStrategies(gatewayCode, spaceId, { paymentMethodIds: [m.other, m.widgetOnly, m.direct] })
+      const expected = [code.direct, code.other, code.widgetOnly].sort()
+      expect(resolved.map((r) => r.gatewayMethodCode)).toEqual(expected)
+      const again = await resolveCaptureStrategies(gatewayCode, spaceId, { paymentMethodIds: [m.direct, m.widgetOnly, m.other] })
+      expect(again.map((r) => r.gatewayMethodCode)).toEqual(expected)
     })
 
     it('no configuration → widget (no capability at all, or capability without policy)', async () => {
