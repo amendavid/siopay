@@ -16,7 +16,9 @@ Résumé ; le détail et les règles d'application sont dans `AGENTS.md` (« Pai
 - **Méthode payée différente de la méthode initiée** : paiement validé par le GET authentifié (montant et devise contrôlés) ; la méthode rapportée par la passerelle est seulement affichée, jamais utilisée pour valider (décision d'Amen du 9 déc.).
 - **Désactiver une méthode dans SioPay ne bloque que la capture directe** ; le widget propose ce que la passerelle affiche (décision d'Amen du 9 déc.).
 - **Aucun frais calculé ni affiché par SioPay** : les frais acheteur sont ceux que la passerelle affiche elle-même (décision d'Amen du 8 déc.).
-- **Tests d'intégration et migrations via les branches Supabase**, jamais sur la production (décision d'Amen du 9 déc.).
+- **Tests d'intégration et migrations via les branches Supabase**, jamais sur la production (décision d'Amen du 9 déc.) ; **tout se teste en ligne, jamais en local** (décision d'Amen du 23 déc.).
+- **Migrations en production** (décision d'Amen du 23 déc.) : appliquées **juste avant** la fusion, et seulement si elles sont **additives** (l'ancien code en production fonctionne sans elles).
+- **Tant que production et branches n'ont pas la même version de PostgREST** (23 déc. : 14.5 / 17.2) : avant toute fusion qui touche au chemin de paiement, rejouer ses requêtes PostgREST en lecture sur la production (décision d'Amen du 23 déc. ; détail dans `AGENTS.md`).
 
 ---
 
@@ -264,11 +266,11 @@ lib/rate-limit.ts                               ← rate limiting basique (rempl
 - [ ] SioPay correct quels que soient les événements cochés par le vendeur (tous, certains, aucun, aucun webhook) ; `approved` / `declined` / `canceled` sont une recommandation, jamais une condition (décision d'Amen du 22 déc.) — limite connue et acceptée : une sœur `expired` n'est suivie que par le webhook
 
 **Avant fusion de la PR n° 2** (même liste que dans `AGENTS.md`, tenue à jour aux deux endroits) :
-- [ ] `supabase/config.toml` construit depuis les réglages de **production** (lecture autorisée par Amen), liste des écarts aux valeurs par défaut relue ligne à ligne.
-- [ ] Alignement de version PostgREST entre la production (14.17) et les branches (17.2) — `lib/db/types.ts` a été généré depuis la branche.
+- [x] `supabase/config.toml` construit depuis les réglages de **production** (lecture A4 du 23 déc.), écarts aux valeurs par défaut relus et validés par Amen le 23 déc. ; `site_url` = `https://app.siopay.io`, redirections `https://app.siopay.io/**` et `https://*-amen-nocode.vercel.app/**` (réglées en production par Amen, vérifiées en GET le 23 déc.).
+- [x] Version PostgREST : production **14.5**, branches 17.2 (relevé du 23 déc.). **Aucune mise à jour proposée** pour la production (« Upgrade project » n'apparaît pas tant que Supabase ne rend pas le projet éligible) : on fusionne avec 14.5 (décision d'Amen du 23 déc.). `lib/db/types.ts` a été généré depuis la branche (`PostgrestVersion: "17.2"`, effet sur le typage seulement).
 - [x] Preuve du polling sur la branche de préversion (étape 0, décision d'Amen du 22 déc.) : faite le 22 déc. — voir « Polling autonome (S4) ».
-- [ ] **Ordre imposé** : migrations 0038 et 0039 appliquées en **production AVANT la fusion** (aperçu `db push --dry-run` puis application, autorisation nommée) — le code fusionné lit les colonnes de 0038 et Vercel le déploie dès la fusion, alors que « Deploy to production » est OFF.
-- [ ] Vérifier en lecture sur la production que les requêtes à filtre imbriqué (`resolveCaptureStrategies`) passent sous PostgREST 14.17.
+- [ ] Migrations 0038 et 0039 appliquées en production **juste avant** la fusion (règle du 23 déc. : toutes deux additives — l'ancien code de production fonctionne sans elles ; aperçu `db push --dry-run` puis application, autorisation nommée) — le code fusionné lit les colonnes de 0038 et Vercel le déploie dès la fusion, alors que « Deploy to production » est OFF. 0039 installe `pg_cron` et `pg_net`, absentes de la production (extensions relevées le 23 déc. : `pgcrypto` 1.3, `uuid-ossp` 1.1, `pg_stat_statements` 1.11, `supabase_vault` 0.3.1, `plpgsql` ; branche : `supabase_vault` 0.3.2).
+- [x] Requêtes PostgREST du chemin de paiement rejouées en lecture sur la production (23 déc., PostgREST 14.5) : `resolveCaptureStrategies` (par pays et par identifiants), `credentialForReference`, `pollDueAttempts`, `expireIfSessionPaid`, `loadPrice` → toutes en 200 ; seules les lectures des colonnes de 0038 échouent (`42703`), ce que 0038 corrige. À **refaire** avant la fusion si le chemin de paiement change d'ici là (règle du 23 déc.).
 - [ ] Variables Vercel **Production** : `CRON_SECRET` (même valeur que le secret Vault `siopay_cron_secret` de production) et `ENCRYPTION_KEY` présentes ; `ENABLE_TEST_CHECKOUT` **absente**.
 - [ ] pg_cron + Vault en production : secrets nommés `siopay_cron_secret` et `siopay_app_url` (`https://app.siopay.io`, sans en-tête de contournement : domaine personnalisé non protégé), puis `cron.schedule` du polling (`POST /api/cron/poll-payments`) **juste après** la fusion, une fois le déploiement de production prêt ; preuve par `cron.job_run_details` et `net._http_response`.
 - [ ] Moniteur Sentry Crons `poll-payments` : désactivé (Disable) le 21 déc. — à **réactiver À LA MAIN** à la fusion.
@@ -278,6 +280,10 @@ lib/rate-limit.ts                               ← rate limiting basique (rempl
 - [ ] Variables Supabase dans Vercel en « All Environments » : à repasser en **Production seule**.
 - [ ] Purge dans Sentry des données personnelles reçues entre le 21 déc. 16 h 17 et le correctif de collecte (Amen).
 - [ ] Migration vers les clés Supabase **publishable / secret** (à la place de `anon` / `service_role`) avant début 2027.
+
+**Après fusion de la PR n° 2**
+
+- [ ] Mettre la production à jour (PostgREST, Postgres) **dès que Supabase propose « Upgrade project »**, tant qu'il n'y a pas d'utilisateurs (décision d'Amen du 23 déc.).
 
 ---
 
