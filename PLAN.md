@@ -274,8 +274,6 @@ lib/rate-limit.ts                               ← rate limiting basique (rempl
 - [ ] Variables Vercel **Production** : `CRON_SECRET` (même valeur que le secret Vault `siopay_cron_secret` de production) et `ENCRYPTION_KEY` présentes ; `ENABLE_TEST_CHECKOUT` **absente**.
 - [ ] pg_cron + Vault en production : secrets nommés `siopay_cron_secret` et `siopay_app_url` (`https://app.siopay.io`, sans en-tête de contournement : domaine personnalisé non protégé), puis `cron.schedule` du polling (`POST /api/cron/poll-payments`) **juste après** la fusion, une fois le déploiement de production prêt ; preuve par `cron.job_run_details` et `net._http_response`.
 - [ ] Moniteur Sentry Crons `poll-payments` : désactivé (Disable) le 21 déc. — à **réactiver À LA MAIN** à la fusion.
-- [ ] `tracesSampleRate` : à décider avant d'activer le cron de production — à 1, le seul cron produit 1 440 traces/jour (~43 000/mois), au-delà du quota de traces probable du forfait gratuit Sentry (à lire dans Sentry). `PLAN.md` prévoit 0,1 en S17.
-- [ ] Webhook FedaPay de production `https://app.siopay.io/api/webhooks/fedapay` ajouté (sans contournement), en plus de l'existant ; webhook #12790 de la préversion supprimé à la clôture de la branche, secret de contournement Vercel régénéré (FedaPay le détient dans un en-tête de ce webhook).
 - [ ] Intégration Supabase ↔ GitHub : « Deploy to production » reste **OFF**.
 - [ ] Variables Supabase dans Vercel en « All Environments » : à repasser en **Production seule**.
 - [ ] Purge dans Sentry des données personnelles reçues entre le 21 déc. 16 h 17 et le correctif de collecte (Amen).
@@ -284,6 +282,10 @@ lib/rate-limit.ts                               ← rate limiting basique (rempl
 **Après fusion de la PR n° 2**
 
 - [ ] Mettre la production à jour (PostgREST, Postgres) **dès que Supabase propose « Upgrade project »**, tant qu'il n'y a pas d'utilisateurs (décision d'Amen du 23 déc.).
+- [ ] **Preuve en production = le cron seulement** (décision d'Amen du 23 déc.) : exécutions `succeeded` et réponses HTTP 200 du polling, check-ins du moniteur Sentry `poll-payments`. Aucun paiement réel à cette fusion (page de test désactivée en production, aucun vendeur ni clé FedaPay en production) : **premier vrai paiement en production avec le checkout de S7**.
+- [ ] À la clôture de la branche, après la fusion : supprimer le webhook FedaPay #12790 de la préversion et régénérer le secret de contournement Vercel (FedaPay le détient dans un en-tête de ce webhook).
+- [ ] Webhook FedaPay de production (`https://app.siopay.io/api/webhooks/fedapay`, sans contournement, en plus des webhooks existants) : **reporté au premier vendeur réel** (décision d'Amen du 23 déc.).
+- Nettoyage des lignes d'audit de test laissées en production avant le 9 déc. : **refusé pour l'instant** (décision d'Amen du 23 déc.).
 
 ---
 
@@ -830,7 +832,7 @@ app/(dashboard)/customers/[id]/page.tsx    ← enrichi
 
 5. **Tests de charge** — k6 ou artillery sur les endpoints publics. Objectif : pas de dégradation visible sous 50 req/s.
 
-6. **Sentry** — traiter les erreurs critiques remontées depuis S4. Ajuster `tracesSampleRate` à 0.1.
+6. **Sentry** — traiter les erreurs critiques remontées depuis S4. *(`tracesSampleRate` : fait le 23 déc., avant la fusion de S4 — `tracesSampler` à 0,1, 0 pour le cron.)*
 
 **Modules concernés :**
 ```
@@ -850,7 +852,8 @@ next.config.ts                  ← headers de sécurité
 - [ ] Headers de sécurité HTTP configurés (HSTS, CSP, X-Frame-Options)
 - [ ] Rate limiting Upstash actif sur tous les endpoints publics (remplace le compteur en mémoire de S4) — la route webhook garde la règle du 22 déc. : toujours 200, jamais 429, webhook non traité au-delà du seuil
 - [ ] Tests de charge validés (pas de dégradation sous 50 req/s)
-- [ ] Erreurs Sentry critiques traitées, `tracesSampleRate` à 0.1
+- [ ] Erreurs Sentry critiques traitées
+- [x] Traces Sentry à 0,1, jamais le cron de polling (`tracesSampler`, 23 déc.)
 
 ---
 
