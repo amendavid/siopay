@@ -267,7 +267,7 @@ Règles applicables à chaque contribution :
 | Passerelle | Documentation officielle |
 |---|---|
 | FedaPay | https://docs.fedapay.com/fr/api-reference/introduction |
-| FeexPay | à ajouter à son arrivée (S5) |
+| FeexPay | https://docs.feexpay.me/ (API v2) |
 | PayDunya | à ajouter à son arrivée (repli S5) |
 
 **FedaPay — widget (Checkout.js)** : la page officielle Checkout.js demande d'autoriser le domaine du site dans le compte FedaPay ; **prouvé en réel le 21 déc. : le widget fonctionne sur un domaine jamais déclaré** (préversion Vercel). Ne pas ajouter cette exigence. À l'ouverture, `checkout.js` soumet un formulaire POST (`site_domain`, `public_key`, `environment`, `transaction[id]`…) à `https://checkout.fedapay.com` dans une iframe ; « Modèle V1::Account non trouvé » = clé publique non reconnue (voir les faits prouvés).
