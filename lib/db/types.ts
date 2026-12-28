@@ -12,6 +12,31 @@ export type Database = {
   __InternalSupabase: {
     PostgrestVersion: "17.2"
   }
+  graphql_public: {
+    Tables: {
+      [_ in never]: never
+    }
+    Views: {
+      [_ in never]: never
+    }
+    Functions: {
+      graphql: {
+        Args: {
+          extensions?: Json
+          operationName?: string
+          query?: string
+          variables?: Json
+        }
+        Returns: Json
+      }
+    }
+    Enums: {
+      [_ in never]: never
+    }
+    CompositeTypes: {
+      [_ in never]: never
+    }
+  }
   public: {
     Tables: {
       account_plans: {
@@ -679,6 +704,13 @@ export type Database = {
             referencedRelation: "gateway_methods"
             referencedColumns: ["gateway_code", "payment_method_id"]
           },
+          {
+            foreignKeyName: "gateway_method_strategies_gateway_strategy_fkey"
+            columns: ["gateway_code", "strategy"]
+            isOneToOne: false
+            referencedRelation: "gateway_strategies"
+            referencedColumns: ["gateway_code", "strategy"]
+          },
         ]
       }
       gateway_methods: {
@@ -724,10 +756,47 @@ export type Database = {
           },
         ]
       }
+      gateway_strategies: {
+        Row: {
+          created_at: string
+          gateway_code: string
+          id: string
+          initiation_mode: string
+          strategy: string
+          updated_at: string
+        }
+        ComputedFields: never
+        Insert: {
+          created_at?: string
+          gateway_code: string
+          id?: string
+          initiation_mode: string
+          strategy: string
+          updated_at?: string
+        }
+        Update: {
+          created_at?: string
+          gateway_code?: string
+          id?: string
+          initiation_mode?: string
+          strategy?: string
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "gateway_strategies_gateway_code_fkey"
+            columns: ["gateway_code"]
+            isOneToOne: false
+            referencedRelation: "gateways"
+            referencedColumns: ["code"]
+          },
+        ]
+      }
       gateways: {
         Row: {
           code: string
           created_at: string
+          direct_phone_includes_dial_code: boolean
           direct_phone_keeps_national_prefix: boolean
           is_active: boolean
           logo_url: string | null
@@ -738,6 +807,7 @@ export type Database = {
         Insert: {
           code: string
           created_at?: string
+          direct_phone_includes_dial_code?: boolean
           direct_phone_keeps_national_prefix?: boolean
           is_active?: boolean
           logo_url?: string | null
@@ -747,6 +817,7 @@ export type Database = {
         Update: {
           code?: string
           created_at?: string
+          direct_phone_includes_dial_code?: boolean
           direct_phone_keeps_national_prefix?: boolean
           is_active?: boolean
           logo_url?: string | null
@@ -1365,10 +1436,11 @@ export type Database = {
           capture_strategy: string | null
           created_at: string
           currency: string
-          external_id: string
+          external_id: string | null
           failure_reason: string | null
           gateway_credential_id: string | null
           id: string
+          initiation_mode: string
           next_poll_at: string
           payment_method_id: string | null
           payment_status: string
@@ -1387,10 +1459,11 @@ export type Database = {
           capture_strategy?: string | null
           created_at?: string
           currency: string
-          external_id: string
+          external_id?: string | null
           failure_reason?: string | null
           gateway_credential_id?: string | null
           id?: string
+          initiation_mode?: string
           next_poll_at?: string
           payment_method_id?: string | null
           payment_status?: string
@@ -1408,10 +1481,11 @@ export type Database = {
           capture_strategy?: string | null
           created_at?: string
           currency?: string
-          external_id?: string
+          external_id?: string | null
           failure_reason?: string | null
           gateway_credential_id?: string | null
           id?: string
+          initiation_mode?: string
           next_poll_at?: string
           payment_method_id?: string | null
           payment_status?: string
@@ -1672,6 +1746,9 @@ export type CompositeTypes<
     : never
 
 export const Constants = {
+  graphql_public: {
+    Enums: {},
+  },
   public: {
     Enums: {},
   },

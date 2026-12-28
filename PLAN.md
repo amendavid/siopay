@@ -333,6 +333,7 @@ tests/fixtures/<passerelle>/
 - [ ] Essais réels du Direct en préversion, chacun décrit et autorisé par Amen avant lancement (décision du 24 déc.), MTN Bénin : 100 F payé ; 100 F refusé sur le téléphone ; solde insuffisant (500 000 F, pour observer le code `LOW_BALANCE…`) ; nouvelle tentative dans la même session après un échec ; webhook (URL de la préversion mise par Amen dans le menu Webhook de FeexPay, à la demande)
 - [ ] Essai réel FedaPay en préversion (décision d'Amen du 28 déc.) : 100 F en MTN Bénin, pour prouver la non-régression du noyau modifié ; décrit et autorisé avant lancement
 - [ ] Polling FeexPay prouvé sur la branche, recherche par `callback_info` comprise (décision d'Amen du 28 déc.) : pg_cron et secrets Vault de la branche préparés comme pour S4, sans jamais afficher de secret
+- [ ] À la fusion de la PR n° 5 : supprimer la branche Supabase `feat/s5-feexpay-direct` (créée à la main le 28 déc., facturée à l'heure ; décision d'Amen du 28 déc.) et les variables Vercel limitées à cette branche git
 - [ ] *(tranche 2, ne conditionne pas le Jalon 1)* Redirection de méthode : Wave et Orange (Sénégal, Côte d'Ivoire), Moov Côte d'Ivoire et Yas Sénégal inscrites et actives ; architecture prouvée par de vrais paiements sur quelques-unes
 - [ ] Mapping des statuts unifié entre les deux gateways
 - [ ] `failure_reason` normalisé sur les deux : `insufficient_balance`, `operator_timeout`, `user_cancelled`, `invalid_number`, `unknown`

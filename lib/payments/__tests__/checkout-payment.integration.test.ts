@@ -283,7 +283,7 @@ describe.skipIf(SKIP)('reopenPayment / startNewAttempt / onWidgetClosed — real
       const sess = await createSession()
       const result = await startNewAttempt(sess, randomUUID(), deps())
 
-      expect(Object.keys(result).sort()).toEqual(['environment', 'kind', 'publicKey', 'transactionId'])
+      expect(Object.keys(result).sort()).toEqual(['environment', 'gatewayTransactionId', 'kind', 'publicKey'])
       const text = JSON.stringify(result)
       for (const leaked of [PAYMENT_TOKEN, PAYMENT_URL, 'Link', 'description', 'amount']) {
         expect(text).not.toContain(leaked)

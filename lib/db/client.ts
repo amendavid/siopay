@@ -1,5 +1,5 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
-import type { Database } from "./pending-types";
+import type { Database } from "./types";
 
 function requireEnv(name: string): string {
   const value = process.env[name];

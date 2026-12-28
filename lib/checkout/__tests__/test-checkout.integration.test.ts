@@ -246,6 +246,7 @@ describe.skipIf(SKIP)('test checkout page — real DB', () => {
         // widget-only and disabled-direct methods go through the widget; the
         // other country's direct method is not offered to this buyer
         directChoices: [{ paymentMethodId: m.direct, name: `Zeta direct ${ts}` }],
+        widgetAvailable: true,
       })
     })
 
@@ -304,8 +305,9 @@ describe.skipIf(SKIP)('test checkout page — real DB', () => {
       const bjTables = await count(bj)
       const tgTables = await count(tg)
 
-      // session, link, buyer, gateway credential, then ONE strategies read.
-      expect(bjTables.sort()).toEqual(['checkout_sessions', 'customers', 'gateway_credentials', 'gateway_methods', 'payment_links'])
+      // session, link, buyer, gateway credential, then ONE strategies read
+      // and ONE read of what the gateway can do (is there a widget?).
+      expect(bjTables.sort()).toEqual(['checkout_sessions', 'customers', 'gateway_credentials', 'gateway_methods', 'gateway_strategies', 'payment_links'])
       expect(tgTables.sort()).toEqual(bjTables)
       for (const table of ['gateway_method_strategies', 'gateway_method_policies', 'space_gateway_method_preferences']) {
         expect(bjTables).not.toContain(table)
