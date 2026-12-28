@@ -20,7 +20,7 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
    - Le montant vient toujours de notre base, jamais du navigateur ; comparaison sur `amount`, jamais `amount_debited`.
    - Jamais de token, clé ou objet de transaction brut dans les logs, Sentry, réponses.
    - SioPay n'appelle jamais un endpoint de débit, de transfert sortant ni de remboursement, sur aucune passerelle ; il ne fait que créer des encaissements et lire leur statut. On ne peut pas garantir que la clé d'un vendeur ne permet pas de débiter. (décision d'Amen du 19 déc.)
-   - Jamais de ligne de transaction avec `external_id` vide.
+   - Jamais de ligne de transaction avec `external_id` vide, **sauf en méthode 2** (un seul appel, ex. FeexPay), le temps d'obtenir la référence, et jamais sur un paiement réussi (décision d'Amen du 24 déc., garantie par la base).
 4. **Tout rapport** contient une section « Invariants touchés » et une section « NON FAIT / ÉCARTS ».
 5. **Origine des règles** : une règle n'entre dans `AGENTS.md` que si le prompt la présente comme une décision d'Amen.
 
@@ -274,6 +274,43 @@ Règles applicables à chaque contribution :
 
 **FedaPay — capture directe (paiement sans redirection)** : `POST https://api.fedapay.com/v1/{mode}`, corps `{ "token": "<jeton de la transaction>", "phone_number": { "number": "<numéro>", "country": "<code pays>" } }`, `mode` = l'identifiant de la méthode dans notre table des capacités (`mtn_open`, `moov`, `sbin`, `mtn_ci`, `togocel`, `moov_tg`, `free_sn`). Vérifié dans le guide officiel « Gestion des collectes » (exemple `POST https://sandbox-api.fedapay.com/v1/METHODE_PAIEMENT`) et par l'intégration FedaPay existante d'Amen. **Attention** : la page de référence « Send payment to user » indique `/v1/transactions/{mode}` — ce chemin a répondu **HTTP 404 en réel** (21 déc., MTN et Moov Bénin). Le nouvel endpoint reste à prouver par un paiement réel. Un `mode` est un identifiant simple (`^[a-z0-9_]+$`), jamais le nom d'une autre ressource FedaPay (`payouts` surtout, qui est un débit) : refusé avant tout appel.
 
+## FeexPay : décisions et faits prouvés (24 déc. 2026)
+
+### Décisions d'Amen (24 déc.)
+
+- **Hôte** : `https://api-v2.feexpay.me`, live uniquement (clés `fp_` ; une clé de test `test_` est refusée).
+- **Deux méthodes d'initiation, déclarées en données** par couple (passerelle, stratégie) et **figées sur la transaction** :
+  - **Méthode 1** (FedaPay) : création chez la passerelle, puis capture. La ligne est écrite après la création, avec l'`external_id`.
+  - **Méthode 2** (FeexPay) : **un seul appel**, qui fait sonner le téléphone. La ligne est écrite **avant** l'appel, sans référence ; notre id de transaction part dans `callback_info` ; la référence est écrite dès la réponse. **Jamais de renvoi automatique**, même si le résultat est incertain.
+- **`external_id` vide** : seulement en méthode 2, le temps d'obtenir la référence, et jamais sur une tentative `succeeded` (garanti par la base).
+- **Référence manquante** : recherchée par `GET …/single/status/{notre id}?by=callback_info` à chaque passage du polling, à la réouverture et avant une nouvelle tentative. Elle n'est rattachée que si `callback_info`, montant, devise **et** boutique (celle du vendeur) correspondent ; sinon alerte Sentry et expiration normale. Le webhook ne rattache jamais rien : `webhook.ts` et `webhook-schemas.ts` ne changent pas.
+- **Refus clair** : recherche par `callback_info` au bout de **3 s environ** (en réel, la transaction n'a été trouvée que 2 s après la réponse), puis `failed` si rien n'existe ; sinon la tentative reste en attente.
+- **Tentative sœur sans référence** : recherche par `callback_info` **avant** de l'expirer. Si un paiement est trouvé, il suit le chemin normal (vérification complète, puis double paiement enregistré et signalé s'il y a lieu).
+- **Expiration d'une tentative de méthode 2 sans référence** : alerte Sentry.
+- **XOF uniquement** en V1 pour FeexPay, contrôlé par nous **avant** l'appel. La devise est **obligatoire** dans le GET : absente → vérification refusée, avec alerte.
+- **Notre id de transaction n'est jamais exposé au navigateur ni à l'acheteur** (au vendeur seulement), toutes passerelles confondues, avec un test de non-fuite. Dans la réponse du widget, l'id de la passerelle s'appelle `gatewayTransactionId`.
+- **« Autre moyen de paiement » est masqué** pour une passerelle sans widget (FeexPay), et refusé côté serveur.
+- **Méthode désactivée** : jamais proposée chez une passerelle qui n'a pas de widget.
+- **Méthodes directes** : MTN, Moov et Celtiis Bénin, TMoney et Moov Togo, MTN Côte d'Ivoire sont inscrites ; **seule MTN Bénin est active**, les 5 autres restent inactives jusqu'à un paiement réel (décision 26).
+- **Méthodes à OTP** (Coris, BMO, Orange Burkina) : écartées. **Le Burkina n'est pas dans la V1.**
+- **Redirection de méthode** (Wave, Orange…) : dans S5, **en seconde tranche**, après le Direct. Brique générique : même chemin que la méthode 2, plus l'URL renvoyée au navigateur, la page de retour (elle ne croit rien, elle revérifie par GET) et la réouverture de la **même** URL. `wave_sn` et `orange_sn` : prouvées par de vrais paiements, puis activées. Wave et Orange Côte d'Ivoire : inscrites, inactives jusqu'à un paiement réel. Chaque essai est décrit à Amen et autorisé avant d'être lancé.
+- **Causes d'échec** : voir le tableau ci-dessous.
+
+### Faits prouvés en réel (24 déc.)
+
+- `POST /api/transactions/public/requesttopay/mtn` : HTTP **202** en 2,6 s, `status: "PENDING"`, `reference` et `callback_info` renvoyés. Numéro attendu **avec l'indicatif** (229 + 10 chiffres).
+- `GET /api/transactions/public/single/status/{référence}` : `reference`, `amount` (montant demandé ; 102 F débités pour 100), `currency`, `shop`, `callback_info`, `status`, `reason`. La recherche `?by=callback_info` fonctionne.
+- **Référence inconnue : HTTP 404 avec `status: "FAILED"` et `code: "NOT_FOUND"` dans le corps.** Ne **jamais** lire ce `FAILED` comme un échec de paiement : le statut n'est lu que sur un HTTP 200 dont la référence correspond.
+- Clé bloquée : HTTP 401 `API_KEY_BLOCKED`.
+- Une demande avec un numéro sans indicatif est acceptée, puis échoue avec `PAYER_NOT_FOUND`.
+
+#### Codes d'échec FeexPay
+
+| `reason` | Origine | `failure_reason` SioPay |
+|---|---|---|
+| `PAYER_NOT_FOUND` | observé en réel le 24 déc. (MTN Bénin, numéro sans indicatif) | `invalid_number` |
+| `LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED` | documentation, non observé | `unknown` jusqu'à observation |
+
 ## Paiements : règles prouvées (8 déc. 2026)
 
 Établies par un spike contre l'API FedaPay **live** (aucune hypothèse de doc) et appliquées dans `lib/payments/checkout-payment.ts`, `lib/payments/gateways/fedapay/`, `app/api/checkout/[sessionId]/payment/`. Ne pas assouplir une règle sans refaire la preuve contre l'API réelle.
@@ -319,11 +356,11 @@ Règles applicables à chaque contribution :
 
 ### Obligations et interdits
 
-1. **Ordre d'initiation** : générer notre id de transaction en mémoire → appeler la passerelle (montant lu dans **notre** base, `merchant_reference` = notre id, infos client) → insérer la ligne avec les **deux** identifiants via `upsertTransaction`. Jamais de ligne avec `external_id` vide. Jamais de montant fourni par le navigateur.
+1. **Ordre d'initiation (méthode 1, ex. FedaPay ; la méthode 2 est décrite dans la section FeexPay)** : générer notre id de transaction en mémoire → appeler la passerelle (montant lu dans **notre** base, `merchant_reference` = notre id, infos client) → insérer la ligne avec les **deux** identifiants via `upsertTransaction`. Jamais de ligne avec `external_id` vide. Jamais de montant fourni par le navigateur.
 2. **Crash entre l'appel passerelle et l'insertion** (ex. session close entre-temps, trigger 0018) : `AttemptNotRecordedError` + Sentry avec notre id et l'`external_id`, rien d'autre.
 3. **`merchant_reference` en double** : erreur classée (`DuplicateMerchantReferenceError`), aucune ligne créée, **jamais** de nouvel essai avec la même référence.
 4. **Token de paiement** : gardé en mémoire dans la requête de création. Jamais stocké en base, jamais loggé, jamais envoyé au navigateur.
-5. **Réponse widget au navigateur** : uniquement l'id de transaction passerelle, la clé **publique** du vendeur (lue dans ses `gateway_credentials`, jamais une variable d'environnement globale) et l'`environment`, **toujours `live`**, fixé par le serveur (décision d'Amen du 21 déc. : SioPay ne construit jamais pour la sandbox) — le navigateur ne le choisit jamais. Ni montant, ni description, ni token. Ne **jamais** passer `amount` ni `description` au widget.
+5. **Réponse widget au navigateur** : uniquement l'id de transaction passerelle (`gatewayTransactionId`), la clé **publique** du vendeur (lue dans ses `gateway_credentials`, jamais une variable d'environnement globale) et l'`environment`, **toujours `live`**, fixé par le serveur (décision d'Amen du 21 déc. : SioPay ne construit jamais pour la sandbox) — le navigateur ne le choisit jamais. Ni montant, ni description, ni token. Ne **jamais** passer `amount` ni `description` au widget.
 6. **Une session porte plusieurs tentatives ; ne jamais bloquer une nouvelle tentative parce qu'une précédente est pending ; vérifier par GET avant de créer ; rouvrir ≠ réessayer ; double clic neutralisé par `attempt_key` ; le double paiement se détecte et se signale.** Concrètement :
    - **Cause d'échec transmise** (décision d'Amen du 22 déc.) : toute réponse `new_attempt_required` qui concerne une tentative `failed` inclut `failureReason`, avec la **valeur normalisée seulement** (`insufficient_balance`, `operator_timeout`, `user_cancelled`, `invalid_number`, `unknown`), jamais le texte de la passerelle ; aucune pour une tentative `expired`. Les messages par cause viennent en S7 ; la page de test affiche la valeur brute.
    - **Rouvrir** (`reopenPayment`, `POST .../payment/reopen`) ne crée **jamais** de tentative. Tentative terminale chez nous → aucun appel sortant (`succeeded` → « déjà payé » ; `failed`/`expired` → « nouvelle tentative requise »). Sinon GET : `pending` → la **même** transaction ; `approved` → « déjà payé », session `reussie` ; échec/expirée → « nouvelle tentative requise ».
@@ -383,7 +420,7 @@ Le webhook n'est qu'un signal qui peut ne jamais arriver : chaque tentative acti
   - **Préférence vendeur** (par espace) : table prévue, vide en V1, prise en compte seulement si la politique admin l'autorise ; elle aussi bornée par les capacités.
 - **Une seule fonction décide** : `resolveCaptureStrategy(passerelle, méthode, espace)` = préférence vendeur autorisée → politique admin → widget si possible. Aucun nom de pays ou d'opérateur en dur.
 - **Stratégie figée** sur chaque transaction à sa création (`transactions.capture_strategy`). Réouverture, polling et webhook lisent la transaction, **jamais** la configuration du moment : une tentative créée en direct reste traitée en direct après un passage de la politique en widget.
-- **Désactiver une méthode** dans SioPay ne bloque que la capture directe. Le widget n'est pas restreint : il propose ce que la passerelle affiche.
+- **Désactiver une méthode** dans SioPay bloque la capture directe et la redirection. Le widget n'est pas restreint : il propose ce que la passerelle affiche. Chez une passerelle **sans widget**, une méthode désactivée n'est pas proposée du tout (décision d'Amen du 24 déc.).
 - **Capture directe** : la ligne est insérée **avant** la capture ; la capture (2e appel avec le `payment_token`) se fait dans la **même requête** que la création, le token restant en mémoire ; **aucune nouvelle tentative automatique** ; réponse au navigateur `{ awaitingConfirmation: true }` ; une réouverture d'une tentative directe ne capture **jamais** (elle répondrait par une seconde demande sur le téléphone).
 - **Paiement avec une autre méthode que celle initiée** (ex. MTN initié, Moov utilisé) : validé dès que l'`external_id` correspond et que le GET authentifié confirme le paiement, montant et devise toujours contrôlés.
 - **Résultat de l'appel de capture directe** (décision d'Amen du 9 déc.), classé par une fonction unique, `classifyCaptureError` (`lib/payments/capture-outcome.ts`), réutilisable par toute passerelle :
@@ -403,7 +440,7 @@ Le webhook n'est qu'un signal qui peut ne jamais arriver : chaque tentative acti
   - **Carte bancaire** : toujours en redirection, proposée seulement si le vendeur déclare qu'elle est active sur son compte de passerelle. Pas pour S4/S5.
 - **Notre identifiant chez la passerelle** (décision d'Amen du 19 déc.) : il passe par le paramètre dédié de la passerelle (ex. FedaPay `merchant_reference`) ou, à défaut, en custom data. La donnée sûre reste la référence de la passerelle (`external_id`), seule garantie dans le webhook.
 
-- **Méthodes proposées filtrées par le pays de l'acheteur** (décision d'Amen du 21 déc.) : seules les méthodes du pays choisi par l'acheteur sont proposées, d'après nos données (`payment_methods.country_code`), jamais un nom de pays en dur ; « Autre moyen de paiement » (widget) reste **toujours** proposé.
+- **Méthodes proposées filtrées par le pays de l'acheteur** (décision d'Amen du 21 déc.) : seules les méthodes du pays choisi par l'acheteur sont proposées, d'après nos données (`payment_methods.country_code`), jamais un nom de pays en dur ; « Autre moyen de paiement » (widget) reste proposé pour toute passerelle qui a un widget ; **masqué** sinon, ex. FeexPay (décision d'Amen du 24 déc.).
 
 ### Décisions de principe
 
@@ -413,6 +450,14 @@ Le webhook n'est qu'un signal qui peut ne jamais arriver : chaque tentative acti
 - **2e passerelle : ordre FeexPay → PayDunya → FedaPay + passerelle factice de contrat** (décision d'Amen du 19 déc.). **FeexPay** est prioritaire, à qualifier (API réelle) avant toute ligne de code en S5. PayDunya, écarté le 8 déc. (instabilité, coupure d'API sans préavis, liste blanche d'IP), a levé l'obligation d'IP fixe (réponse de son support) : si FeexPay échoue à la qualification, PayDunya devient le repli, soumis à la **même grille** (dont un vrai appel API depuis Vercel, sans démarche préalable). FedaPay seule + passerelle factice de contrat n'est plus que le **dernier recours**. PayDunya reste une piste d'intégration après la V1.
 - **Abandon = statut de session, jamais de tentative** (décision d'Amen du 19 déc.) : statut marketing plus que technique — le client, après une ou plusieurs tentatives dans une même session, a fini par renoncer à l'achat (`checkout_sessions.status = abandonnee`). Une tentative expire simplement (`expired`, point de vue de la passerelle). Règle exacte de détection à décider avec Amen au début de S7.
 - **Stratégie de capture par couple (passerelle, méthode)**, trois stratégies : `direct` (paiement initié par le serveur), `widget` (widget de la passerelle sur une transaction créée côté serveur), `redirect` (page hébergée de la passerelle). Détail des trois couches et de la résolution : « Stratégie de capture » ci-dessus.
+
+### Pistes écartées et pourquoi
+
+- **FeexLink (page de paiement hébergée de FeexPay) : abandonné pour le moment** (décision d'Amen du 24 déc.). Conséquence : « Autre moyen de paiement » reste **masqué** pour FeexPay.
+  - **Pourquoi** : un lien ne peut pas expirer dans notre fenêtre de suivi (30 min). `expireIn` est en **jours**, minimum 1 (la documentation annonce des minutes ; confirmé par le support FeexPay le 24 déc. ; prouvé : `expireIn: 25` → `expires_at` 25 jours plus tard) ; ni expiration en minutes, ni désactivation d'un lien par API (« pas encore prévu », support). Un acheteur pourrait donc payer bien après la fin de notre suivi.
+  - **Faits prouvés en réel** (24 déc., deux liens payés en MTN Bénin) : création par `POST /api/feexlinks/generate` (`/api/feexlink/api-create` → 404 sur `api-v2.feexpay.me`) ; la référence du lien ne donne **pas** le statut du paiement (404, même payé) ; `callback_info` est accepté à la création mais **ignoré** (`null` sur le paiement) ; `description` est affichée à l'acheteur, y compris dans l'URL ; la page propose le Congo Brazzaville (XAF).
+  - **Suivi possible, prouvé** : `GET /api/feexlinks/status/{description}?shop=<id de boutique>` renvoie les paiements du lien (`uses_log` : référence, montant, statut, cause) ; la référence du paiement s'interroge ensuite par le GET de statut habituel.
+  - **À réexaminer** si FeexPay ajoute une expiration en minutes ou la désactivation d'un lien par API.
 
 ---
 
