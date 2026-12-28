@@ -1,11 +1,12 @@
 import * as Sentry from '@sentry/nextjs'
 import { safeError } from '@/lib/observability/safe-error'
 import {
+  checkUnreferencedSiblingsNow,
   expireSiblingAttempts,
   findTransactionByExternalId,
   listSucceededAttempts,
   writeTransactionStatus,
-  type TransactionRow,
+  type ReferencedTransaction,
 } from './idempotence'
 import { recordReportedMethod } from './reported-method'
 import { markSessionSucceeded } from './session-status'
@@ -27,7 +28,7 @@ export interface GatewayStatusProvider {
 }
 
 export interface VerifyResult {
-  transaction: TransactionRow
+  transaction: ReferencedTransaction
   newStatus: TransactionStatus
 }
 
@@ -38,7 +39,7 @@ export interface VerifyResult {
 export type VerifyDecision = 'ignored_unknown' | 'ignored_terminal' | 'throttled' | 'verified_unchanged' | 'status_written' | 'error'
 
 export type VerifyOutcome =
-  | { decision: 'status_written'; transaction: TransactionRow; newStatus: TransactionStatus; errorName?: undefined }
+  | { decision: 'status_written'; transaction: ReferencedTransaction; newStatus: TransactionStatus; errorName?: undefined }
   | { decision: Exclude<VerifyDecision, 'status_written' | 'error' | 'throttled'>; transaction?: undefined; newStatus?: undefined; errorName?: undefined }
   /** retryInMs: time left before this reference's anti-rafale window closes (for the deferred re-check). */
   | { decision: 'throttled'; retryInMs: number; transaction?: undefined; newStatus?: undefined; errorName?: undefined }
@@ -128,7 +129,7 @@ export async function verifyAndFetchStatus(
  * Shared by verifyAndFetchStatus (webhook / polling) and openPayment, so the
  * status is always written the same way whatever triggered the GET.
  */
-export async function applyGatewayStatus(tx: TransactionRow, gatewayResult: GatewayStatus): Promise<VerifyOutcome> {
+export async function applyGatewayStatus(tx: ReferencedTransaction, gatewayResult: GatewayStatus): Promise<VerifyOutcome> {
   // The reported method is stored whatever the status does, and never
   // influences it: a failure to store it must not block the payment.
   try {
@@ -184,7 +185,7 @@ export async function applyGatewayStatus(tx: TransactionRow, gatewayResult: Gate
  * session went to reussie once. The buyer may have paid twice — reported with
  * every id needed to reconcile, never the gateway payloads.
  */
-async function reportDoublePayment(tx: TransactionRow): Promise<void> {
+async function reportDoublePayment(tx: ReferencedTransaction): Promise<void> {
   let attempts: { id: string; external_id: string }[]
   try {
     attempts = await listSucceededAttempts(tx.session_id)
@@ -206,7 +207,7 @@ async function reportDoublePayment(tx: TransactionRow): Promise<void> {
  * attempt, so a human must be able to spot a possible double charge. Ids and
  * status only, never the gateway payload.
  */
-function reportPaymentOnClosedAttempt(tx: TransactionRow, status: TransactionStatus): void {
+function reportPaymentOnClosedAttempt(tx: ReferencedTransaction, status: TransactionStatus): void {
   const fields = { transactionId: tx.id, externalId: tx.external_id, status }
   console.warn(JSON.stringify({ event: 'payment_on_closed_attempt', ...fields }))
   Sentry.captureMessage('Payment received on an already closed attempt', { level: 'warning', extra: fields })
@@ -243,9 +244,10 @@ async function syncSession(result: VerifyResult): Promise<VerifyResult> {
  * the success: Sentry alert with ids only — the polling expires them later
  * (an active attempt of a reussie session is expired without a GET).
  */
-async function expireSiblings(tx: TransactionRow): Promise<void> {
+async function expireSiblings(tx: ReferencedTransaction): Promise<void> {
   try {
     const expired = await expireSiblingAttempts(tx.session_id, tx.id)
+    await checkUnreferencedSiblingsNow(tx.session_id, tx.id)
     if (expired.length === 0) return
     console.warn(
       JSON.stringify({

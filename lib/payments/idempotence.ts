@@ -7,7 +7,8 @@ export interface TransactionRow {
   id: string
   session_id: string
   space_id: string
-  external_id: string
+  /** Null only for a single-call attempt whose reference is not known yet (0040). */
+  external_id: string | null
   gateway_credential_id: string | null
   payment_status: TransactionStatus
   amount: number
@@ -18,6 +19,63 @@ export interface TransactionRow {
   failure_reason?: string | null
 }
 
+/** An attempt the gateway can be asked about: its reference is known. */
+export type ReferencedTransaction = TransactionRow & { external_id: string }
+
+export const ATTEMPT_COLUMNS =
+  'id, session_id, space_id, external_id, gateway_credential_id, payment_status, amount, currency, capture_strategy, failure_reason' as const
+
+export async function findTransactionById(id: string): Promise<TransactionRow> {
+  const db = createServerClient()
+  const { data, error } = await db.from('transactions').select(ATTEMPT_COLUMNS).eq('id', id).single()
+  if (error) throw error
+  return data as TransactionRow
+}
+
+/**
+ * Single-call attempt (decision of 24 Dec): the row is written BEFORE the
+ * request, without a reference. A plain INSERT — the same click sent twice
+ * fails here, on the (session_id, attempt_key) index, before any phone rings.
+ */
+export async function insertSingleCallAttempt(attempt: {
+  id: string
+  attempt_key: string
+  capture_strategy: CaptureStrategy
+  payment_method_id: string | null
+  session_id: string
+  space_id: string
+  gateway_credential_id: string
+  amount: number
+  currency: string
+}): Promise<TransactionRow> {
+  const db = createServerClient()
+  const { data, error } = await db
+    .from('transactions')
+    .insert({ ...attempt, external_id: null, initiation_mode: 'single_call', payment_status: 'pending' })
+    .select(ATTEMPT_COLUMNS)
+    .single()
+  if (error) throw error
+  return data as TransactionRow
+}
+
+/**
+ * Writes the gateway reference of a single-call attempt, once: only while it
+ * is missing, whatever the status (an attempt expired meanwhile still needs it
+ * for a late webhook). True when the attempt carries THIS reference afterwards;
+ * false when it carries another one, or when the reference is already bound to
+ * another attempt.
+ */
+export async function recordGatewayReference(transactionId: string, externalId: string): Promise<boolean> {
+  const db = createServerClient()
+  const { data, error } = await db.from('transactions').update({ external_id: externalId }).eq('id', transactionId).is('external_id', null).select('id')
+  if (error) {
+    if (error.code === '23505') return false
+    throw error
+  }
+  if (data.length > 0) return true
+  return (await findTransactionById(transactionId)).external_id === externalId
+}
+
 /**
  * Finds a transaction by its gateway reference.
  * Returns null if none exists (unknown reference → silent 200).
@@ -25,7 +83,7 @@ export interface TransactionRow {
 export async function findTransactionByExternalId(
   externalId: string,
   gatewayCredentialId?: string,
-): Promise<TransactionRow | null> {
+): Promise<ReferencedTransaction | null> {
   const db = createServerClient()
   let query = db
     .from('transactions')
@@ -38,7 +96,7 @@ export async function findTransactionByExternalId(
 
   const { data, error } = await query.maybeSingle()
   if (error) throw error
-  return data as TransactionRow | null
+  return data as ReferencedTransaction | null
 }
 
 /** Ids of every successful attempt of a session, oldest first. */
@@ -51,7 +109,7 @@ export async function listSucceededAttempts(sessionId: string): Promise<{ id: st
     .eq('payment_status', 'succeeded')
     .order('created_at')
   if (error) throw error
-  return data
+  return data as { id: string; external_id: string }[] // never null on a success (0040)
 }
 
 const ACTIVE_STATUSES = ['pending', 'processing'] as const satisfies readonly TransactionStatus[]
@@ -63,6 +121,9 @@ const ACTIVE_STATUSES = ['pending', 'processing'] as const satisfies readonly Tr
  * (.select + data.length, never count): an attempt that a concurrent writer
  * already resolved is left alone. Polling never re-checks an expired attempt;
  * only a late webhook can still resolve it (S3).
+ *
+ * An attempt without a gateway reference is NOT expired here (decision of 24
+ * Dec): it must be searched at the gateway first — see checkUnreferencedSiblingsNow.
  */
 export async function expireSiblingAttempts(
   sessionId: string,
@@ -80,9 +141,33 @@ export async function expireSiblingAttempts(
     .eq('session_id', sessionId)
     .neq('id', succeededTransactionId)
     .in('payment_status', [...ACTIVE_STATUSES])
+    .not('external_id', 'is', null)
     .select('id, external_id')
   if (error) throw error
-  return data ?? []
+  return (data ?? []) as { id: string; external_id: string }[]
+}
+
+/** Younger than this, an attempt may still be waiting for the gateway's answer. */
+const REQUEST_IN_FLIGHT_MS = 60_000
+
+/**
+ * The siblings left aside by expireSiblingAttempts: their check is made due
+ * now, so the next polling run searches them, then expires them (decision of
+ * 24 Dec). No outbound call here. A very recent one keeps its own schedule
+ * (first check one minute after creation).
+ */
+export async function checkUnreferencedSiblingsNow(sessionId: string, succeededTransactionId: string): Promise<void> {
+  const now = Date.now()
+  const db = createServerClient()
+  const { error } = await db
+    .from('transactions')
+    .update({ next_poll_at: new Date(now).toISOString() })
+    .eq('session_id', sessionId)
+    .neq('id', succeededTransactionId)
+    .in('payment_status', [...ACTIVE_STATUSES])
+    .is('external_id', null)
+    .lte('created_at', new Date(now - REQUEST_IN_FLIGHT_MS).toISOString())
+  if (error) throw error
 }
 
 /**
@@ -161,8 +246,8 @@ export async function upsertTransaction(payload: {
   amount: number
   currency: string
 }): Promise<{ row: TransactionRow; created: boolean }> {
-  // A row without the gateway's reference could never be verified nor matched
-  // by a webhook: the gateway is always called first, the row comes after.
+  // create_then_capture: the gateway is always called first, the row comes
+  // after. Only insertSingleCallAttempt writes a row without a reference.
   if (!payload.external_id.trim()) {
     throw new Error('upsertTransaction: external_id is required (the gateway must be called before inserting)')
   }

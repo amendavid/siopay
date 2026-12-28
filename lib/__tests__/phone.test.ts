@@ -46,6 +46,11 @@ describe('phoneForGateway — gateway rule from our data', () => {
     expect(phoneForGateway('0161000000', TEN_DIGITS_WITH_LEGACY, { keepsNationalPrefix: false })).toBe('61000000')
   })
 
+  it('gateway that expects the dialing code → added first, with or without the national prefix', () => {
+    expect(phoneForGateway('0161000000', TEN_DIGITS_WITH_LEGACY, { keepsNationalPrefix: true, includesDialCode: true })).toBe('2290161000000')
+    expect(phoneForGateway('0161000000', TEN_DIGITS_WITH_LEGACY, { keepsNationalPrefix: false, includesDialCode: true })).toBe('22961000000')
+  })
+
   it('country without a prefix rule → unchanged whatever the gateway', () => {
     expect(phoneForGateway('0700000000', NO_RULES, { keepsNationalPrefix: false })).toBe('0700000000')
   })

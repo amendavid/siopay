@@ -8,6 +8,7 @@ vi.mock('@/lib/payments/idempotence', () => ({
   writeTransactionStatus: vi.fn(),
   listSucceededAttempts: vi.fn(),
   expireSiblingAttempts: vi.fn(async () => []),
+  checkUnreferencedSiblingsNow: vi.fn(async () => {}),
 }))
 
 // Mock Sentry to avoid initialisation errors in test env.

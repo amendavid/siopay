@@ -84,6 +84,12 @@ describe.skipIf(SKIP)('capture strategy — real DB, simulated gateway', () => {
     gatewayCode = `test_gw_cap_${ts}`
     const { error: gwErr } = await db.from('gateways').insert({ code: gatewayCode, name: 'Integration Test Gateway (capture)' })
     if (gwErr) throw gwErr
+    // What the gateway can do (0040): required before any method strategy.
+    const { error: gsErr } = await db.from('gateway_strategies').insert([
+      { gateway_code: gatewayCode, strategy: 'direct', initiation_mode: 'create_then_capture' },
+      { gateway_code: gatewayCode, strategy: 'widget', initiation_mode: 'create_then_capture' },
+    ])
+    if (gsErr) throw gsErr
 
     for (const key of Object.keys(m) as (keyof typeof m)[]) {
       const { data, error } = await db.from('payment_methods').insert({ name: `Test method ${key} ${ts}` }).select('id').single()
@@ -342,7 +348,7 @@ describe.skipIf(SKIP)('capture strategy — real DB, simulated gateway', () => {
       consoleSpies
         .flatMap((spy) => spy.mock.calls)
         .map(([line]) => String(line))
-        .filter((line) => line.includes('gateway_request_refused'))
+        .filter((line) => line.includes('request_refused'))
         .map((line) => JSON.parse(line))
 
     it('clear capture refusal → one structured server log: HTTP status, gateway code, field NAMES, our id and external_id — never the phone, the message or the token', async () => {
@@ -353,7 +359,7 @@ describe.skipIf(SKIP)('capture strategy — real DB, simulated gateway', () => {
 
       const [row] = await rows(sess)
       expect(refusalLogs()).toEqual([
-        { event: 'gateway_request_refused', step: 'capture', httpStatus: 422, gatewayErrorCode: 'invalid_phone', fields: ['phone_number'], transactionId: row.id, externalId: row.external_id, sessionId: sess },
+        { event: 'gateway_anomaly', anomaly: 'request_refused', gateway: gatewayCode, method: code.direct, httpStatus: 422, gatewayErrorCode: 'invalid_phone', fields: ['phone_number'], transactionId: row.id, externalId: row.external_id, sessionId: sess },
       ])
       const everything = emitted()
       for (const leaked of ['0166000001', '66000001', 'est invalide', PAYMENT_TOKEN]) expect(everything).not.toContain(leaked)
@@ -391,8 +397,8 @@ describe.skipIf(SKIP)('capture strategy — real DB, simulated gateway', () => {
       expect(await rows(real)).toHaveLength(0)
       expect(captureCalls).toHaveLength(0)
       expect(refusalLogs()).toEqual([
-        expect.objectContaining({ step: 'create', httpStatus: 422, gatewayErrorCode: 'invalid_phone', fields: ['phone_number'], externalId: null, sessionId: real }),
-        expect.objectContaining({ step: 'create', sessionId: test }),
+        expect.objectContaining({ gateway: gatewayCode, method: code.direct, httpStatus: 422, gatewayErrorCode: 'invalid_phone', fields: ['phone_number'], externalId: null, sessionId: real }),
+        expect.objectContaining({ externalId: null, sessionId: test }),
       ])
       expect(emitted()).not.toContain('est invalide')
     })

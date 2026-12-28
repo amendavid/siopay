@@ -12,7 +12,7 @@ import {
   TestCheckoutError,
   updateTestSessionContact,
 } from '@/lib/checkout/test-checkout'
-import { parseGatewayKeys, saveTestGatewayKeys } from '@/lib/checkout/test-gateway-keys'
+import { parseFeexPayKeys, parseGatewayKeys, saveTestFeexPayKeys, saveTestGatewayKeys } from '@/lib/checkout/test-gateway-keys'
 import { EncryptionKeyError } from '@/lib/crypto/encrypt'
 import { timed } from '@/lib/checkout/timing'
 import type { GatewayKeysFormState } from '@/components/test-checkout/GatewayKeysForm'
@@ -94,12 +94,32 @@ export async function saveTestKeys(_state: GatewayKeysFormState, formData: FormD
     secretKey: String(formData.get('secretKey') ?? ''),
   })
   if (!parsed.ok) return { error: KEY_FIELD_ERRORS[parsed.field], savedAt: null }
+  return saved(() => saveTestGatewayKeys(link, parsed.keys))
+}
 
+const FEEXPAY_FIELD_ERRORS = {
+  apiKey: 'Clé API invalide : elle doit commencer par fp_ (les clés de test sont refusées).',
+  shopId: 'Identifiant de boutique invalide.',
+} as const
+
+/** Same form for FeexPay: API key and shop id, same guarantees. */
+export async function saveTestFeexPay(_state: GatewayKeysFormState, formData: FormData): Promise<GatewayKeysFormState> {
+  if (!isTestCheckoutEnabled()) return { error: 'Page de test désactivée.', savedAt: null }
+
+  const link = String(formData.get('link') ?? '')
+  if (!UUID.test(link)) return { error: 'Lien de paiement invalide.', savedAt: null }
+
+  const parsed = parseFeexPayKeys({ apiKey: String(formData.get('apiKey') ?? ''), shopId: String(formData.get('shopId') ?? '') })
+  if (!parsed.ok) return { error: FEEXPAY_FIELD_ERRORS[parsed.field], savedAt: null }
+  return saved(() => saveTestFeexPayKeys(link, parsed.keys))
+}
+
+async function saved(save: () => Promise<{ savedAt: string }>): Promise<GatewayKeysFormState> {
   try {
-    const { savedAt } = await saveTestGatewayKeys(link, parsed.keys)
+    const { savedAt } = await save()
     return { error: null, savedAt }
   } catch (err) {
-    if (err instanceof TestCheckoutError) return { error: 'Lien de paiement inconnu, ou une autre passerelle est déjà la passerelle par défaut.', savedAt: null }
+    if (err instanceof TestCheckoutError) return { error: 'Lien de paiement inconnu.', savedAt: null }
     if (err instanceof EncryptionKeyError) return { error: 'ENCRYPTION_KEY absente ou invalide sur ce déploiement.', savedAt: null }
     // Name and code only: never the original error object, whose details could
     // echo the written row.

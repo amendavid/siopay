@@ -3,8 +3,8 @@ const EMAIL = /[^\s@()<>"']+@[^\s@()<>"']+\.[a-z]{2,}/gi
 // ids (9 digits) and our UUIDs are kept: they are what a human needs.
 const PHONE = /\+\d{8,}|\d{10,}/g
 const IPV4 = /\b\d{1,3}(?:\.\d{1,3}){3}\b/g
-// Gateway keys (FedaPay pk_/sk_ live or sandbox) and anything shaped like them.
-const KEY = /\b[ps]k_[A-Za-z0-9]+_[A-Za-z0-9_-]+/g
+// Gateway keys (FedaPay pk_/sk_, FeexPay fp_ and webhook secrets) and anything shaped like them.
+const KEY = /\b(?:[ps]k_[A-Za-z0-9]+_|fp_|fxp_whsec_)[A-Za-z0-9_-]+/g
 const MAX_MESSAGE = 300
 
 /** E-mails, phone numbers, IP addresses and keys masked in a free text (gateway or error message). */

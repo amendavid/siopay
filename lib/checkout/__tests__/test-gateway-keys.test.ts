@@ -32,7 +32,7 @@ function fakeQuery(table: string): unknown {
 vi.mock('@/lib/db/client', () => ({ createServerClient: () => ({ from: (table: string) => fakeQuery(table) }) }))
 
 import { decryptJson, encryptJson, fromBytea, toBytea } from '@/lib/crypto/encrypt'
-import { parseGatewayKeys, saveTestGatewayKeys, loadTestGatewayKeysStatus } from '../test-gateway-keys'
+import { parseFeexPayKeys, parseGatewayKeys, saveTestFeexPayKeys, saveTestGatewayKeys, loadTestGatewayKeysStatus } from '../test-gateway-keys'
 import { TestCheckoutError } from '../test-checkout'
 
 const LINK = '0b1c2d3e-4f50-4617-8899-aabbccddeeff'
@@ -83,7 +83,7 @@ describe('parseGatewayKeys — the vendor keys form', () => {
 describe('saveTestGatewayKeys — encrypted with lib/crypto/encrypt.ts, never returned', () => {
   it('no default credential yet → INSERT of one encrypted block (secret_key, public_key), default, currency of the offer', async () => {
     answers.payment_links = [{ data: { space_id: SPACE, offers: { base_price_currency: 'XOF' } }, error: null }]
-    answers.gateway_credentials = [{ data: null, error: null }, { data: { updated_at: SAVED_AT }, error: null }]
+    answers.gateway_credentials = [{ data: null, error: null }, { data: null, error: null }, { data: { updated_at: SAVED_AT }, error: null }]
 
     const result = await saveTestGatewayKeys(LINK, KEYS)
 
@@ -102,29 +102,48 @@ describe('saveTestGatewayKeys — encrypted with lib/crypto/encrypt.ts, never re
     expectNoKeyInConsole()
   })
 
-  it('a FedaPay default credential already exists → UPDATE of that row only (new block, status active), no second row', async () => {
+  it('a FedaPay credential already exists → UPDATE of that row only (new block, status active), no second row', async () => {
     answers.payment_links = [{ data: { space_id: SPACE, offers: { base_price_currency: 'XOF' } }, error: null }]
-    answers.gateway_credentials = [{ data: { id: 'cred-1', gateway: 'fedapay' }, error: null }, { data: { updated_at: SAVED_AT }, error: null }]
+    answers.gateway_credentials = [{ data: { id: 'cred-1' }, error: null }, { data: null, error: null }, { data: { updated_at: SAVED_AT }, error: null }]
 
     const result = await saveTestGatewayKeys(LINK, KEYS)
 
     expect(result).toEqual({ savedAt: SAVED_AT })
     expect(opsOf('gateway_credentials', 'insert')).toHaveLength(0)
-    const [changes] = opsOf('gateway_credentials', 'update')[0] as [Record<string, unknown>]
-    expect(Object.keys(changes).sort()).toEqual(['credentials_encrypted', 'status'])
-    expect(changes.status).toBe('active')
+    const [changes] = opsOf('gateway_credentials', 'update')[1] as [Record<string, unknown>]
+    expect(Object.keys(changes).sort()).toEqual(['credentials_encrypted', 'is_default', 'status'])
+    expect(changes).toMatchObject({ status: 'active', is_default: true })
     expect(await decryptJson(fromBytea(String(changes.credentials_encrypted)))).toEqual({ secret_key: KEYS.secretKey, public_key: KEYS.publicKey })
     expect(opsOf('gateway_credentials', 'eq')).toContainEqual(['id', 'cred-1'])
     expectNoKeyInConsole()
   })
 
-  it('the default credential of the space is another gateway → refused, nothing written', async () => {
+  it('FeexPay keys → one encrypted block { api_key, shop_id }, default; the other gateway steps down first, its keys untouched', async () => {
     answers.payment_links = [{ data: { space_id: SPACE, offers: { base_price_currency: 'XOF' } }, error: null }]
-    answers.gateway_credentials = [{ data: { id: 'cred-2', gateway: 'other_gateway' }, error: null }]
+    answers.gateway_credentials = [{ data: null, error: null }, { data: null, error: null }, { data: { updated_at: SAVED_AT }, error: null }]
 
-    await expect(saveTestGatewayKeys(LINK, KEYS)).rejects.toBeInstanceOf(TestCheckoutError)
-    expect(opsOf('gateway_credentials', 'insert')).toHaveLength(0)
-    expect(opsOf('gateway_credentials', 'update')).toHaveLength(0)
+    expect(await saveTestFeexPayKeys(LINK, { apiKey: 'fp_GUARD_key', shopId: 'shopGUARD' })).toEqual({ savedAt: SAVED_AT })
+
+    expect(opsOf('gateway_credentials', 'update')).toEqual([[{ is_default: false }]])
+    expect(opsOf('gateway_credentials', 'neq')).toEqual([['gateway', 'feexpay']])
+    const [row] = opsOf('gateway_credentials', 'insert')[0] as [Record<string, unknown>]
+    expect(row).toMatchObject({ gateway: 'feexpay', is_default: true })
+    expect(String(row.credentials_encrypted)).not.toContain('GUARD')
+    expect(await decryptJson(fromBytea(String(row.credentials_encrypted)))).toEqual({ api_key: 'fp_GUARD_key', shop_id: 'shopGUARD' })
+    expect(JSON.stringify(consoleSpies.map((s) => s.mock.calls))).not.toContain('GUARD')
+  })
+
+  it.each([
+    ['test key', { apiKey: 'test_abc', shopId: 'shop1' }, 'apiKey'],
+    ['prefix alone', { apiKey: 'fp_', shopId: 'shop1' }, 'apiKey'],
+    ['shop id missing', { apiKey: 'fp_abc', shopId: ' ' }, 'shopId'],
+    ['shop id with unexpected characters', { apiKey: 'fp_abc', shopId: 'a/b?c' }, 'shopId'],
+  ])('FeexPay %s → refused on that field (live only)', (_label, raw, field) => {
+    expect(parseFeexPayKeys(raw)).toEqual({ ok: false, field })
+  })
+
+  it('FeexPay keys pasted with spaces and line breaks → cleaned', () => {
+    expect(parseFeexPayKeys({ apiKey: ' fp_a\nbc ', shopId: 'shop 1' })).toEqual({ ok: true, keys: { apiKey: 'fp_abc', shopId: 'shop1' } })
   })
 
   it('unknown payment link → TestCheckoutError, nothing written', async () => {
@@ -135,7 +154,7 @@ describe('saveTestGatewayKeys — encrypted with lib/crypto/encrypt.ts, never re
 
   it('database error → the error never carries a key', async () => {
     answers.payment_links = [{ data: { space_id: SPACE, offers: { base_price_currency: 'XOF' } }, error: null }]
-    answers.gateway_credentials = [{ data: null, error: null }, { data: null, error: { message: 'insert failed', code: '23505' } }]
+    answers.gateway_credentials = [{ data: null, error: null }, { data: null, error: null }, { data: null, error: { message: 'insert failed', code: '23505' } }]
 
     const error = await saveTestGatewayKeys(LINK, KEYS).catch((e: unknown) => e)
     expect(error).toBeInstanceOf(Error)
@@ -152,7 +171,7 @@ describe('loadTestGatewayKeysStatus — "saved on …" and the SHAPE of the publ
 
     const status = await loadTestGatewayKeysStatus(LINK)
 
-    expect(status).toEqual({ savedAt: SAVED_AT, publicKey: { prefix: 'pk_live_', length: KEYS.publicKey.length } })
+    expect(status).toEqual({ gateway: 'fedapay', savedAt: SAVED_AT, publicKey: { prefix: 'pk_live_', length: KEYS.publicKey.length } })
     expect(JSON.stringify(status)).not.toContain('GUARD')
     expectNoKeyInConsole()
   })
@@ -160,7 +179,7 @@ describe('loadTestGatewayKeysStatus — "saved on …" and the SHAPE of the publ
   it('credentials that cannot be decrypted on this deployment (another ENCRYPTION_KEY) → saved time, publicKey null', async () => {
     answers.payment_links = [{ data: { space_id: SPACE }, error: null }]
     answers.gateway_credentials = [{ data: { gateway: 'fedapay', updated_at: SAVED_AT, credentials_encrypted: '\\x00ff' }, error: null }]
-    expect(await loadTestGatewayKeysStatus(LINK)).toEqual({ savedAt: SAVED_AT, publicKey: null })
+    expect(await loadTestGatewayKeysStatus(LINK)).toEqual({ gateway: 'fedapay', savedAt: SAVED_AT, publicKey: null })
   })
 
   it('no default credential, or another gateway → null', async () => {

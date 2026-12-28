@@ -1,6 +1,7 @@
 import * as Sentry from '@sentry/nextjs'
 import { createServerClient } from '@/lib/db/client'
 import type { TransactionRow } from './idempotence'
+import { logAttemptAnomaly } from './gateway-journal'
 
 /**
  * Stores the payment method the gateway says was used (decision of 9 Dec):
@@ -47,6 +48,13 @@ export async function recordReportedMethod(tx: TransactionRow, reportedMethod: s
     Sentry.captureMessage('Unknown payment method reported by the gateway', {
       level: 'warning',
       extra: { gateway: credential.gateway, identifier: reportedMethod, transactionId: tx.id },
+    })
+    await logAttemptAnomaly('unknown_reported_method', {
+      gateway: credential.gateway,
+      httpStatus: 200,
+      gatewayErrorCode: reportedMethod,
+      transactionId: tx.id,
+      externalId: tx.external_id,
     })
   }
 }

@@ -4,6 +4,7 @@ import { z } from 'zod'
 import { createServerClient } from '@/lib/db/client'
 import { decryptJson, fromBytea } from '@/lib/crypto/encrypt'
 import { findTransactionByExternalId } from '@/lib/payments/idempotence'
+import { logAttemptAnomaly } from '@/lib/payments/gateway-journal'
 import type { DirectCaptureParams, GatewayRefusal, InitiateParams, NormalizedStatus, PaymentGateway, PaymentInitResult } from '@/lib/payments/gateway'
 import type { FailureReason, Money } from '@/lib/payments/types'
 import {
@@ -295,6 +296,7 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
       // `amount` is the product price; the buyer is debited amount + fees
       // (amount_debited). SioPay neither computes nor shows fees, so the price
       // is checked against `amount` only — never amount_debited.
+      const anomaly = { gateway: GATEWAY_NAME, httpStatus: 200, transactionId: local.id, externalId }
       const money: Money = { amount: tx.amount, currency: tx.currency.iso }
       const expected: Money = { amount: Number(local.amount), currency: local.currency }
 
@@ -303,6 +305,7 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
           level: 'error',
           extra: { transactionId: local.id, externalId, expected, reported: money },
         })
+        await logAttemptAnomaly('status_unreadable', { ...anomaly, gatewayErrorCode: null, fields: ['amount_or_currency'] })
         return null
       }
 
@@ -311,12 +314,15 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
         status = mapFedaPayStatus(tx.status)
       } catch (err) {
         Sentry.captureException(safeError(err), { extra: { transactionId: local.id, externalId } })
+        await logAttemptAnomaly('status_unreadable', { ...anomaly, gatewayErrorCode: tx.status, fields: ['status'] })
         return null
       }
 
       // last_error_code is read only on failure: FedaPay leaves "API_ERROR" on
       // approved transactions (seen live, 8 Dec 2026).
       if (status === 'failed') {
+        const code = tx.last_error_code && tx.last_error_code !== FEDAPAY_NOT_A_FAILURE_CODE ? tx.last_error_code : null
+        if (code && !FEDAPAY_FAILURE_CODES[code]) await logAttemptAnomaly('unknown_failure_code', { ...anomaly, gatewayErrorCode: code })
         return { status, money, failureReason: normalizeFedaPayFailureReason(tx.last_error_code, tx.status), ...reported(tx.mode) }
       }
       return { status, money, ...reported(tx.mode) }

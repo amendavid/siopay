@@ -55,6 +55,12 @@ describe.skipIf(SKIP)('payment_status expired / failed — real DB', () => {
       .from('gateways')
       .insert({ code: gatewayCode, name: 'Integration Test Gateway (expired)' })
     if (gwErr) throw gwErr
+    // What the gateway can do (0040): required before any method strategy.
+    const { error: gsErr } = await db.from('gateway_strategies').insert([
+      { gateway_code: gatewayCode, strategy: 'direct', initiation_mode: 'create_then_capture' },
+      { gateway_code: gatewayCode, strategy: 'widget', initiation_mode: 'create_then_capture' },
+    ])
+    if (gsErr) throw gsErr
 
     const { data: authData, error: authErr } = await db.auth.admin.createUser({
       email: `test-exp-${ts}@siopay-integration.test`,

@@ -59,6 +59,12 @@ describe.skipIf(SKIP)('sibling attempts of a paid session — real DB, simulated
     gatewayCode = `test_gw_sib_${ts}`
     const { error: gwErr } = await db.from('gateways').insert({ code: gatewayCode, name: 'Integration Test Gateway (siblings)' })
     if (gwErr) throw gwErr
+    // What the gateway can do (0040): required before any method strategy.
+    const { error: gsErr } = await db.from('gateway_strategies').insert([
+      { gateway_code: gatewayCode, strategy: 'direct', initiation_mode: 'create_then_capture' },
+      { gateway_code: gatewayCode, strategy: 'widget', initiation_mode: 'create_then_capture' },
+    ])
+    if (gsErr) throw gsErr
     const { data: authData, error: authErr } = await db.auth.admin.createUser({
       email: `test-sib-${ts}@siopay-integration.test`,
       password: 'unused-test-password',

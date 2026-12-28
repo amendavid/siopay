@@ -308,7 +308,7 @@ lib/rate-limit.ts                               ← rate limiting basique (rempl
 
    **Si FeexPay échoue à la qualification** (décision d'Amen du 19 déc.) : PayDunya devient la 2e passerelle, qualifiée par la **même grille**, dont un vrai appel API depuis Vercel, sans démarche préalable (pas de déclaration d'IP). **Dernier recours seulement** (repli décidé par Amen le 8 déc., rétrogradé le 19 déc.) : V1 avec FedaPay seule, et abstraction prouvée par une passerelle factice de contrat (implémentation de test de `PaymentGateway`, exercée par les mêmes tests que FedaPay).
 
-2. **Implémentation de la passerelle qualifiée** (FeexPay, ou PayDunya en repli) — `lib/payments/gateways/<passerelle>/` : même interface. Le noyau n'est étendu que de façon **générique** (méthode 2, déclarée en données ; décision d'Amen du 24 déc.) : une modification du noyau propre à une passerelle reste un signal d'alarme. Deux tranches : **1. le Direct** ; **2. la redirection de méthode** (Wave et Orange Sénégal prouvées puis activées, Côte d'Ivoire inscrite mais inactive), qui ne conditionne pas le Jalon 1. Le Burkina n'est pas dans la V1.
+2. **Implémentation de la passerelle qualifiée** (FeexPay, ou PayDunya en repli) — `lib/payments/gateways/<passerelle>/` : même interface. Le noyau n'est étendu que de façon **générique** (méthode 2, déclarée en données ; décision d'Amen du 24 déc.) : une modification du noyau propre à une passerelle reste un signal d'alarme. Deux tranches : **1. le Direct** ; **2. la redirection de méthode** (Wave et Orange au Sénégal et en Côte d'Ivoire, Moov Côte d'Ivoire, Yas Sénégal ; toutes actives par défaut, décision d'Amen du 28 déc.), qui ne conditionne pas le Jalon 1. Le Burkina n'est pas dans la V1.
 
 3. **Normalisation unifiée des `failure_reason`** — `lib/payments/failure-reasons.ts` : chaque gateway expose une table de mapping `{ [rawCode]: FailureReason }`. La normalisation est testée indépendamment.
 
@@ -331,7 +331,9 @@ tests/fixtures/<passerelle>/
 - [ ] FeexPay implémente `PaymentGateway` ; le noyau n'est étendu que de façon générique (méthode 2, déclarée en données), FedaPay inchangé, non-régression prouvée (critère reformulé, décision d'Amen du 24 déc.)
 - [ ] Un paiement réel testé sur cette passerelle
 - [ ] Essais réels du Direct en préversion, chacun décrit et autorisé par Amen avant lancement (décision du 24 déc.), MTN Bénin : 100 F payé ; 100 F refusé sur le téléphone ; solde insuffisant (500 000 F, pour observer le code `LOW_BALANCE…`) ; nouvelle tentative dans la même session après un échec ; webhook (URL de la préversion mise par Amen dans le menu Webhook de FeexPay, à la demande)
-- [ ] *(tranche 2, ne conditionne pas le Jalon 1)* Redirection de méthode : Wave et Orange Sénégal prouvées par de vrais paiements, puis activées
+- [ ] Essai réel FedaPay en préversion (décision d'Amen du 28 déc.) : 100 F en MTN Bénin, pour prouver la non-régression du noyau modifié ; décrit et autorisé avant lancement
+- [ ] Polling FeexPay prouvé sur la branche, recherche par `callback_info` comprise (décision d'Amen du 28 déc.) : pg_cron et secrets Vault de la branche préparés comme pour S4, sans jamais afficher de secret
+- [ ] *(tranche 2, ne conditionne pas le Jalon 1)* Redirection de méthode : Wave et Orange (Sénégal, Côte d'Ivoire), Moov Côte d'Ivoire et Yas Sénégal inscrites et actives ; architecture prouvée par de vrais paiements sur quelques-unes
 - [ ] Mapping des statuts unifié entre les deux gateways
 - [ ] `failure_reason` normalisé sur les deux : `insufficient_balance`, `operator_timeout`, `user_cancelled`, `invalid_number`, `unknown`
 - [ ] Le code métier ne sait pas quelle passerelle est utilisée

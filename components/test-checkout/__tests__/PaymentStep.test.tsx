@@ -9,7 +9,7 @@ import { PaymentStep } from '../PaymentStep'
 const SESSION = '3f2b6c1e-8a4d-4c2b-9f1e-2d3c4b5a6e7f'
 const MTN = { paymentMethodId: '6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', name: 'MTN Mobile Money Bénin' }
 const PHONE = { number: '+22966000001', country: 'BJ' }
-const props = { sessionId: SESSION, title: 'Formation test', price: { amount: 100, currency: 'XOF' }, directChoices: [MTN], phone: PHONE }
+const props = { sessionId: SESSION, title: 'Formation test', price: { amount: 100, currency: 'XOF' }, directChoices: [MTN], widgetAvailable: true, phone: PHONE }
 
 type Answer = { status: number; body: unknown }
 let answers: Record<string, Answer[]>
@@ -67,18 +67,29 @@ describe('PaymentStep — step 2 of the S4 test checkout', () => {
   })
 
   it('widget → POST attempts with the attemptKey only, then the widget opens on the returned transaction', async () => {
-    answers.attempts = [{ status: 200, body: { transactionId: '114700955', publicKey: 'pk_live_vendor', environment: 'live' } }]
+    answers.attempts = [{ status: 200, body: { gatewayTransactionId: '114700955', publicKey: 'pk_live_vendor', environment: 'live' } }]
     render(<PaymentStep {...props} />)
 
     fireEvent.click(screen.getByRole('button', { name: /Autre moyen de paiement/ }))
 
     await waitFor(() => expect(openFedaPayWidget).toHaveBeenCalledTimes(1))
     expect(bodyOf(calls('attempts')[0] as [string, RequestInit])).toEqual({ attemptKey: expect.any(String) })
-    expect(vi.mocked(openFedaPayWidget).mock.calls[0][0]).toMatchObject({ transactionId: '114700955', publicKey: 'pk_live_vendor' })
+    expect(vi.mocked(openFedaPayWidget).mock.calls[0][0]).toMatchObject({ gatewayTransactionId: '114700955', publicKey: 'pk_live_vendor' })
+  })
+
+  it('gateway without a widget → "Autre moyen de paiement" is hidden (decision of 24 Dec), the direct methods stay', () => {
+    render(<PaymentStep {...props} widgetAvailable={false} />)
+    expect(screen.queryByRole('button', { name: /Autre moyen de paiement/ })).toBeNull()
+    expect(screen.getByRole('button', { name: /MTN Mobile Money Bénin/ })).toBeTruthy()
+  })
+
+  it('no widget and no method for this country → said plainly', () => {
+    render(<PaymentStep {...props} directChoices={[]} widgetAvailable={false} />)
+    expect(screen.getByText(/Aucun moyen de paiement disponible/)).toBeTruthy()
   })
 
   it('widget closed → only a "closed" trigger is sent (no onComplete data), then the server status is asked', async () => {
-    answers.attempts = [{ status: 200, body: { transactionId: '114700955', publicKey: 'pk_live_vendor', environment: 'live' } }]
+    answers.attempts = [{ status: 200, body: { gatewayTransactionId: '114700955', publicKey: 'pk_live_vendor', environment: 'live' } }]
     answers.closed = [{ status: 204, body: null }]
     answers.reopen = [{ status: 200, body: { alreadyPaid: true } }]
     render(<PaymentStep {...props} />)

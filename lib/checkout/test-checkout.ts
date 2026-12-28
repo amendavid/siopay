@@ -1,5 +1,5 @@
 import { createServerClient } from '@/lib/db/client'
-import { resolveCaptureStrategies } from '@/lib/payments/capture-strategy'
+import { loadGatewayStrategies, resolveCaptureStrategies } from '@/lib/payments/capture-strategy'
 import { validateAmount } from '@/lib/payments/validation'
 import type { Money } from '@/lib/payments/types'
 
@@ -161,8 +161,10 @@ export interface TestCheckoutView {
   status: string
   title: string
   price: Money
-  /** Methods currently resolved to direct capture; everything else goes through the widget. */
+  /** Methods currently resolved to direct capture; everything else goes through the widget, if any. */
   directChoices: { paymentMethodId: string; name: string }[]
+  /** "Autre moyen de paiement": only for a gateway that has a widget (decision of 24 Dec). */
+  widgetAvailable: boolean
   phone: { number: string; country: string } | null
 }
 
@@ -204,13 +206,18 @@ export async function loadTestCheckout(sessionId: string): Promise<TestCheckoutV
 
   // Only the methods of the country the buyer chose at step 1 (decision of
   // 21 Dec), from our data (payment_methods.country_code) — no country is
-  // named here. The widget ("Autre moyen de paiement") is always offered.
+  // named here. The widget ("Autre moyen de paiement") covers the rest when the
+  // gateway has one.
   // ONE read for every method of the country (capabilities, policies,
   // preferences), decided in memory (21 Dec). Shown only: at the click, the
   // server re-resolves the chosen method — the browser never decides.
   const directChoices: TestCheckoutView['directChoices'] = []
-  if (credential && typeof country === 'string') {
-    for (const method of await resolveCaptureStrategies(credential.gateway, session.space_id, { countryCode: country })) {
+  const [methods, gatewayStrategies] = await Promise.all([
+    credential && typeof country === 'string' ? resolveCaptureStrategies(credential.gateway, session.space_id, { countryCode: country }) : [],
+    credential ? loadGatewayStrategies(credential.gateway) : null,
+  ])
+  if (gatewayStrategies?.has('direct')) {
+    for (const method of methods) {
       if (method.strategy === 'direct') directChoices.push({ paymentMethodId: method.paymentMethodId, name: method.name })
     }
     directChoices.sort((a, b) => a.name.localeCompare(b.name, 'fr'))
@@ -221,6 +228,7 @@ export async function loadTestCheckout(sessionId: string): Promise<TestCheckoutV
     title: link.title,
     price: { amount, currency: link.offers.base_price_currency },
     directChoices,
+    widgetAvailable: gatewayStrategies?.has('widget') ?? false,
     phone,
   }
 }

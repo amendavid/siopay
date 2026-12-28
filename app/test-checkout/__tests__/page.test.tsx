@@ -16,12 +16,13 @@ vi.mock('@/lib/checkout/test-checkout', async (importOriginal) => ({
     title: 'Offre',
     price: { amount: 100, currency: 'XOF' },
     directChoices: [],
+    widgetAvailable: true,
     phone: { number: '0161000000', country: 'BJ' },
   })),
 }))
 vi.mock('@/lib/checkout/test-gateway-keys', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/checkout/test-gateway-keys')>()),
-  loadTestGatewayKeysStatus: vi.fn(async () => ({ savedAt: '2026-12-19T15:20:00.000Z', publicKey: { prefix: 'pk_live_', length: 40 } })),
+  loadTestGatewayKeysStatus: vi.fn(async () => ({ gateway: 'fedapay', savedAt: '2026-12-19T15:20:00.000Z', publicKey: { prefix: 'pk_live_', length: 40 } })),
 }))
 
 import { loadTestGatewayKeysStatus } from '@/lib/checkout/test-gateway-keys'

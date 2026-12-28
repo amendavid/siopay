@@ -17,10 +17,10 @@ interface GatewayKeysFormProps {
   action: (state: GatewayKeysFormState, formData: FormData) => Promise<GatewayKeysFormState>
 }
 
-const fieldClass = 'w-full rounded-md border border-ink-300 bg-white px-3 py-2 text-ink-900 focus:border-brand-500 focus:outline-none'
+export const fieldClass = 'w-full rounded-md border border-ink-300 bg-white px-3 py-2 text-ink-900 focus:border-brand-500 focus:outline-none'
 
 // Fixed time zone: the same text on the server render and in the browser.
-const SAVED_AT_FORMAT = new Intl.DateTimeFormat('fr-FR', { dateStyle: 'long', timeStyle: 'short', timeZone: 'UTC' })
+export const SAVED_AT_FORMAT = new Intl.DateTimeFormat('fr-FR', { dateStyle: 'long', timeStyle: 'short', timeZone: 'UTC' })
 
 /** FedaPay LIVE keys of the test vendor (S4 test page). Write-only: the fields are never prefilled. */
 export function GatewayKeysForm({ paymentLinkId, savedAt, publicKey, action }: GatewayKeysFormProps) {

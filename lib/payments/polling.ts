@@ -3,7 +3,8 @@ import { safeError } from '@/lib/observability/safe-error'
 import { createServerClient } from '@/lib/db/client'
 import type { PaymentGateway } from './gateway'
 import { loadGateway as loadRegisteredGateway } from './gateways'
-import { writeTransactionStatus } from './idempotence'
+import { findTransactionById, writeTransactionStatus } from './idempotence'
+import { attachMissingReference, reportExpiredWithoutReference } from './missing-reference'
 import { SessionStatus, TransactionStatus } from './types'
 import { verifyAndFetchStatus } from './verify-transaction'
 
@@ -34,7 +35,10 @@ export interface PollDeps {
 
 export interface DueAttempt {
   id: string
-  external_id: string
+  /** Null: single-call attempt whose reference is missing — searched before anything else. */
+  external_id: string | null
+  /** Frozen on the attempt (0040); absent = create_then_capture. */
+  initiation_mode?: string
   poll_count: number
   next_poll_at: string
   created_at: string
@@ -71,7 +75,7 @@ export async function pollDueAttempts(
 
   let query = db
     .from('transactions')
-    .select('id, external_id, poll_count, next_poll_at, created_at, gateway_credentials!inner(id, gateway)')
+    .select('id, external_id, initiation_mode, poll_count, next_poll_at, created_at, gateway_credentials!inner(id, gateway)')
     .in('payment_status', ACTIVE)
     .lte('next_poll_at', new Date(now).toISOString())
     .order('next_poll_at')
@@ -133,12 +137,31 @@ export async function pollAttempt(attempt: DueAttempt, deps: PollDeps = defaultD
   if (claimError) throw claimError
   if (!claimed || claimed.length === 0) return 'skipped'
 
+  // Missing reference (decisions of 24 Dec): searched at the gateway by our id
+  // BEFORE anything else, even for an attempt about to expire because its
+  // session is paid. Found → the usual verification below.
+  let externalId = attempt.external_id
+  let settled = true // false: the gateway gave no trustworthy answer this time
+  if (externalId === null) {
+    try {
+      const found = await attachMissingReference(await findTransactionById(attempt.id), await deps.loadGateway(attempt.credential))
+      if (found.outcome === 'attached') externalId = found.row.external_id
+    } catch {
+      settled = false
+      console.warn(JSON.stringify({ event: 'payment_reference_search_failed', transactionId: attempt.id }))
+    }
+  }
+
   // Defence in depth (decision of 21-22 Dec): an active attempt of a session
   // already reussie is expired WITHOUT any GET — in case the expiry done when
   // the session was paid failed. Never re-checked afterwards: only a late
-  // webhook can still resolve it.
-  const paidSession = await expireIfSessionPaid(db, attempt)
-  if (paidSession) return paidSession
+  // webhook can still resolve it. A single-call attempt is verified first
+  // (below): its reference may have just been found, on a payment nobody saw.
+  const singleCall = attempt.external_id === null || attempt.initiation_mode === 'single_call'
+  if (!singleCall) {
+    const paidSession = await expireIfSessionPaid(db, attempt.id, externalId)
+    if (paidSession) return paidSession
+  }
 
   // Interval 0: the cadence is held by next_poll_at in the database, not by
   // the in-memory anti-rafale (not shared between instances).
@@ -146,11 +169,19 @@ export async function pollAttempt(attempt: DueAttempt, deps: PollDeps = defaultD
     getTransactionStatus: async (externalId: string) => (await deps.loadGateway(attempt.credential)).getTransactionStatus(externalId),
   }
   try {
-    await verifyAndFetchStatus(attempt.external_id, provider, 0)
+    if (externalId !== null) {
+      const { decision } = await verifyAndFetchStatus(externalId, provider, 0)
+      if (decision === 'error') settled = false
+    }
   } catch {
+    settled = false
     // Gateway unreachable (or credentials unusable): the check still counts
     // toward N, so an attempt can never stay active forever. Ids only.
-    console.warn(JSON.stringify({ event: 'payment_poll_get_failed', transactionId: attempt.id, externalId: attempt.external_id }))
+    console.warn(JSON.stringify({ event: 'payment_poll_get_failed', transactionId: attempt.id, externalId }))
+  }
+  if (singleCall && settled) {
+    const paidSession = await expireIfSessionPaid(db, attempt.id, externalId)
+    if (paidSession) return paidSession
   }
 
   const { data: current, error: readError } = await db
@@ -167,6 +198,7 @@ export async function pollAttempt(attempt: DueAttempt, deps: PollDeps = defaultD
     await updateSchedule(db, attempt.id, { poll_count: checks })
     // CAS like every status write: null means another writer moved it first.
     const moved = await writeTransactionStatus(attempt.id, status, 'expire')
+    if (moved && externalId === null) reportExpiredWithoutReference(attempt.id)
     return moved ? 'expired' : 'resolved'
   }
 
@@ -177,19 +209,24 @@ export async function pollAttempt(attempt: DueAttempt, deps: PollDeps = defaultD
 }
 
 /** 'expired' / 'resolved' when the session is already reussie; null otherwise (normal check). */
-async function expireIfSessionPaid(db: ReturnType<typeof createServerClient>, attempt: DueAttempt): Promise<'expired' | 'resolved' | null> {
+async function expireIfSessionPaid(
+  db: ReturnType<typeof createServerClient>,
+  id: string,
+  externalId: string | null,
+): Promise<'expired' | 'resolved' | null> {
   const { data, error } = await db
     .from('transactions')
     .select('payment_status, session_id, checkout_sessions!inner(status)')
-    .eq('id', attempt.id)
+    .eq('id', id)
     .single()
   if (error) throw error
   const status = data.payment_status as TransactionStatus
   if (data.checkout_sessions.status !== SessionStatus.reussie || !ACTIVE.includes(status as (typeof ACTIVE)[number])) return null
 
-  const moved = await writeTransactionStatus(attempt.id, status, 'expire')
+  const moved = await writeTransactionStatus(id, status, 'expire')
   if (!moved) return 'resolved' // a concurrent writer resolved it first
-  console.warn(JSON.stringify({ event: 'sibling_expired_by_polling', sessionId: data.session_id, transactionId: attempt.id, externalId: attempt.external_id }))
+  console.warn(JSON.stringify({ event: 'sibling_expired_by_polling', sessionId: data.session_id, transactionId: id, externalId }))
+  if (externalId === null) reportExpiredWithoutReference(id)
   return 'expired'
 }
 

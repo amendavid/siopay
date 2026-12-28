@@ -14,6 +14,7 @@ import {
   CaptureRejectedError,
   InitiationRejectedError,
   InvalidPhoneError,
+  PaymentMethodUnavailableError,
   PaymentUnavailableError,
   SessionClosedError,
   SessionNotFoundError,
@@ -31,7 +32,7 @@ const mockClosed = vi.mocked(onWidgetClosed)
 const SESSION_ID = '3f2b6c1e-8a4d-4c2b-9f1e-2d3c4b5a6e7f'
 const ATTEMPT_KEY = '0b1c2d3e-4f50-4617-8899-aabbccddeeff'
 const SECRETS = ['sk_live_LEAK', 'tok_LEAK', 'https://process.fedapay.com/tok_LEAK']
-const WIDGET: PaymentResult = { kind: 'widget', transactionId: '114700955', publicKey: 'pk_live_vendor', environment: 'live' }
+const WIDGET: PaymentResult = { kind: 'widget', gatewayTransactionId: '114700955', publicKey: 'pk_live_vendor', environment: 'live' }
 
 let ipSeq = 0
 function post(body: unknown = {}): Request {
@@ -64,8 +65,8 @@ describe.each(actions)('POST payment/$name — shared answers', ({ route, mock, 
     const json = await res.json()
 
     expect(res.status).toBe(200)
-    expect(json).toEqual({ transactionId: '114700955', publicKey: 'pk_live_vendor', environment: 'live' })
-    expect(Object.keys(json).sort()).toEqual(['environment', 'publicKey', 'transactionId'])
+    expect(json).toEqual({ gatewayTransactionId: '114700955', publicKey: 'pk_live_vendor', environment: 'live' })
+    expect(Object.keys(json).sort()).toEqual(['environment', 'gatewayTransactionId', 'publicKey'])
   })
 
   it('already paid → no widget fields at all', async () => {
@@ -107,6 +108,17 @@ describe.each(actions)('POST payment/$name — shared answers', ({ route, mock, 
     expect(await test.json()).toEqual({ error: 'initiation_rejected', gatewayError: { httpStatus: 422, code: 'invalid_phone', message: 'Le numéro est invalide', fields: [{ name: 'phone_number', messages: ['invalide'] }] } })
   })
 
+  it('OUR transaction id never reaches the browser, whatever the answer (decision of 24 Dec)', async () => {
+    const OURS = '7c9e6679-7425-40de-944b-e07fc1f90ae7'
+    const refusal = { httpStatus: 422, code: null, message: null, fields: [] }
+    mock.mockResolvedValueOnce(WIDGET)
+    for (const err of [new CaptureRejectedError(OURS, null, refusal), new InitiationRejectedError(OURS, refusal), new Error(`failed for ${OURS}`)]) mock.mockRejectedValueOnce(err)
+    for (let i = 0; i < 4; i++) {
+      const res = await route(post(body), ctx())
+      expect((await res.text()) + JSON.stringify([...res.headers])).not.toContain(OURS)
+    }
+  })
+
   it('phone or country invalid for a direct capture → 400 invalid_phone', async () => {
     mock.mockRejectedValue(new InvalidPhoneError('x'))
     const res = await route(post(body), ctx())
@@ -137,6 +149,7 @@ describe.each(actions)('POST payment/$name — shared answers', ({ route, mock, 
   it.each([
     [new SessionNotFoundError('x'), 404, 'session_not_found'],
     [new SessionClosedError('x'), 409, 'session_closed'],
+    [new PaymentMethodUnavailableError('x'), 409, 'method_unavailable'],
     [new PaymentUnavailableError('x'), 503, 'payment_unavailable'],
   ])('%s → %i with a generic error code', async (error, status, code) => {
     mock.mockRejectedValue(error)

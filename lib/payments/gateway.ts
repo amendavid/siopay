@@ -2,7 +2,10 @@ import type { FailureReason, Money } from './types'
 
 // Contract every payment gateway implements (PRD §4 "Abstraction des
 // passerelles"). Business code receives a PaymentGateway, never imports an
-// implementation directly — adding a gateway in S5 must not touch this file.
+// implementation directly. Two ways to start a payment (decision of 24 Dec),
+// declared as DATA per gateway and strategy (gateway_strategies, 0040):
+//   create_then_capture: initiatePayment, then the widget or captureDirect;
+//   single_call: one request does everything (`singleCall`).
 //
 // No verifyWebhookSignature / parseWebhookPayload here, unlike the first draft
 // in PLAN.md S4: since S3 the webhook is only a trigger, never a source of
@@ -73,6 +76,31 @@ export function gatewayRefusalOf(err: unknown): GatewayRefusal | null {
   return refusal && typeof refusal === 'object' && 'httpStatus' in refusal ? (refusal as GatewayRefusal) : null
 }
 
+/** One request that creates the payment AND rings the buyer's phone. */
+export interface SingleCallParams {
+  /** Our transactions.id: sent along, the only way back to a payment whose reference was lost. */
+  transactionId: string
+  money: Money
+  description: string
+  /** The method's identifier at the gateway (gateway_methods.gateway_method_code). */
+  gatewayMethodCode: string
+  phone: { number: string; country: string }
+}
+
+/**
+ * - `found`: a payment carries our id and matches the attempt in every respect;
+ * - `none`: the gateway states that no payment carries our id;
+ * - `mismatch`: one carries our id but differs (already alerted): never attached.
+ */
+export type ReferenceSearch = { result: 'found'; externalId: string } | { result: 'none' } | { result: 'mismatch' }
+
+export interface SingleCallPayments {
+  /** Rings a real phone — called once per attempt, never resent, whatever the outcome. */
+  requestPayment(params: SingleCallParams): Promise<{ externalId: string }>
+  /** Authenticated search by our id. Throws when the gateway gives no clear answer. */
+  findReference(params: { transactionId: string; money: Money }): Promise<ReferenceSearch>
+}
+
 export interface PaymentGateway {
   /** Registry key, matches gateways.code and the [gateway] URL segment. */
   readonly name: string
@@ -84,6 +112,8 @@ export interface PaymentGateway {
    * real prompt — called once per attempt, never retried, never on reopen.
    */
   captureDirect(params: DirectCaptureParams): Promise<void>
+  /** Only for a gateway declared `single_call` for at least one strategy. */
+  readonly singleCall?: SingleCallPayments
   /**
    * Authenticated status lookup — the same call serves webhook and polling.
    * Returns null when no trustworthy status can be produced (unknown reference,

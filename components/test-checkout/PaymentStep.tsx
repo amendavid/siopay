@@ -13,6 +13,8 @@ interface PaymentStepProps {
   price: { amount: number; currency: string }
   /** Methods the server resolved to direct capture; the widget covers the rest. */
   directChoices: { paymentMethodId: string; name: string }[]
+  /** False: the gateway has no widget, "Autre moyen de paiement" is hidden (and refused by the server). */
+  widgetAvailable: boolean
   phone: { number: string; country: string } | null
 }
 
@@ -23,6 +25,7 @@ const ERRORS: Record<string, string> = {
   initiation_rejected: 'La passerelle a refusé de créer le paiement. Vous pouvez réessayer.',
   invalid_phone: 'Numéro de téléphone ou pays invalide pour ce moyen de paiement.',
   new_attempt_required: "La demande précédente n'a pas abouti. Vous pouvez faire une nouvelle tentative.",
+  method_unavailable: "Ce moyen de paiement n'est pas disponible.",
   session_closed: 'Cette session de paiement est close.',
 }
 const GENERIC_ERROR = 'Le paiement est momentanément indisponible. Réessayez.'
@@ -65,7 +68,7 @@ async function readJson(res: Response): Promise<Record<string, unknown>> {
  * no delay, the server never blocks). Amount, strategy and status are all
  * decided server-side; nothing from the widget's onComplete is sent.
  */
-export function PaymentStep({ sessionId, title, price, directChoices, phone }: PaymentStepProps) {
+export function PaymentStep({ sessionId, title, price, directChoices, widgetAvailable, phone }: PaymentStepProps) {
   const [phase, setPhase] = useState<Phase>('choose')
   const [notice, setNotice] = useState<string | null>(null)
   const [gatewayError, setGatewayError] = useState<GatewayError | null>(null)
@@ -108,10 +111,10 @@ export function PaymentStep({ sessionId, title, price, directChoices, phone }: P
 
       if (res.ok && body.alreadyPaid) return setPhase('paid')
       if (res.ok && body.awaitingConfirmation) return setPhase('awaiting')
-      if (res.ok && typeof body.transactionId === 'string' && typeof body.publicKey === 'string') {
+      if (res.ok && typeof body.gatewayTransactionId === 'string' && typeof body.publicKey === 'string') {
         setPhase('choose')
         await openFedaPayWidget({
-          transactionId: body.transactionId,
+          gatewayTransactionId: body.gatewayTransactionId,
           publicKey: body.publicKey,
           onClosed: async () => {
             // A trigger only: the server re-checks by GET and decides.
@@ -190,9 +193,14 @@ export function PaymentStep({ sessionId, title, price, directChoices, phone }: P
                 {choice.name}
               </Button>
             ))}
-            <Button variant="outline" disabled={busy} onClick={() => void startAttempt(null)}>
-              Autre moyen de paiement
-            </Button>
+            {widgetAvailable && (
+              <Button variant="outline" disabled={busy} onClick={() => void startAttempt(null)}>
+                Autre moyen de paiement
+              </Button>
+            )}
+            {!widgetAvailable && directChoices.length === 0 && (
+              <p className="text-sm text-ink-700">Aucun moyen de paiement disponible pour ce pays.</p>
+            )}
           </div>
           {/* Back to step 1 for this SAME session: new phone or country, new attempts (decision of 21 Dec). */}
           <a href={`/test-checkout?session=${sessionId}&edit=1`} className="text-sm text-brand-600 underline">

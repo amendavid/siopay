@@ -4,6 +4,7 @@ import {
   CaptureRejectedError,
   InitiationRejectedError,
   InvalidPhoneError,
+  PaymentMethodUnavailableError,
   PaymentUnavailableError,
   SessionClosedError,
   SessionNotFoundError,
@@ -23,14 +24,16 @@ export function paymentResponse(result: PaymentResult): Response {
   // Exactly these three fields reach the browser: the widget is opened with
   // the gateway transaction id alone (an amount would make FedaPay create its
   // own transaction), the vendor's public key, and the environment — always
-  // live, fixed by the server (decision of 21 Dec).
-  return Response.json({ transactionId: result.transactionId, publicKey: result.publicKey, environment: result.environment })
+  // live, fixed by the server (decision of 21 Dec). OUR transaction id never
+  // reaches the browser (decision of 24 Dec), hence the explicit name.
+  return Response.json({ gatewayTransactionId: result.gatewayTransactionId, publicKey: result.publicKey, environment: result.environment })
 }
 
 /** Generic error codes only: messages may carry ids, never meant for the browser. */
 export function paymentErrorResponse(err: unknown): Response {
   if (err instanceof SessionNotFoundError) return Response.json({ error: 'session_not_found' }, { status: 404 })
   if (err instanceof SessionClosedError) return Response.json({ error: 'session_closed' }, { status: 409 })
+  if (err instanceof PaymentMethodUnavailableError) return Response.json({ error: 'method_unavailable' }, { status: 409 })
   if (err instanceof PaymentUnavailableError) return Response.json({ error: 'payment_unavailable' }, { status: 503 })
   if (err instanceof InvalidPhoneError) return Response.json({ error: 'invalid_phone' }, { status: 400 })
   // Clear refusal: nothing reached the phone, the UI may offer a new attempt

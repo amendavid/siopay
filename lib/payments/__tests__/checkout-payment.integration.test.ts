@@ -109,6 +109,12 @@ describe.skipIf(SKIP)('reopenPayment / startNewAttempt / onWidgetClosed — real
     gatewayCode = `test_gw_cp_${ts}`
     const { error: gwErr } = await db.from('gateways').insert({ code: gatewayCode, name: 'Integration Test Gateway (checkout)' })
     if (gwErr) throw gwErr
+    // What the gateway can do (0040): required before any method strategy.
+    const { error: gsErr } = await db.from('gateway_strategies').insert([
+      { gateway_code: gatewayCode, strategy: 'direct', initiation_mode: 'create_then_capture' },
+      { gateway_code: gatewayCode, strategy: 'widget', initiation_mode: 'create_then_capture' },
+    ])
+    if (gsErr) throw gsErr
 
     const { data: authData, error: authErr } = await db.auth.admin.createUser({
       email: `test-cp-${ts}@siopay-integration.test`,
@@ -264,7 +270,7 @@ describe.skipIf(SKIP)('reopenPayment / startNewAttempt / onWidgetClosed — real
       expect(row.external_id).toMatch(/^fake-/)
       expect(row.attempt_key).toBe(key)
       expect(row.payment_status).toBe('pending')
-      expect(result).toEqual({ kind: 'widget', transactionId: row.external_id, publicKey: PUBLIC_KEY, environment: 'live' })
+      expect(result).toEqual({ kind: 'widget', gatewayTransactionId: row.external_id, publicKey: PUBLIC_KEY, environment: 'live' })
     })
 
     it('reads the price from the payment link when it overrides the offer', async () => {
@@ -339,7 +345,7 @@ describe.skipIf(SKIP)('reopenPayment / startNewAttempt / onWidgetClosed — real
       expect(fake.initiateCalls[1].transactionId).not.toBe(fake.initiateCalls[0].transactionId)
       const all = await rows(sess)
       expect(all).toHaveLength(2)
-      expect(second).toMatchObject({ kind: 'widget', transactionId: all[1].external_id })
+      expect(second).toMatchObject({ kind: 'widget', gatewayTransactionId: all[1].external_id })
     })
 
     it('new attempt while the previous one turns out approved → no creation, "already paid", session reussie', async () => {
@@ -390,7 +396,7 @@ describe.skipIf(SKIP)('reopenPayment / startNewAttempt / onWidgetClosed — real
       const all = await rows(sess)
       expect(all).toHaveLength(2)
       expect(all[0].payment_status).toBe(previous.payment_status) // left untouched
-      expect(result).toEqual({ kind: 'widget', transactionId: all[1].external_id, publicKey: PUBLIC_KEY, environment: 'live' })
+      expect(result).toEqual({ kind: 'widget', gatewayTransactionId: all[1].external_id, publicKey: PUBLIC_KEY, environment: 'live' })
       const fields = { reason, sessionId: sess, transactionId: previous.id, externalId: previous.external_id }
       expect(Sentry.captureMessage).toHaveBeenCalledWith(expect.any(String), { level: 'warning', extra: fields })
       const logged = consoleSpies.flatMap((s) => s.mock.calls.map((c) => String(c[0]))).filter((l) => l.startsWith('{'))
@@ -446,7 +452,7 @@ describe.skipIf(SKIP)('reopenPayment / startNewAttempt / onWidgetClosed — real
       const result = await startNewAttempt(sess, key, deps())
 
       expect((await rows(sess)).map((r) => r.external_id)).toEqual([winnerExt])
-      expect(result).toEqual({ kind: 'widget', transactionId: winnerExt, publicKey: PUBLIC_KEY, environment: 'live' })
+      expect(result).toEqual({ kind: 'widget', gatewayTransactionId: winnerExt, publicKey: PUBLIC_KEY, environment: 'live' })
       expect(Sentry.captureMessage).toHaveBeenCalledWith(
         expect.any(String),
         expect.objectContaining({

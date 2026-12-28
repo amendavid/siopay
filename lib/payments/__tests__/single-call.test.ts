@@ -1,0 +1,410 @@
+/**
+ * Single-call payments (decisions of 24 and 28 Dec) through the REAL core and
+ * the REAL FeexPay adapter: only the network and the database are simulated
+ * (test/fake-db.ts). The database guarantees themselves are covered by
+ * single-call.integration.test.ts, on a preview branch.
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { createFakeDb } from '@/test/fake-db'
+
+vi.mock('@sentry/nextjs', () => ({ captureException: vi.fn(), captureMessage: vi.fn() }))
+import * as Sentry from '@sentry/nextjs'
+
+const h = vi.hoisted(() => ({ db: null as unknown as { from: (t: string) => unknown } }))
+vi.mock('@/lib/db/client', () => ({ createServerClient: () => h.db }))
+
+import { CaptureRejectedError, PaymentMethodUnavailableError, reopenPayment, startNewAttempt } from '../checkout-payment'
+import { paymentErrorResponse, paymentResponse } from '../checkout-response'
+import { withReadJournal } from '../gateways'
+import { createFedaPayGateway } from '../gateways/fedapay'
+import { createFeexPayGateway } from '../gateways/feexpay'
+import { API_KEY, KEY_BLOCKED, NOT_FOUND, payment, SHOP } from '../gateways/feexpay/__tests__/fixtures'
+import { pollAttempt, pollDueAttempts } from '../polling'
+
+const MTN = 'method-mtn'
+const DISABLED = 'method-disabled'
+const PHONE = { number: '0199887766', country: 'BJ' }
+const choice = { paymentMethodId: MTN, phone: PHONE }
+const PERSONAL = ['0199887766', '99887766', 'buyer@example.test', API_KEY, SHOP]
+
+// --- FeexPay, simulated ----------------------------------------------------
+type Remote = Record<string, unknown> & { reference: string; callback_info: string; status: string }
+let remote: Remote[]
+let posts: { url: string; body: Record<string, unknown> }[]
+let onPost: (body: Record<string, unknown>) => Response | Promise<Response>
+let onGet: (() => Response) | null
+let refSeq = 0
+const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status })
+
+function create(body: Record<string, unknown>, over: Record<string, unknown> = {}): Remote {
+  const made = payment({ reference: `ref-${++refSeq}`, callback_info: body.callback_info, amount: body.amount, ...over }) as Remote
+  remote.push(made)
+  return made
+}
+
+const feexpay = vi.fn<typeof fetch>(async (input, init) => {
+  const url = new URL(String(input))
+  if (init?.method === 'POST') {
+    const body = JSON.parse(String(init.body))
+    posts.push({ url: url.pathname, body })
+    return onPost(body)
+  }
+  if (onGet) return onGet()
+  const id = decodeURIComponent(url.pathname.split('/').pop()!)
+  const found = remote.find((p) => (url.searchParams.get('by') === 'callback_info' ? p.callback_info : p.reference) === id)
+  return found ? json(200, found) : json(404, NOT_FOUND)
+})
+
+const deps = {
+  refusalSearchDelayMs: 0,
+  loadGateway: async (credential: { id: string; gateway: string }) =>
+    withReadJournal(createFeexPayGateway({ credentialId: credential.id, credentials: { api_key: API_KEY, shop_id: SHOP }, fetch: feexpay }), credential),
+}
+
+// --- our data --------------------------------------------------------------
+let fake: ReturnType<typeof createFakeDb>
+const method = (id: string, code: string, enabled: boolean) => ({
+  gateway_code: 'feexpay',
+  payment_method_id: id,
+  gateway_method_code: code,
+  payment_methods: { name: code, country_code: 'BJ' },
+  gateway_method_strategies: [
+    { strategy: 'direct', gateway_method_policies: [{ strategy: 'direct', is_enabled: enabled, allow_vendor_preference: false }], space_gateway_method_preferences: [] },
+  ],
+})
+
+let consoleSpies: ReturnType<typeof vi.spyOn>[]
+let httpBodies: string[]
+beforeEach(() => {
+  vi.clearAllMocks()
+  remote = []
+  posts = []
+  httpBodies = []
+  onGet = null
+  onPost = (body) => {
+    const made = create(body)
+    return json(202, { reference: made.reference, message: 'Accepted', status: 'PENDING', amount: body.amount, callback_info: body.callback_info, phoneNumber: body.phoneNumber })
+  }
+  fake = createFakeDb({
+    checkout_sessions: [
+      { id: 'sess', status: 'ouverte', expires_at: new Date(Date.now() + 3_600_000).toISOString(), space_id: 'space', customer_id: 'cust', payment_link_id: 'link', is_test: false },
+    ],
+    gateway_credentials: [{ id: 'cred', gateway: 'feexpay', space_id: 'space', currency: 'XOF', is_default: true, status: 'active' }],
+    payment_links: [{ id: 'link', title: 'Formation', base_price_amount: 100, offers: { base_price_amount: 100, base_price_currency: 'XOF' } }],
+    customers: [{ id: 'cust', email: 'buyer@example.test' }],
+    gateways: [{ code: 'feexpay', direct_phone_keeps_national_prefix: true, direct_phone_includes_dial_code: true }],
+    gateway_strategies: [{ gateway_code: 'feexpay', strategy: 'direct', initiation_mode: 'single_call' }],
+    gateway_methods: [method(MTN, 'mtn', true), method(DISABLED, 'moov', false)],
+    countries: [{ code: 'BJ', phone_dial_code: '229', phone_number_length: 10, phone_legacy_number_length: 8, phone_legacy_prefix: '01' }],
+    transactions: [],
+  })
+  h.db = fake
+  consoleSpies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((s) => vi.spyOn(console, s).mockImplementation(() => {}))
+})
+
+const emitted = () =>
+  JSON.stringify([
+    consoleSpies.map((s) => s.mock.calls),
+    vi.mocked(Sentry.captureMessage).mock.calls,
+    vi.mocked(Sentry.captureException).mock.calls.map(([e, c]) => [String(e), c]),
+  ])
+
+afterEach(() => {
+  // Whatever the scenario: no personal data nor secret in any output, and our
+  // transaction ids never in an answer to the browser.
+  for (const value of PERSONAL) expect(emitted() + httpBodies.join()).not.toContain(value)
+  for (const tx of rows()) expect(httpBodies.join()).not.toContain(tx.id)
+  consoleSpies.forEach((s) => s.mockRestore())
+})
+
+type Tx = { id: string; external_id: string | null; payment_status: string; initiation_mode: string; failure_reason: string | null; poll_count: number; next_poll_at: string; created_at: string }
+const rows = () => fake.tables.transactions as unknown as Tx[]
+const session = () => fake.tables.checkout_sessions[0]
+const journal = () =>
+  consoleSpies
+    .flatMap((s) => s.mock.calls)
+    .map(([line]) => JSON.parse(String(line)) as Record<string, unknown>)
+const anomalies = () => journal().filter((l) => l.event === 'gateway_anomaly')
+const alerts = () => vi.mocked(Sentry.captureMessage).mock.calls.map(([m]) => m)
+
+let click = 0
+/** One click, answered over HTTP like the route does. */
+async function pay(key = `click-${++click}`, over: Record<string, unknown> = choice) {
+  const res = await startNewAttempt('sess', key, deps, over).then(paymentResponse, (err: unknown) => {
+    if (!(err instanceof CaptureRejectedError || err instanceof PaymentMethodUnavailableError)) throw err
+    return paymentErrorResponse(err)
+  })
+  const text = await res.text()
+  httpBodies.push(text)
+  return { status: res.status, body: JSON.parse(text) }
+}
+const poll = (tx: Tx) => pollAttempt({ ...tx, credential: { id: 'cred', gateway: 'feexpay' } }, deps)
+
+// ---------------------------------------------------------------------------
+describe('single call — the request', () => {
+  it('the row exists BEFORE the call, without a reference; then the reference is written', async () => {
+    let atCall: Tx[] = []
+    const answer = onPost
+    onPost = (body) => {
+      atCall = rows().map((r) => ({ ...r }))
+      return answer(body)
+    }
+    expect(await pay()).toEqual({ status: 200, body: { awaitingConfirmation: true } })
+
+    expect(atCall).toHaveLength(1)
+    expect(atCall[0]).toMatchObject({ external_id: null, initiation_mode: 'single_call', payment_status: 'pending' })
+    expect(rows()[0]).toMatchObject({ external_id: remote[0].reference, payment_status: 'pending' })
+    // Amount from our database, number with its dialing code, our id sent along.
+    expect(posts).toEqual([{ url: '/api/transactions/public/requesttopay/mtn', body: { shop: SHOP, amount: 100, phoneNumber: '2290199887766', description: 'Formation', callback_info: rows()[0].id } }])
+  })
+
+  it('the same click on two instances → ONE phone rings', async () => {
+    const { insertSingleCallAttempt } = await import('../idempotence')
+    // The other instance already wrote its row for this click.
+    await insertSingleCallAttempt({ id: 'other', attempt_key: 'same', capture_strategy: 'direct', payment_method_id: MTN, session_id: 'sess', space_id: 'space', gateway_credential_id: 'cred', amount: 100, currency: 'XOF' })
+    expect((await pay('same')).body).toEqual({ awaitingConfirmation: true })
+    expect(posts).toHaveLength(0)
+    expect(rows()).toHaveLength(1)
+  })
+
+  it('the row cannot be written → nothing is sent', async () => {
+    fake.failOnce('transactions', 'insert')
+    await expect(pay()).rejects.toMatchObject({ code: '57P01' })
+    expect(posts).toHaveLength(0)
+  })
+
+  it('answer lost (timeout) → "check your phone", never resent; polling finds the payment and settles it', async () => {
+    onPost = (body) => {
+      create(body)
+      throw new DOMException('timed out', 'TimeoutError')
+    }
+    expect((await pay()).body).toEqual({ awaitingConfirmation: true })
+    expect(rows()[0]).toMatchObject({ external_id: null, payment_status: 'pending' })
+    expect(anomalies()).toEqual([expect.objectContaining({ anomaly: 'request_uncertain', gateway: 'feexpay', method: 'mtn', httpStatus: null })])
+
+    remote[0].status = 'SUCCESSFUL'
+    expect(await poll(rows()[0])).toBe('resolved')
+    expect(rows()[0]).toMatchObject({ external_id: remote[0].reference, payment_status: 'succeeded' })
+    expect(session().status).toBe('reussie')
+    expect(posts).toHaveLength(1)
+  })
+
+  it('reference received but not written (database outage) → still "check your phone", found again by polling', async () => {
+    fake.failOnce('transactions', 'update')
+    expect((await pay()).body).toEqual({ awaitingConfirmation: true })
+    expect(rows()[0].external_id).toBeNull()
+    await poll(rows()[0])
+    expect(rows()[0].external_id).toBe(remote[0].reference)
+  })
+})
+
+describe('single call — clear refusal, then a search by our id', () => {
+  const refuse = (status: number, body: unknown) => () => json(status, body)
+
+  it('nothing exists at the gateway → failed with its cause, a new attempt is possible at once', async () => {
+    onPost = refuse(400, { statusCode: 400, code: 'PAYER_NOT_FOUND', message: 'numéro 2290199887766 inconnu' })
+    expect(await pay()).toEqual({ status: 422, body: { error: 'capture_rejected' } })
+    expect(rows()[0]).toMatchObject({ payment_status: 'failed', failure_reason: 'invalid_number', external_id: null })
+    expect(anomalies()).toEqual([
+      expect.objectContaining({ anomaly: 'request_refused', gateway: 'feexpay', method: 'mtn', httpStatus: 400, gatewayErrorCode: 'PAYER_NOT_FOUND' }),
+    ])
+    expect(session().status).toBe('ouverte')
+  })
+
+  it('a payment exists despite the refusal → attached, pending, "check your phone"', async () => {
+    onPost = (body) => {
+      create(body)
+      return json(409, { statusCode: 409, message: 'conflict' })
+    }
+    expect((await pay()).body).toEqual({ awaitingConfirmation: true })
+    expect(rows()[0]).toMatchObject({ payment_status: 'pending', external_id: remote[0].reference })
+  })
+
+  it('the search gives no clear answer → pending, polling will settle it', async () => {
+    onPost = refuse(401, KEY_BLOCKED)
+    onGet = () => json(401, KEY_BLOCKED)
+    expect((await pay()).status).toBe(422)
+    expect(rows()[0]).toMatchObject({ payment_status: 'pending', external_id: null })
+    expect(anomalies().map((a) => [a.anomaly, a.method, a.httpStatus, a.gatewayErrorCode])).toEqual([
+      ['request_refused', 'mtn', 401, 'API_KEY_BLOCKED'],
+      ['reference_search_failed', 'mtn', 401, 'API_KEY_BLOCKED'],
+    ])
+  })
+})
+
+describe('single call — a method that cannot be offered', () => {
+  it.each([
+    ['disabled by the admin (no widget to fall back on)', { ...choice, paymentMethodId: DISABLED }],
+    ['the widget itself, asked by a browser', {}],
+    ['a method unknown to this gateway', { ...choice, paymentMethodId: 'nope' }],
+  ])('%s → refused, no row, no request', async (_label, over) => {
+    expect(await pay(undefined, over)).toEqual({ status: 409, body: { error: 'method_unavailable' } })
+    expect(rows()).toHaveLength(0)
+    expect(posts).toHaveLength(0)
+  })
+})
+
+describe('single call — missing reference, later', () => {
+  const lose = () => {
+    onPost = (body) => {
+      create(body)
+      throw new TypeError('fetch failed')
+    }
+  }
+
+  it('reopening finds the payment and never rings the phone again', async () => {
+    lose()
+    await pay()
+    remote[0].status = 'SUCCESSFUL'
+    expect(await reopenPayment('sess', deps)).toEqual({ kind: 'already_paid' })
+    expect(posts).toHaveLength(1)
+  })
+
+  it('new attempt: the previous one, paid without our knowing, is found first → already paid, nothing sent', async () => {
+    lose()
+    await pay()
+    remote[0].status = 'SUCCESSFUL'
+    expect((await pay()).body).toEqual({ alreadyPaid: true })
+    expect(posts).toHaveLength(1)
+  })
+
+  it('new attempt: a previous one that cannot be found NEVER blocks it', async () => {
+    onPost = () => json(502, {})
+    await pay()
+    onPost = (body) => json(202, { reference: create(body).reference, callback_info: body.callback_info })
+    expect((await pay()).body).toEqual({ awaitingConfirmation: true })
+    expect(rows()).toHaveLength(2)
+    expect(journal()).toContainEqual(expect.objectContaining({ event: 'unverifiable_previous_attempt', reason: 'no_reference' }))
+  })
+
+  it.each([
+    ['another shop', { shop: 'someone-else' }],
+    ['another amount', { amount: 5000 }],
+    ['no currency', { currency: undefined }],
+  ])('payment with our id but %s → never attached, alerted', async (_label, over) => {
+    onPost = (body) => {
+      create(body, { status: 'SUCCESSFUL', ...over })
+      throw new TypeError('fetch failed')
+    }
+    await pay()
+    expect(await poll(rows()[0])).toBe('rescheduled')
+    expect(rows()[0]).toMatchObject({ external_id: null, payment_status: 'pending' })
+    expect(alerts()).toContain('FeexPay payment found but not attached: it does not match the attempt')
+    expect(anomalies()).toContainEqual(expect.objectContaining({ anomaly: 'status_unreadable', method: 'mtn' }))
+  })
+
+  it('last check, still nothing → expired, with an alert', async () => {
+    onPost = () => json(502, {})
+    await pay()
+    rows()[0].poll_count = 6
+    expect(await poll(rows()[0])).toBe('expired')
+    expect(alerts()).toContain('Attempt expired without a gateway reference')
+  })
+})
+
+describe('single call — sibling of a paid session', () => {
+  /** A first attempt whose answer was lost, then a second one that gets paid. */
+  async function paidWithLostSibling() {
+    onPost = (body) => {
+      create(body)
+      throw new TypeError('fetch failed')
+    }
+    onGet = () => json(503, {}) // the gateway cannot be searched meanwhile
+    await pay()
+    onPost = (body) => json(202, { reference: create(body).reference, callback_info: body.callback_info })
+    await pay()
+    onGet = null
+    const [lost, second] = rows()
+    lost.created_at = new Date(Date.now() - 120_000).toISOString()
+    lost.next_poll_at = new Date(Date.now() + 600_000).toISOString()
+    remote[1].status = 'SUCCESSFUL'
+    await poll(second)
+    expect(session().status).toBe('reussie')
+    return lost
+  }
+
+  it('not expired blindly: its check is made due now, and the next run searches it', async () => {
+    const lost = await paidWithLostSibling()
+    expect(lost.payment_status).toBe('pending')
+    expect(new Date(lost.next_poll_at).getTime()).toBeLessThanOrEqual(Date.now())
+
+    remote[0].status = 'PENDING'
+    expect(await pollDueAttempts({ deps })).toMatchObject({ selected: 1, expired: 1, errors: 0 })
+    expect(rows()[0]).toMatchObject({ payment_status: 'expired', external_id: remote[0].reference })
+  })
+
+  it('it was paid too → recorded, double payment reported', async () => {
+    const lost = await paidWithLostSibling()
+    remote[0].status = 'SUCCESSFUL'
+    expect(await poll(lost)).toBe('resolved')
+    expect(rows().map((r) => r.payment_status)).toEqual(['succeeded', 'succeeded'])
+    expect(journal()).toContainEqual(expect.objectContaining({ event: 'double_payment_on_session', transactionIds: rows().map((r) => r.id) }))
+  })
+
+  it('nothing exists for it → expired, with the alert', async () => {
+    const lost = await paidWithLostSibling()
+    remote.shift()
+    expect(await poll(lost)).toBe('expired')
+    expect(alerts()).toContain('Attempt expired without a gateway reference')
+  })
+
+  it('no clear answer → kept for the next check, not expired', async () => {
+    const lost = await paidWithLostSibling()
+    onGet = () => json(503, {})
+    expect(await poll(lost)).toBe('rescheduled')
+    expect(rows()[0].payment_status).toBe('pending')
+  })
+})
+
+describe('journal per method (decision of 28 Dec) — both gateways', () => {
+  const FULL = { event: 'gateway_anomaly', method: 'mtn', transactionId: expect.any(String), externalId: expect.any(String) }
+
+  it('FeexPay: failed GET, unreadable status, unknown failure code → gateway, method, HTTP status and code', async () => {
+    await pay()
+    const gateway = await deps.loadGateway({ id: 'cred', gateway: 'feexpay' })
+    const ref = rows()[0].external_id!
+
+    onGet = () => json(401, KEY_BLOCKED)
+    await expect(gateway.getTransactionStatus(ref)).rejects.toThrow()
+    onGet = null
+    remote[0].status = 'STRANGE'
+    await gateway.getTransactionStatus(ref)
+    remote[0].status = 'FAILED'
+    remote[0].reason = 'NEW_CODE'
+    await gateway.getTransactionStatus(ref)
+    remote[0].reason = 'refus pour 2290199887766 buyer@example.test' // a sentence instead of a code
+    await gateway.getTransactionStatus(ref)
+
+    expect(anomalies()).toEqual([
+      { ...FULL, anomaly: 'status_check_failed', gateway: 'feexpay', httpStatus: 401, gatewayErrorCode: 'API_KEY_BLOCKED', fields: [] },
+      { ...FULL, anomaly: 'status_unreadable', gateway: 'feexpay', httpStatus: 200, gatewayErrorCode: 'STRANGE', fields: ['status'] },
+      { ...FULL, anomaly: 'unknown_failure_code', gateway: 'feexpay', httpStatus: 200, gatewayErrorCode: 'NEW_CODE' },
+      { ...FULL, anomaly: 'unknown_failure_code', gateway: 'feexpay', httpStatus: 200, gatewayErrorCode: '(not a code)' },
+    ])
+  })
+
+  it('FedaPay: same line for an unknown code, an unknown reported method and a failed GET', async () => {
+    const { applyGatewayStatus } = await import('../verify-transaction')
+    const { findTransactionByExternalId } = await import('../idempotence')
+    fake.tables.gateway_credentials[0].gateway = 'fedapay'
+    fake.tables.gateway_methods.push({ ...method(MTN, 'mtn_open', true), gateway_code: 'fedapay' })
+    await fake.from('transactions').insert({ id: 'tx-feda', session_id: 'sess', space_id: 'space', external_id: '123', gateway_credential_id: 'cred', payment_method_id: MTN, payment_status: 'pending', amount: 100, currency: 'XOF' })
+    let answer = json(200, {
+      'v1/transaction': { id: 123, status: 'declined', amount: 100, last_error_code: 'NEW_FEDA_CODE', merchant_reference: null, payment_token: null, payment_url: null, mode: 'new_mode', currency: { iso: 'XOF', div: 1 } },
+    })
+    const credential = { id: 'cred', gateway: 'fedapay' }
+    const gateway = withReadJournal(createFedaPayGateway({ credentialId: 'cred', credentials: { secret_key: 'sk_live_x' }, fetch: async () => answer }), credential)
+
+    const status = await gateway.getTransactionStatus('123')
+    await applyGatewayStatus((await findTransactionByExternalId('123'))!, status!)
+    answer = json(500, { message: 'panne pour buyer@example.test' })
+    await expect(gateway.getTransactionStatus('123')).rejects.toThrow()
+
+    const line = { event: 'gateway_anomaly', gateway: 'fedapay', method: 'mtn_open', transactionId: 'tx-feda', externalId: '123' }
+    expect(anomalies()).toEqual([
+      { ...line, anomaly: 'unknown_failure_code', httpStatus: 200, gatewayErrorCode: 'NEW_FEDA_CODE' },
+      { ...line, anomaly: 'unknown_reported_method', httpStatus: 200, gatewayErrorCode: 'new_mode' },
+      { ...line, anomaly: 'status_check_failed', httpStatus: 500, gatewayErrorCode: null, fields: [] },
+    ])
+  })
+})

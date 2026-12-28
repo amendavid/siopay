@@ -33,6 +33,12 @@ describe.skipIf(SKIP)('test checkout page — real DB', () => {
     gatewayCode = `test_gw_tc_${ts}`
     const { error: gwErr } = await db.from('gateways').insert({ code: gatewayCode, name: 'Integration Test Gateway (test checkout)' })
     if (gwErr) throw gwErr
+    // What the gateway can do (0040): required before any method strategy.
+    const { error: gsErr } = await db.from('gateway_strategies').insert([
+      { gateway_code: gatewayCode, strategy: 'direct', initiation_mode: 'create_then_capture' },
+      { gateway_code: gatewayCode, strategy: 'widget', initiation_mode: 'create_then_capture' },
+    ])
+    if (gsErr) throw gsErr
 
     // Names chosen so the expected order (fr collation) is not insertion order.
     const names = { direct: `Zeta direct ${ts}`, widgetOnly: `Alpha widget ${ts}`, disabled: `Beta disabled ${ts}`, otherCountry: `Gamma other country ${ts}` }
