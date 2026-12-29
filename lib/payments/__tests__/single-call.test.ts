@@ -221,14 +221,55 @@ describe('single call — clear refusal, then a search by our id', () => {
   })
 
   it('the search gives no clear answer → pending, polling will settle it', async () => {
-    onPost = refuse(401, KEY_BLOCKED)
-    onGet = () => json(401, KEY_BLOCKED)
+    onPost = refuse(400, { statusCode: 400, code: 'BAD_REQUEST' })
+    onGet = () => json(500, {})
     expect((await pay()).status).toBe(422)
     expect(rows()[0]).toMatchObject({ payment_status: 'pending', external_id: null })
     expect(anomalies().map((a) => [a.anomaly, a.method, a.httpStatus, a.gatewayErrorCode])).toEqual([
-      ['request_refused', 'mtn', 401, 'API_KEY_BLOCKED'],
-      ['reference_search_failed', 'mtn', 401, 'API_KEY_BLOCKED'],
+      ['request_refused', 'mtn', 400, 'BAD_REQUEST'],
+      ['reference_search_failed', 'mtn', 500, null],
     ])
+  })
+
+  it('keys refused (401) → failed at once, no search, and an alert naming the credential, never the key (29 Dec)', async () => {
+    onPost = refuse(401, { ...KEY_BLOCKED, code: 'INVALID_API_KEY' })
+    expect(await pay()).toEqual({ status: 422, body: { error: 'capture_rejected' } })
+    expect(rows()[0]).toMatchObject({ payment_status: 'failed', failure_reason: 'unknown', external_id: null })
+    expect(feexpay).toHaveBeenCalledTimes(1) // the refused request, no GET
+    expect(anomalies().map((a) => [a.anomaly, a.method, a.httpStatus, a.gatewayErrorCode])).toEqual([['request_refused', 'mtn', 401, 'INVALID_API_KEY']])
+    expect(vi.mocked(Sentry.captureMessage).mock.calls).toEqual([
+      ['Vendor keys refused by the gateway', expect.objectContaining({ level: 'error', extra: { gateway: 'feexpay', gatewayCredentialId: 'cred' } })],
+    ])
+    expect(Sentry.captureException).not.toHaveBeenCalled()
+
+    // Keys corrected: the same session can be paid.
+    onPost = (body) => json(202, { reference: create(body).reference, callback_info: body.callback_info })
+    expect((await pay()).body).toEqual({ awaitingConfirmation: true })
+  })
+
+  it('FedaPay creation refused for its keys → same alert, no attempt recorded', async () => {
+    fake.tables.gateway_credentials[0].gateway = 'fedapay'
+    fake.tables.gateways[0].code = 'fedapay'
+    Object.assign(fake.tables.gateway_strategies[0], { gateway_code: 'fedapay', initiation_mode: 'create_then_capture' })
+    fake.tables.gateway_methods[0].gateway_code = 'fedapay'
+    const loadGateway = async () => createFedaPayGateway({ credentialId: 'cred', credentials: { secret_key: 'sk_live_x' }, fetch: async () => json(401, { message: 'Erreur authentification' }) })
+    await expect(startNewAttempt('sess', 'click-feda', { ...deps, loadGateway }, choice)).rejects.toThrow()
+    expect(rows()).toEqual([])
+    expect(alerts()).toEqual(['Vendor keys refused by the gateway'])
+  })
+
+  it('403 → an ordinary refusal: searched by our id, no alert about the keys', async () => {
+    onPost = refuse(403, { statusCode: 403, code: 'FORBIDDEN' })
+    expect((await pay()).status).toBe(422)
+    expect(feexpay).toHaveBeenCalledTimes(2)
+    expect(alerts()).not.toContain('Vendor keys refused by the gateway')
+  })
+
+  it('keys refused while READING an attempt → it stays active: a payment may exist', async () => {
+    await pay()
+    onGet = () => json(401, KEY_BLOCKED)
+    expect(await poll(rows()[0])).toBe('rescheduled')
+    expect(rows()[0].payment_status).toBe('pending')
   })
 })
 

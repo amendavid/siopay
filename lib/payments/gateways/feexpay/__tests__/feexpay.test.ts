@@ -170,6 +170,11 @@ describe('FeexPay — getTransactionStatus', () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
+  it('COULD_NOT_PERFORM_TRANSACTION → a known code, classified unknown, no alert (29 Dec)', () => {
+    expect(normalizeFeexPayFailureReason('COULD_NOT_PERFORM_TRANSACTION')).toBe('unknown')
+    expect(Sentry.captureMessage).not.toHaveBeenCalled()
+  })
+
   it('unknown failure code → unknown; a free text is never repeated', () => {
     expect(normalizeFeexPayFailureReason(`refused for ${BUYER}`)).toBe('unknown')
     expect(outputs()).not.toContain(BUYER)

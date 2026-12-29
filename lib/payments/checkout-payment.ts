@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import * as Sentry from '@sentry/nextjs'
 import { safeError } from '@/lib/observability/safe-error'
 import { createServerClient } from '@/lib/db/client'
-import { classifyCaptureError } from './capture-outcome'
+import { classifyCaptureError, isKeyRefusal } from './capture-outcome'
 import { loadGatewayStrategies, resolveCaptureStrategy, type CaptureStrategy, type ResolvedCapture } from './capture-strategy'
 import { normalizePhoneNumber, phoneForGateway, type CountryPhoneRules } from '@/lib/phone'
 import { gatewayRefusalOf, type GatewayRefusal, type PaymentGateway } from './gateway'
@@ -339,7 +339,8 @@ async function createAttempt(
   } catch (err) {
     // Includes a duplicate merchant_reference: surfaced, never retried with
     // the same reference, and no row is written.
-    Sentry.captureException(safeError(err), { extra: { ...source, transactionId, sessionId: session.id } })
+    if (isKeyRefusal(err)) reportRefusedKeys(credential.gateway, credential.id)
+    else Sentry.captureException(safeError(err), { extra: { ...source, transactionId, sessionId: session.id } })
     // A clear refusal (4xx, same rule as for the capture): nothing exists at
     // the gateway, the next attempt gets a new reference.
     const outcome = classifyCaptureError(err)
@@ -476,7 +477,8 @@ async function payInOneCall(
       Sentry.captureException(safeError(err), { level: 'warning', extra })
       return AWAITING_CONFIRMATION
     }
-    Sentry.captureException(safeError(err), { extra })
+    if (isKeyRefusal(err)) reportRefusedKeys(payment.gatewayCode, payment.credentialId)
+    else Sentry.captureException(safeError(err), { extra })
     if (await existsDespiteRefusal(row, gateway, err, deps.refusalSearchDelayMs)) return AWAITING_CONFIRMATION
     throw new CaptureRejectedError(transactionId, null, session.is_test ? gatewayRefusalOf(err) : null)
   }
@@ -497,20 +499,36 @@ async function payInOneCall(
 }
 
 /**
+ * The vendor must be told that the gateway refuses their keys (decision of
+ * 29 Dec). The credential's id, never the key; one Sentry issue per credential.
+ */
+function reportRefusedKeys(gateway: string, gatewayCredentialId: string): void {
+  Sentry.captureMessage('Vendor keys refused by the gateway', {
+    level: 'error',
+    fingerprint: ['vendor-keys-refused', gateway, gatewayCredentialId],
+    extra: { gateway, gatewayCredentialId },
+  })
+}
+
+/**
  * After a clear refusal (decision of 24 Dec): the gateway is searched by our
  * id a few seconds later. Nothing there → the attempt is failed. A payment
  * there → true. No clear answer → the attempt stays pending, polling settles it.
+ * Refused keys (decision of 29 Dec): failed at once, without any search.
  */
 async function existsDespiteRefusal(row: TransactionRow, gateway: PaymentGateway, refused: unknown, delayMs: number): Promise<boolean> {
   try {
-    // Refused by our own checks: nothing left this server, nothing to search.
+    // Refused by our own checks (nothing left this server) or for its keys
+    // (nothing was created): nothing to search.
+    const keysRefused = isKeyRefusal(refused)
     const neverSent = (refused as { notSent?: unknown } | null)?.notSent === true
-    if (!neverSent) {
+    if (!neverSent && !keysRefused) {
       await new Promise((resolve) => setTimeout(resolve, delayMs))
       const { outcome } = await attachMissingReference(row, gateway)
       if (outcome !== 'none') return outcome === 'attached'
     }
-    const code = gatewayRefusalOf(refused)?.code
+    // Refused keys are not the buyer's fault: `unknown`, whatever the code.
+    const code = keysRefused ? null : gatewayRefusalOf(refused)?.code
     const failureReason = code ? gateway.normalizeFailureReason(code) : FailureReason.unknown
     await writeTransactionStatus(row.id, TransactionStatus.pending, 'payment_failed', { failureReason })
   } catch (err) {

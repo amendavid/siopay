@@ -285,6 +285,7 @@ Règles applicables à chaque contribution :
 - **`external_id` vide** : seulement en méthode 2, le temps d'obtenir la référence, et jamais sur une tentative `succeeded` (garanti par la base).
 - **Référence manquante** : recherchée par `GET …/single/status/{notre id}?by=callback_info` à chaque passage du polling, à la réouverture et avant une nouvelle tentative. Elle n'est rattachée que si `callback_info`, montant, devise **et** boutique (celle du vendeur) correspondent ; sinon alerte Sentry et expiration normale. Le webhook ne rattache jamais rien : `webhook.ts` et `webhook-schemas.ts` ne changent pas.
 - **Refus clair** : recherche par `callback_info` au bout de **3 s environ** (en réel, la transaction n'a été trouvée que 2 s après la réponse), puis `failed` si rien n'existe ; sinon la tentative reste en attente.
+- **Clés refusées par la passerelle** (décision du 29 déc.) : un refus d'authentification (HTTP 401) de la demande de paiement passe la tentative **directement en `failed`**, sans recherche ni attente (rien n'a pu être créé), avec `failure_reason` = `unknown` (ce n'est pas une faute de l'acheteur). En plus de la ligne `gateway_anomaly`, alerte Sentry « Vendor keys refused by the gateway » avec la passerelle et l'identifiant de la clé du vendeur (`gateway_credentials.id`), jamais la clé : on doit pouvoir prévenir le vendeur. Un 403 n'est traité ainsi que s'il est prouvé qu'une passerelle l'utilise pour une clé refusée (jamais observé) ; un 401 à la **lecture** d'un statut ne clôt jamais une tentative.
 - **Tentative sœur sans référence** : recherche par `callback_info` **avant** de l'expirer. Si un paiement est trouvé, il suit le chemin normal (vérification complète, puis double paiement enregistré et signalé s'il y a lieu).
 - **Expiration d'une tentative de méthode 2 sans référence** : alerte Sentry.
 - **Anciens numéros ivoiriens à 8 chiffres** : refusés en Direct, accepté par Amen le 28 déc. (10 chiffres depuis 2021).
@@ -307,6 +308,10 @@ Règles applicables à chaque contribution :
 - `GET /api/transactions/public/single/status/{référence}` : `reference`, `amount` (montant demandé ; 102 F débités pour 100), `currency`, `shop`, `callback_info`, `status`, `reason`. La recherche `?by=callback_info` fonctionne.
 - **Référence inconnue : HTTP 404 avec `status: "FAILED"` et `code: "NOT_FOUND"` dans le corps.** Ne **jamais** lire ce `FAILED` comme un échec de paiement : le statut n'est lu que sur un HTTP 200 dont la référence correspond.
 - Clé bloquée : HTTP 401 `API_KEY_BLOCKED`.
+- Clé invalide (29 déc.) : HTTP 401 `INVALID_API_KEY`, à la création comme à la recherche par `callback_info`.
+- **Paiement complet via SioPay** (29 déc., MTN Bénin, 100 F) : `succeeded` 12 s après l'appel, page ouverte (elle fait vérifier le statut par GET toutes les 5 s).
+- **Webhook** (29 déc., MTN Bénin, deux paiements de 100 F) : un seul webhook par paiement réussi, reçu environ 14 s après l'appel ; la référence du paiement est au premier niveau du corps, dans `reference` (seul champ lu, le reste du corps n'est pas observé). Onglet fermé, il a conclu seul le paiement (`status_written`). FeexPay accepte une adresse avec paramètre d'URL (contournement Vercel de la préversion). Pas observé : un webhook d'échec.
+- **Référence perdue retrouvée par le polling seul** (29 déc., MTN Bénin, 100 F, page fermée, référence effacée à la main en préversion) : le cron l'a retrouvée par `callback_info` et a conclu `succeeded` au premier passage après la validation.
 - Une demande avec un numéro sans indicatif est acceptée, puis échoue avec `PAYER_NOT_FOUND`.
 - Réponse `free_sn` (vue par Amen, rapportée le 28 déc.) : HTTP **201**, `state: "Paying"`, `order_id` = `reference` (même valeur), `payment_token`, `payment_url` sur un domaine tiers (`mm-webpayment.bizao.com`), `user_msisdn`. **`user_msisdn` est une donnée personnelle** : jamais journalisée, ni rapportée, ni envoyée à Sentry.
 
@@ -315,7 +320,8 @@ Règles applicables à chaque contribution :
 | `reason` | Origine | `failure_reason` SioPay |
 |---|---|---|
 | `PAYER_NOT_FOUND` | observé en réel le 24 déc. (MTN Bénin, numéro sans indicatif) | `invalid_number` |
-| `LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED` | documentation, non observé | `unknown` jusqu'à observation |
+| `LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED` | observé en réel le 29 déc. (MTN Bénin, 500 000 F, solde insuffisant : aucune demande sur le téléphone, échec connu 12 s après l'appel) | `unknown`, classement à décider par Amen |
+| `COULD_NOT_PERFORM_TRANSACTION` | observé en réel le 29 déc. (MTN Bénin, demande refusée sur le téléphone, connue 4 min 13 après) | `unknown`, code connu donc sans alerte : trop vague pour `user_cancelled` (décision d'Amen du 29 déc.) |
 
 ## Paiements : règles prouvées (8 déc. 2026)
 

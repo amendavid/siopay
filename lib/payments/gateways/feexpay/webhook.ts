@@ -2,7 +2,7 @@ import type { WebhookSchema } from '@/lib/payments/webhook-schemas'
 
 /**
  * FeexPay webhook body: a flat object `{ reference, status, amount, ... }`
- * (documentation; not observed live yet). Only the payment reference is
+ * (documentation; `reference` confirmed live, 29 Dec). Only the payment reference is
  * extracted: everything else is forgeable or personal (phone, e-mail, names),
  * and the status always comes from the authenticated GET. The signature is
  * not checked (same rule as every gateway).
