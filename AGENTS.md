@@ -320,7 +320,7 @@ Règles applicables à chaque contribution :
 | `reason` | Origine | `failure_reason` SioPay |
 |---|---|---|
 | `PAYER_NOT_FOUND` | observé en réel le 24 déc. (MTN Bénin, numéro sans indicatif) | `invalid_number` |
-| `LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED` | observé en réel le 29 déc. (MTN Bénin, 500 000 F, solde insuffisant : aucune demande sur le téléphone, échec connu 12 s après l'appel) | `unknown`, classement à décider par Amen |
+| `LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED` | observé en réel le 29 déc. (MTN Bénin, 500 000 F, solde insuffisant : aucune demande sur le téléphone, échec connu 12 s après l'appel) | `insufficient_balance` (décision d'Amen du 29 déc.) ; le code couvre aussi un plafond atteint, le message du checkout (S7) dira « solde insuffisant ou plafond atteint » |
 | `COULD_NOT_PERFORM_TRANSACTION` | observé en réel le 29 déc. (MTN Bénin, demande refusée sur le téléphone, connue 4 min 13 après) | `unknown`, code connu donc sans alerte : trop vague pour `user_cancelled` (décision d'Amen du 29 déc.) |
 
 ## Paiements : règles prouvées (8 déc. 2026)

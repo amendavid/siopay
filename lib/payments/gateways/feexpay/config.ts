@@ -33,7 +33,7 @@ export const FEEXPAY_STATUS_MAP: Readonly<Record<string, NormalizedStatus['statu
 // the table of AGENTS.md.
 export const FEEXPAY_FAILURE_CODES: Readonly<Record<string, FailureReason>> = {
   PAYER_NOT_FOUND: FailureReason.invalid_number, // observed live, 24 Dec 2026 (MTN Benin); mapping decided by Amen
-  LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED: FailureReason.unknown, // docs: several causes in one code; unknown until observed (decision of 24 Dec)
+  LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED: FailureReason.insufficient_balance, // observed live, 29 Dec 2026 (MTN Benin, 500 000 F); also covers a reached limit (decision of 29 Dec)
   COULD_NOT_PERFORM_TRANSACTION: FailureReason.unknown, // observed live, 29 Dec 2026 (MTN Benin, refused on the phone); too vague for user_cancelled (decision of 29 Dec)
   ERR_INVALID_PHONE_NUMBER: FailureReason.invalid_number, // docs, not observed
 }

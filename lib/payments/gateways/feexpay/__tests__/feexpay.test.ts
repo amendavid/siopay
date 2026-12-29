@@ -142,7 +142,7 @@ describe('FeexPay — getTransactionStatus', () => {
 
   it.each([
     ['PAYER_NOT_FOUND', 'invalid_number'],
-    ['LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED', 'unknown'],
+    ['LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED', 'insufficient_balance'],
     ['', 'unknown'],
   ])('FAILED with reason %j → %s', async (reason, failureReason) => {
     expect(await gateway(reply(200, payment({ status: 'FAILED', reason }))).getTransactionStatus('ref-1')).toEqual({ status: 'failed', money: MONEY, failureReason })

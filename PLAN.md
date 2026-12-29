@@ -442,7 +442,7 @@ components/checkout/
 - [ ] Abandon détecté sur la session (règle décidée avec Amen en début de S7) et enregistré avec l'étape d'abandon
 - [ ] Testé sur mobile bas de gamme, connexion lente
 - [ ] Message sur le checkout indiquant que le montant débité peut différer du prix affiché (frais de passerelle) ; aucun calcul ni affichage de pourcentage (décision d'Amen du 8 déc.)
-- [ ] Message d'échec explicite par cause : `insufficient_balance`, `operator_timeout`, `user_cancelled`, `invalid_number`, et un message générique pour `unknown` — le message actuel « La demande précédente n'a pas abouti » est trop vague (demande d'Amen du 22 déc.)
+- [ ] Message d'échec explicite par cause : `insufficient_balance` (« solde insuffisant ou plafond atteint », décision d'Amen du 29 déc.), `operator_timeout`, `user_cancelled`, `invalid_number`, et un message générique pour `unknown` — le message actuel « La demande précédente n'a pas abouti » est trop vague (demande d'Amen du 22 déc.)
 - [ ] Erreurs Sentry côté navigateur du checkout : activer `tunnelRoute` de `@sentry/nextjs` pour qu'elles passent malgré les bloqueurs de publicités des acheteurs (constaté le 22 déc. sur la page d'exemple Sentry)
 
 ---
