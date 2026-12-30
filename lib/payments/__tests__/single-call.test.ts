@@ -350,7 +350,21 @@ describe('refusal and reference found at the same time (decision of 29 Dec)', ()
     expect(alerts().filter((m) => m === RECOVERED)).toHaveLength(1)
   })
 
-  it.each(['PENDING', 'FAILED', 'SOMETHING_NEW'])('failed first, then found %s → stays failed, reference kept, a human is alerted', async (status) => {
+  it('failed first, then found PENDING → active again with its reference, alerted; paid later → polling settles it (decision of 30 Dec)', async () => {
+    expect(await searchedAfterFailure({ status: 'PENDING' })).toMatchObject({ outcome: 'attached', row: { payment_status: 'processing' } })
+    expect(rows()[0]).toMatchObject({ payment_status: 'processing', external_id: remote[0].reference, failure_reason: null })
+    expect(session().status).toBe('ouverte')
+    expect(alerts().filter((m) => m === 'Pending payment found on an attempt failed without a reference: active again')).toHaveLength(1)
+    expect(alerts()).not.toContain(RECOVERED)
+
+    expect(await poll(rows()[0])).toBe('rescheduled')
+    remote[0].status = 'SUCCESSFUL'
+    expect(await poll(rows()[0])).toBe('resolved')
+    expect(rows()[0].payment_status).toBe('succeeded')
+    expect(session().status).toBe('reussie')
+  })
+
+  it.each(['FAILED', 'SOMETHING_NEW'])('failed first, then found %s → stays failed, reference kept, a human is alerted', async (status) => {
     expect(await searchedAfterFailure({ status })).toMatchObject({ outcome: 'attached', row: { payment_status: 'failed' } })
     expect(rows()[0]).toMatchObject({ payment_status: 'failed', external_id: remote[0].reference })
     expect(session().status).toBe('ouverte')
@@ -358,18 +372,20 @@ describe('refusal and reference found at the same time (decision of 29 Dec)', ()
     expect(alerts()).not.toContain(RECOVERED)
   })
 
-  it.each([
-    ['amount', { amount: 102 }],
-    ['currency', { currency: 'XAF' }],
-    ['shop', { shop: 'another-shop' }],
-  ])('found paid but %s differs → no proof: failed, without a reference', async (_field, over) => {
-    expect(await searchedAfterFailure({ status: 'SUCCESSFUL', ...over })).toEqual({ outcome: 'mismatch' })
+  it.each(
+    ['SUCCESSFUL', 'PENDING'].flatMap((status) => [
+      [status, 'amount', { amount: 102 }] as const,
+      [status, 'currency', { currency: 'XAF' }] as const,
+      [status, 'shop', { shop: 'another-shop' }] as const,
+    ]),
+  )('found %s but %s differs → no proof: failed, without a reference', async (status, _field, over) => {
+    expect(await searchedAfterFailure({ status, ...over })).toEqual({ outcome: 'mismatch' })
     expect(rows()[0]).toMatchObject({ payment_status: 'failed', external_id: null })
     expect(session().status).toBe('ouverte')
   })
 
-  it('found paid but callback_info is not our id → no proof: failed, without a reference', async () => {
-    onGet = () => json(200, payment({ callback_info: 'someone-else', status: 'SUCCESSFUL' }))
+  it.each(['SUCCESSFUL', 'PENDING'])('found %s but callback_info is not our id → no proof: failed, without a reference', async (status) => {
+    onGet = () => json(200, payment({ callback_info: 'someone-else', status }))
     const { attachMissingReference } = await import('../missing-reference')
     const { insertSingleCallAttempt, writeTransactionStatus } = await import('../idempotence')
     const row = await insertSingleCallAttempt({ id: 'tx-failed', attempt_key: 'k', capture_strategy: 'direct', payment_method_id: MTN, session_id: 'sess', space_id: 'space', gateway_credential_id: 'cred', amount: 100, currency: 'XOF' })
@@ -402,9 +418,9 @@ describe('refusal and reference found at the same time (decision of 29 Dec)', ()
     expect(rows()[0]).toMatchObject({ payment_status: 'failed', external_id: null })
   })
 
-  it('the recovery cannot be asked for through the ordinary status write', async () => {
+  it.each(['payment_found_after_refusal', 'pending_payment_found_after_refusal'] as const)('%s cannot be asked for through the ordinary status write', async (event) => {
     const { writeTransactionStatus } = await import('../idempotence')
-    await expect(writeTransactionStatus('any', 'failed', 'payment_found_after_refusal')).rejects.toThrow('recoverFailedAttempt')
+    await expect(writeTransactionStatus('any', 'failed', event)).rejects.toThrow('recoverFailedAttempt')
   })
 })
 

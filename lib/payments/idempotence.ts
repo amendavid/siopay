@@ -81,16 +81,24 @@ export async function recordGatewayReference(transactionId: string, externalId: 
   return (await findTransactionById(transactionId)).external_id === externalId
 }
 
+/** The two ways out of `failed`, by what the search says of the payment. */
+const RECOVERY_EVENTS = {
+  succeeded: 'payment_found_after_refusal',
+  processing: 'pending_payment_found_after_refusal',
+} as const satisfies Partial<Record<TransactionStatus, TransactionEvent>>
+export type RecoveredStatus = keyof typeof RECOVERY_EVENTS
+
 /**
- * failed → succeeded (decision of 30 Dec), the ONLY way out of `failed`: a
- * single-call attempt that failed without a reference, whose payment an
- * authenticated search proved (our id, amount, currency, vendor account). The
+ * failed → succeeded, or → processing when the payment is still pending
+ * (decisions of 30 Dec), the ONLY ways out of `failed`: a single-call attempt
+ * that failed without a reference, whose payment an authenticated search proved (our id, amount, currency, vendor account). The
  * caller holds that proof. Status and reference are written together, only
  * while the attempt is still failed AND without a reference: an attempt failed
- * with its reference can never match. True when this call wrote it.
+ * with its reference can never match. Back to processing, it is an ordinary
+ * active attempt again (polling, webhook, expiry). True when this call wrote it.
  */
-export async function recoverFailedAttempt(transactionId: string, externalId: string): Promise<boolean> {
-  const next = transitionTransaction(TransactionStatus.failed, 'payment_found_after_refusal')
+export async function recoverFailedAttempt(transactionId: string, externalId: string, status: RecoveredStatus): Promise<boolean> {
+  const next = transitionTransaction(TransactionStatus.failed, RECOVERY_EVENTS[status])
   if (next instanceof Error) throw next
   const db = createServerClient()
   const { data, error } = await db
@@ -226,7 +234,7 @@ export async function writeTransactionStatus(
   options: { failureReason?: FailureReason; onlyWithoutReference?: boolean } = {},
 ): Promise<TransactionStatus | null> {
   // Its conditions are not checked here: recoverFailedAttempt only.
-  if (event === 'payment_found_after_refusal') throw new Error('writeTransactionStatus: use recoverFailedAttempt')
+  if (expectedCurrentStatus === TransactionStatus.failed && (Object.values(RECOVERY_EVENTS) as TransactionEvent[]).includes(event)) throw new Error('writeTransactionStatus: use recoverFailedAttempt')
   const next = transitionTransaction(expectedCurrentStatus, event)
   if (next instanceof Error) throw next
 

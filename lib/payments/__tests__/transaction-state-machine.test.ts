@@ -52,10 +52,12 @@ describe('transitionTransaction — invalid transitions', () => {
       expect(transitionTransaction(TransactionStatus.failed, event)).toBeInstanceOf(Error)
     }
     expect(transitionTransaction(TransactionStatus.failed, 'payment_found_after_refusal')).toBe(TransactionStatus.succeeded)
+    expect(transitionTransaction(TransactionStatus.failed, 'pending_payment_found_after_refusal')).toBe(TransactionStatus.processing)
   })
 
   it.each(['pending', 'processing', 'expired', 'succeeded'] as const)('payment_found_after_refusal from %s → Error', (from) => {
     expect(transitionTransaction(from, 'payment_found_after_refusal')).toBeInstanceOf(Error)
+    expect(transitionTransaction(from, 'pending_payment_found_after_refusal')).toBeInstanceOf(Error)
   })
 
   it('expired → payment_succeeded (not via late webhook) → Error', () => {

@@ -1,7 +1,7 @@
 import * as Sentry from '@sentry/nextjs'
 import { safeError } from '@/lib/observability/safe-error'
 import type { PaymentGateway } from './gateway'
-import { findTransactionById, recordGatewayReference, recoverFailedAttempt, type ReferencedTransaction, type TransactionRow } from './idempotence'
+import { findTransactionById, recordGatewayReference, recoverFailedAttempt, type RecoveredStatus, type ReferencedTransaction, type TransactionRow } from './idempotence'
 import { TransactionStatus } from './types'
 import { settleRecoveredAttempt } from './verify-transaction'
 
@@ -13,7 +13,7 @@ export type AttachOutcome = { outcome: 'attached'; row: ReferencedTransaction } 
  * searched by OUR id; the reference is attached only when everything matches
  * (checked by the gateway). The caller then follows the usual path — except
  * for an attempt failed meanwhile, settled here: the row returned is then
- * `succeeded` or `failed`, with nothing left to ask. Throws when the gateway gives no clear answer.
+ * `succeeded` or `failed`, with nothing left to ask, or `processing` again. Throws when the gateway gives no clear answer.
  */
 export async function attachMissingReference(row: TransactionRow, gateway: PaymentGateway): Promise<AttachOutcome> {
   if (!gateway.singleCall) throw new Error(`Gateway ${gateway.name} cannot search a payment by our id`)
@@ -26,14 +26,15 @@ export async function attachMissingReference(row: TransactionRow, gateway: Payme
   const { externalId, status } = search
 
   let bound = await recordGatewayReference(row.id, externalId, { unlessFailed: true })
-  let recovered = false
+  let recovered: RecoveredStatus | null = null
   if (!bound) {
-    // Failed while the gateway was searched. Paid → succeeded and reference in
-    // one write (decision of 30 Dec); otherwise the reference alone is kept.
+    // Failed while the gateway was searched. Paid or pending → status and
+    // reference in one write (decisions of 30 Dec); otherwise (failed there
+    // too, unknown status) the reference alone is kept.
     const current = await findTransactionById(row.id)
     if (current.payment_status === TransactionStatus.failed && current.external_id === null) {
-      if (status === 'succeeded') recovered = await recover(row, externalId)
-      bound = recovered || (await recordGatewayReference(row.id, externalId))
+      if ((status === 'succeeded' || status === 'processing') && (await recover(row, externalId, status))) recovered = status
+      bound = recovered !== null || (await recordGatewayReference(row.id, externalId))
     }
   }
   if (!bound) {
@@ -46,7 +47,7 @@ export async function attachMissingReference(row: TransactionRow, gateway: Payme
 
   // Read again: the attempt may have been closed while the gateway was searched.
   const attached = { ...(await findTransactionById(row.id)), external_id: externalId }
-  if (recovered) await settleRecoveredAttempt(attached)
+  if (recovered) await settleRecoveredAttempt(attached, recovered)
   else if (attached.payment_status === TransactionStatus.failed) {
     Sentry.captureMessage('Gateway payment found for an attempt already failed', {
       level: 'error',
@@ -56,12 +57,12 @@ export async function attachMissingReference(row: TransactionRow, gateway: Payme
   return { outcome: 'attached', row: attached }
 }
 
-/** A payment we know is paid must never be lost silently: a failed write is alerted, then thrown. */
-async function recover(row: TransactionRow, externalId: string): Promise<boolean> {
+/** A payment we know exists must never be lost silently: a failed write is alerted, then thrown. */
+async function recover(row: TransactionRow, externalId: string, status: RecoveredStatus): Promise<boolean> {
   try {
-    return await recoverFailedAttempt(row.id, externalId)
+    return await recoverFailedAttempt(row.id, externalId, status)
   } catch (err) {
-    Sentry.captureException(safeError(err), { extra: { transactionId: row.id, externalId, sessionId: row.session_id, gatewayStatus: 'succeeded' } })
+    Sentry.captureException(safeError(err), { extra: { transactionId: row.id, externalId, sessionId: row.session_id, gatewayStatus: status } })
     throw err
   }
 }

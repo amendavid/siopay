@@ -6,6 +6,7 @@ import {
   findTransactionByExternalId,
   listSucceededAttempts,
   writeTransactionStatus,
+  type RecoveredStatus,
   type ReferencedTransaction,
 } from './idempotence'
 import { recordReportedMethod } from './reported-method'
@@ -246,16 +247,21 @@ function reportPaymentOnClosedAttempt(tx: ReferencedTransaction, status: Transac
 }
 
 /**
- * An attempt failed without a reference turned out to be paid, and was just
- * recorded succeeded (recoverFailedAttempt, decision of 30 Dec). Always
- * alerted; then the session follows as for any success — already paid means a
- * double payment, reported as usual.
+ * An attempt failed without a reference turned out to have a payment, and just
+ * left `failed` (recoverFailedAttempt, decisions of 30 Dec). Always alerted.
+ * Paid: the session follows as for any success — already paid means a double
+ * payment, reported as usual. Pending: nothing else, the attempt is active again.
  */
-export async function settleRecoveredAttempt(tx: ReferencedTransaction): Promise<void> {
-  const fields = { transactionId: tx.id, externalId: tx.external_id, sessionId: tx.session_id }
+export async function settleRecoveredAttempt(tx: ReferencedTransaction, status: RecoveredStatus): Promise<void> {
+  const fields = { transactionId: tx.id, externalId: tx.external_id, sessionId: tx.session_id, status }
   console.warn(JSON.stringify({ event: 'payment_recovered_on_failed_attempt', ...fields }))
-  Sentry.captureMessage('Payment found on an attempt failed without a reference: recorded as succeeded', { level: 'error', extra: fields })
-  await syncSession({ transaction: tx, newStatus: TransactionStatus.succeeded })
+  Sentry.captureMessage(
+    status === 'succeeded'
+      ? 'Payment found on an attempt failed without a reference: recorded as succeeded'
+      : 'Pending payment found on an attempt failed without a reference: active again',
+    { level: 'error', extra: fields },
+  )
+  await syncSession({ transaction: tx, newStatus: status })
 }
 
 /** An attempt failed WITH its reference is final: the payment cannot be recorded, so a human must know. Ids only. */
