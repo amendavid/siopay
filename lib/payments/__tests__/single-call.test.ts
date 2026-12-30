@@ -331,17 +331,80 @@ describe('refusal and reference found at the same time (decision of 29 Dec)', ()
     expect(session().status).toBe(status === 'SUCCESSFUL' ? 'reussie' : 'ouverte')
   })
 
-  it('failed first, payment found afterwards → reference kept, a human is alerted, nothing is overwritten', async () => {
+  /** A refused attempt, failed without a reference; then a search started while it was still pending ends. */
+  const searchedAfterFailure = async (over: Record<string, unknown>) => {
     const { attachMissingReference } = await import('../missing-reference')
     onPost = () => json(400, { code: 'BAD_REQUEST' })
     await pay()
-    const [tx] = rows()
-    expect(tx.payment_status).toBe('failed')
-    create({ callback_info: tx.id, amount: 100 }, { status: 'SUCCESSFUL' })
-    const found = await attachMissingReference({ ...tx, payment_status: 'pending' } as never, await deps.loadGateway({ id: 'cred', gateway: 'feexpay' }))
-    expect(found).toMatchObject({ outcome: 'attached', row: { payment_status: 'failed' } })
+    const tx = { ...rows()[0] }
+    expect(tx).toMatchObject({ payment_status: 'failed', external_id: null })
+    create({ callback_info: tx.id, amount: 100 }, over)
+    return attachMissingReference({ ...tx, payment_status: 'pending' } as never, await deps.loadGateway({ id: 'cred', gateway: 'feexpay' }))
+  }
+  const RECOVERED = 'Payment found on an attempt failed without a reference: recorded as succeeded'
+
+  it('failed first, then found PAID → recorded succeeded, session paid, always alerted (decision of 30 Dec)', async () => {
+    expect(await searchedAfterFailure({ status: 'SUCCESSFUL' })).toMatchObject({ outcome: 'attached', row: { payment_status: 'succeeded' } })
+    expect(rows()[0]).toMatchObject({ payment_status: 'succeeded', external_id: remote[0].reference, failure_reason: null })
+    expect(session().status).toBe('reussie')
+    expect(alerts().filter((m) => m === RECOVERED)).toHaveLength(1)
+  })
+
+  it.each(['PENDING', 'FAILED', 'SOMETHING_NEW'])('failed first, then found %s → stays failed, reference kept, a human is alerted', async (status) => {
+    expect(await searchedAfterFailure({ status })).toMatchObject({ outcome: 'attached', row: { payment_status: 'failed' } })
     expect(rows()[0]).toMatchObject({ payment_status: 'failed', external_id: remote[0].reference })
+    expect(session().status).toBe('ouverte')
     expect(alerts()).toContain('Gateway payment found for an attempt already failed')
+    expect(alerts()).not.toContain(RECOVERED)
+  })
+
+  it.each([
+    ['amount', { amount: 102 }],
+    ['currency', { currency: 'XAF' }],
+    ['shop', { shop: 'another-shop' }],
+  ])('found paid but %s differs → no proof: failed, without a reference', async (_field, over) => {
+    expect(await searchedAfterFailure({ status: 'SUCCESSFUL', ...over })).toEqual({ outcome: 'mismatch' })
+    expect(rows()[0]).toMatchObject({ payment_status: 'failed', external_id: null })
+    expect(session().status).toBe('ouverte')
+  })
+
+  it('found paid but callback_info is not our id → no proof: failed, without a reference', async () => {
+    onGet = () => json(200, payment({ callback_info: 'someone-else', status: 'SUCCESSFUL' }))
+    const { attachMissingReference } = await import('../missing-reference')
+    const { insertSingleCallAttempt, writeTransactionStatus } = await import('../idempotence')
+    const row = await insertSingleCallAttempt({ id: 'tx-failed', attempt_key: 'k', capture_strategy: 'direct', payment_method_id: MTN, session_id: 'sess', space_id: 'space', gateway_credential_id: 'cred', amount: 100, currency: 'XOF' })
+    await writeTransactionStatus(row.id, 'pending', 'payment_failed', { failureReason: 'unknown' })
+    expect(await attachMissingReference(row, await deps.loadGateway({ id: 'cred', gateway: 'feexpay' }))).toEqual({ outcome: 'mismatch' })
+    expect(rows()[0]).toMatchObject({ payment_status: 'failed', external_id: null })
+  })
+
+  it('found paid but the write fails → alerted with the ids, never silent', async () => {
+    const { attachMissingReference } = await import('../missing-reference')
+    onPost = () => json(400, { code: 'BAD_REQUEST' })
+    await pay()
+    const tx = { ...rows()[0] }
+    create({ callback_info: tx.id, amount: 100 }, { status: 'SUCCESSFUL' })
+    const from = fake.from.bind(fake)
+    let updates = 0
+    // The first UPDATE (reference unless failed) passes; the second one is the recovery.
+    h.db = { from: (table: string) => {
+      const builder = from(table) as unknown as { update: (v: unknown) => unknown }
+      const update = builder.update.bind(builder)
+      builder.update = (values) => {
+        if (++updates === 2) fake.failOnce('transactions', 'update')
+        return update(values)
+      }
+      return builder
+    } }
+    vi.mocked(Sentry.captureException).mockClear()
+    await expect(attachMissingReference({ ...tx, payment_status: 'pending' } as never, await deps.loadGateway({ id: 'cred', gateway: 'feexpay' }))).rejects.toMatchObject({ code: '57P01' })
+    expect(Sentry.captureException).toHaveBeenCalledWith(expect.anything(), { extra: { transactionId: tx.id, externalId: remote[0].reference, sessionId: 'sess', gatewayStatus: 'succeeded' } })
+    expect(rows()[0]).toMatchObject({ payment_status: 'failed', external_id: null })
+  })
+
+  it('the recovery cannot be asked for through the ordinary status write', async () => {
+    const { writeTransactionStatus } = await import('../idempotence')
+    await expect(writeTransactionStatus('any', 'failed', 'payment_found_after_refusal')).rejects.toThrow('recoverFailedAttempt')
   })
 })
 

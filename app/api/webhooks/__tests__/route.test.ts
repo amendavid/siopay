@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto'
+import { createHmac, hkdfSync, randomBytes } from 'node:crypto'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 vi.mock('@sentry/nextjs', () => ({ captureException: vi.fn(), captureMessage: vi.fn() }))
@@ -129,6 +129,16 @@ describe('webhook_decision — one line per webhook received, ids only (decision
     expect((await lineFor('90123457')).externalIdHash).not.toBe(line.externalIdHash)
     vi.stubEnv('ENCRYPTION_KEY', randomBytes(32).toString('base64'))
     expect((await lineFor(PHONE)).externalIdHash).not.toBe(line.externalIdHash)
+    // Never computed with the encryption key itself, only with a subkey of it (decision of 30 Dec).
+    const key = process.env.ENCRYPTION_KEY!
+    const { externalIdHash } = await lineFor(PHONE)
+    const subkey = Buffer.from(hkdfSync('sha256', Buffer.from(key, 'base64'), '', 'siopay/log-reference-fingerprint/v1', 32))
+    expect(externalIdHash).toBe(createHmac('sha256', subkey).update(PHONE).digest('hex').slice(0, 16))
+    for (const direct of [key, Buffer.from(key, 'base64')]) {
+      for (const message of [PHONE, `webhook-reference:${PHONE}`]) {
+        expect(externalIdHash).not.toBe(createHmac('sha256', direct).update(message).digest('hex').slice(0, 16))
+      }
+    }
     // No key: nothing at all rather than a hash anyone could reverse.
     vi.stubEnv('ENCRYPTION_KEY', '')
     expect((await lineFor(PHONE)).externalIdHash).toBe('unavailable')

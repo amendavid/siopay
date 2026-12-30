@@ -245,7 +245,20 @@ function reportPaymentOnClosedAttempt(tx: ReferencedTransaction, status: Transac
   Sentry.captureMessage('Payment received on an already closed attempt', { level: 'warning', extra: fields })
 }
 
-/** `failed` is final (state machine): the payment cannot be recorded, so a human must know. Ids only. */
+/**
+ * An attempt failed without a reference turned out to be paid, and was just
+ * recorded succeeded (recoverFailedAttempt, decision of 30 Dec). Always
+ * alerted; then the session follows as for any success — already paid means a
+ * double payment, reported as usual.
+ */
+export async function settleRecoveredAttempt(tx: ReferencedTransaction): Promise<void> {
+  const fields = { transactionId: tx.id, externalId: tx.external_id, sessionId: tx.session_id }
+  console.warn(JSON.stringify({ event: 'payment_recovered_on_failed_attempt', ...fields }))
+  Sentry.captureMessage('Payment found on an attempt failed without a reference: recorded as succeeded', { level: 'error', extra: fields })
+  await syncSession({ transaction: tx, newStatus: TransactionStatus.succeeded })
+}
+
+/** An attempt failed WITH its reference is final: the payment cannot be recorded, so a human must know. Ids only. */
 function reportPaymentOnFailedAttempt(tx: ReferencedTransaction): void {
   const fields = { transactionId: tx.id, externalId: tx.external_id, sessionId: tx.session_id }
   console.warn(JSON.stringify({ event: 'payment_on_failed_attempt', ...fields }))

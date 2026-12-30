@@ -174,6 +174,8 @@ export async function reopenPayment(sessionId: string, deps: Partial<CheckoutPay
   const attempt = await withReference(latest, gateway)
   // Nothing found (yet) for a single call: the phone may still ring.
   if (!attempt) return AWAITING_CONFIRMATION
+  const settled = terminalAnswer(attempt)
+  if (settled) return settled
   const status = await gateway.getTransactionStatus(attempt.external_id)
   if (!status) throw new PaymentUnavailableError('The status of the current attempt could not be verified')
   await applyGatewayStatus(attempt, status)
@@ -230,12 +232,18 @@ async function doStartNewAttempt(sessionId: string, attemptKey: string, deps: Ch
   type Check =
     | { attempt: ReferencedTransaction; status: Awaited<ReturnType<PaymentGateway['getTransactionStatus']>> }
     | { failed: 'unreachable' | 'no_reference' }
+    | { failed: null } // closed as failed meanwhile, already alerted
   const checks = await Promise.all(
     active.map(async (row): Promise<Check> => {
       try {
         const gateway = await gatewayFor(db, row, deps)
         const attempt = await withReference(row, gateway)
         if (!attempt) return { failed: 'no_reference' }
+        // Settled while its reference was searched: nothing left to ask.
+        if (attempt.payment_status === TransactionStatus.failed) return { failed: null }
+        if (attempt.payment_status === TransactionStatus.succeeded) {
+          return { attempt, status: { status: 'succeeded', money: { amount: Number(attempt.amount), currency: attempt.currency } } }
+        }
         return { attempt, status: await gateway.getTransactionStatus(attempt.external_id) }
       } catch {
         return { failed: 'unreachable' }
@@ -246,7 +254,7 @@ async function doStartNewAttempt(sessionId: string, attemptKey: string, deps: Ch
   for (const [i, row] of active.entries()) {
     const check = checks[i]
     if ('failed' in check) {
-      reportUnverifiablePreviousAttempt(row, check.failed)
+      if (check.failed) reportUnverifiablePreviousAttempt(row, check.failed)
       continue
     }
     if (!check.status) {
@@ -534,8 +542,9 @@ async function existsDespiteRefusal(row: TransactionRow, gateway: PaymentGateway
     const neverSent = (refused as { notSent?: unknown } | null)?.notSent === true
     if (!neverSent && !keysRefused) {
       await new Promise((resolve) => setTimeout(resolve, delayMs))
-      const { outcome } = await attachMissingReference(row, gateway)
-      if (outcome !== 'none') return outcome === 'attached' ? AWAITING_CONFIRMATION : null
+      const search = await attachMissingReference(row, gateway)
+      if (search.outcome === 'attached') return terminalAnswer(search.row) ?? AWAITING_CONFIRMATION
+      if (search.outcome === 'mismatch') return null
     }
     // Refused keys are not the buyer's fault: `unknown`, whatever the code.
     const code = keysRefused ? null : gatewayRefusalOf(refused)?.code
@@ -551,8 +560,8 @@ async function existsDespiteRefusal(row: TransactionRow, gateway: PaymentGateway
 /** Another request moved the attempt first: read it again and, if it now has a reference, let the gateway decide. */
 async function answerAfterConflict(transactionId: string, gateway: PaymentGateway): Promise<PaymentResult | null> {
   const current = await findTransactionById(transactionId)
-  if (current.payment_status === TransactionStatus.succeeded) return ALREADY_PAID
-  if (current.payment_status === TransactionStatus.failed) return newAttemptRequired(current.failure_reason)
+  const settled = terminalAnswer(current)
+  if (settled) return settled
   if (current.external_id === null) return null
 
   const attempt = { ...current, external_id: current.external_id }
@@ -568,6 +577,13 @@ async function answerAfterConflict(transactionId: string, gateway: PaymentGatewa
   }
   // The payment exists: the phone may be ringing, polling settles it.
   return AWAITING_CONFIRMATION
+}
+
+/** The answer for an attempt that is final on our side; null when the gateway must still be asked. */
+function terminalAnswer(row: TransactionRow): PaymentResult | null {
+  if (row.payment_status === TransactionStatus.succeeded) return ALREADY_PAID
+  if (row.payment_status === TransactionStatus.failed) return newAttemptRequired(row.failure_reason)
+  return null
 }
 
 /** The attempt with its reference, searched at the gateway if it is missing; null when no matching payment is found. */

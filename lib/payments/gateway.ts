@@ -104,11 +104,13 @@ export interface SingleCallParams {
 }
 
 /**
- * - `found`: a payment carries our id and matches the attempt in every respect;
+ * - `found`: a payment carries our id and matches the attempt in every respect
+ *   (our id, amount, currency, vendor account); `status` is what the SAME
+ *   authenticated answer says of it, null when it is not a known status;
  * - `none`: the gateway states that no payment carries our id;
  * - `mismatch`: one carries our id but differs (already alerted): never attached.
  */
-export type ReferenceSearch = { result: 'found'; externalId: string } | { result: 'none' } | { result: 'mismatch' }
+export type ReferenceSearch = { result: 'found'; externalId: string; status: NormalizedStatus['status'] | null } | { result: 'none' } | { result: 'mismatch' }
 
 export interface SingleCallPayments {
   /** Rings a real phone — called once per attempt, never resent, whatever the outcome. */

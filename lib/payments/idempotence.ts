@@ -1,7 +1,7 @@
 import { createServerClient } from '@/lib/db/client'
 import { transitionTransaction, type TransactionEvent } from './transaction-state-machine'
 import type { CaptureStrategy } from './capture-strategy'
-import type { FailureReason, TransactionStatus } from './types'
+import { TransactionStatus, type FailureReason } from './types'
 
 export interface TransactionRow {
   id: string
@@ -64,16 +64,48 @@ export async function insertSingleCallAttempt(attempt: {
  * for a late webhook). True when the attempt carries THIS reference afterwards;
  * false when it carries another one, or when the reference is already bound to
  * another attempt.
+ *
+ * `unlessFailed` leaves a failed attempt without its reference, in the same
+ * UPDATE: that is what recoverFailedAttempt relies on.
  */
-export async function recordGatewayReference(transactionId: string, externalId: string): Promise<boolean> {
+export async function recordGatewayReference(transactionId: string, externalId: string, options: { unlessFailed?: boolean } = {}): Promise<boolean> {
   const db = createServerClient()
-  const { data, error } = await db.from('transactions').update({ external_id: externalId }).eq('id', transactionId).is('external_id', null).select('id')
+  let query = db.from('transactions').update({ external_id: externalId }).eq('id', transactionId).is('external_id', null)
+  if (options.unlessFailed) query = query.neq('payment_status', TransactionStatus.failed)
+  const { data, error } = await query.select('id')
   if (error) {
     if (error.code === '23505') return false
     throw error
   }
   if (data.length > 0) return true
   return (await findTransactionById(transactionId)).external_id === externalId
+}
+
+/**
+ * failed → succeeded (decision of 30 Dec), the ONLY way out of `failed`: a
+ * single-call attempt that failed without a reference, whose payment an
+ * authenticated search proved (our id, amount, currency, vendor account). The
+ * caller holds that proof. Status and reference are written together, only
+ * while the attempt is still failed AND without a reference: an attempt failed
+ * with its reference can never match. True when this call wrote it.
+ */
+export async function recoverFailedAttempt(transactionId: string, externalId: string): Promise<boolean> {
+  const next = transitionTransaction(TransactionStatus.failed, 'payment_found_after_refusal')
+  if (next instanceof Error) throw next
+  const db = createServerClient()
+  const { data, error } = await db
+    .from('transactions')
+    .update({ payment_status: next, external_id: externalId, failure_reason: null })
+    .eq('id', transactionId)
+    .eq('payment_status', TransactionStatus.failed)
+    .eq('initiation_mode', 'single_call')
+    .is('external_id', null)
+    .select('id')
+  if (error) {
+    if (error.code === '23505') return false // the reference is bound to another attempt
+    throw error
+  }
+  return data.length > 0
 }
 
 /**
@@ -193,6 +225,8 @@ export async function writeTransactionStatus(
   event: TransactionEvent,
   options: { failureReason?: FailureReason; onlyWithoutReference?: boolean } = {},
 ): Promise<TransactionStatus | null> {
+  // Its conditions are not checked here: recoverFailedAttempt only.
+  if (event === 'payment_found_after_refusal') throw new Error('writeTransactionStatus: use recoverFailedAttempt')
   const next = transitionTransaction(expectedCurrentStatus, event)
   if (next instanceof Error) throw next
 

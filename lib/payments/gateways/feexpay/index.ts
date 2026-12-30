@@ -194,7 +194,7 @@ export function createFeexPayGateway({ credentialId, credentials, fetch: fetchIm
           await logAttemptAnomaly('status_unreadable', { gateway: GATEWAY_NAME, httpStatus: 200, gatewayErrorCode: null, fields: different, transactionId, externalId: payment.reference })
           return { result: 'mismatch' }
         }
-        return { result: 'found', externalId: payment.reference }
+        return { result: 'found', externalId: payment.reference, status: FEEXPAY_STATUS_MAP[payment.status] ?? null }
       },
     },
 

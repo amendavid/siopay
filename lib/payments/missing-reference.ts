@@ -1,6 +1,9 @@
 import * as Sentry from '@sentry/nextjs'
+import { safeError } from '@/lib/observability/safe-error'
 import type { PaymentGateway } from './gateway'
-import { findTransactionById, recordGatewayReference, type ReferencedTransaction, type TransactionRow } from './idempotence'
+import { findTransactionById, recordGatewayReference, recoverFailedAttempt, type ReferencedTransaction, type TransactionRow } from './idempotence'
+import { TransactionStatus } from './types'
+import { settleRecoveredAttempt } from './verify-transaction'
 
 export type AttachOutcome = { outcome: 'attached'; row: ReferencedTransaction } | { outcome: 'none' | 'mismatch' }
 
@@ -8,8 +11,9 @@ export type AttachOutcome = { outcome: 'attached'; row: ReferencedTransaction } 
  * Single-call attempts only (decisions of 24 Dec): the row exists before the
  * request, so its reference is missing if the answer was lost. The gateway is
  * searched by OUR id; the reference is attached only when everything matches
- * (checked by the gateway). It gives no status: the caller then follows the
- * usual path. Throws when the gateway gives no clear answer.
+ * (checked by the gateway). The caller then follows the usual path — except
+ * for an attempt failed meanwhile, settled here: the row returned is then
+ * `succeeded` or `failed`, with nothing left to ask. Throws when the gateway gives no clear answer.
  */
 export async function attachMissingReference(row: TransactionRow, gateway: PaymentGateway): Promise<AttachOutcome> {
   if (!gateway.singleCall) throw new Error(`Gateway ${gateway.name} cannot search a payment by our id`)
@@ -19,22 +23,47 @@ export async function attachMissingReference(row: TransactionRow, gateway: Payme
   })
   if (search.result !== 'found') return { outcome: search.result }
 
-  if (!(await recordGatewayReference(row.id, search.externalId))) {
+  const { externalId, status } = search
+
+  let bound = await recordGatewayReference(row.id, externalId, { unlessFailed: true })
+  let recovered = false
+  if (!bound) {
+    // Failed while the gateway was searched. Paid → succeeded and reference in
+    // one write (decision of 30 Dec); otherwise the reference alone is kept.
+    const current = await findTransactionById(row.id)
+    if (current.payment_status === TransactionStatus.failed && current.external_id === null) {
+      if (status === 'succeeded') recovered = await recover(row, externalId)
+      bound = recovered || (await recordGatewayReference(row.id, externalId))
+    }
+  }
+  if (!bound) {
     Sentry.captureMessage('Gateway reference not attached: the attempt or the reference is already bound', {
       level: 'error',
-      extra: { transactionId: row.id, externalId: search.externalId },
+      extra: { transactionId: row.id, externalId },
     })
     return { outcome: 'mismatch' }
   }
+
   // Read again: the attempt may have been closed while the gateway was searched.
-  const attached = { ...(await findTransactionById(row.id)), external_id: search.externalId }
-  if (attached.payment_status === 'failed') {
+  const attached = { ...(await findTransactionById(row.id)), external_id: externalId }
+  if (recovered) await settleRecoveredAttempt(attached)
+  else if (attached.payment_status === TransactionStatus.failed) {
     Sentry.captureMessage('Gateway payment found for an attempt already failed', {
       level: 'error',
-      extra: { transactionId: row.id, externalId: search.externalId, sessionId: row.session_id },
+      extra: { transactionId: row.id, externalId, sessionId: row.session_id, gatewayStatus: status },
     })
   }
   return { outcome: 'attached', row: attached }
+}
+
+/** A payment we know is paid must never be lost silently: a failed write is alerted, then thrown. */
+async function recover(row: TransactionRow, externalId: string): Promise<boolean> {
+  try {
+    return await recoverFailedAttempt(row.id, externalId)
+  } catch (err) {
+    Sentry.captureException(safeError(err), { extra: { transactionId: row.id, externalId, sessionId: row.session_id, gatewayStatus: 'succeeded' } })
+    throw err
+  }
 }
 
 /** A single-call attempt closed without a reference (decision of 24 Dec): a late payment on it could not be detected. */

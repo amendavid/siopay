@@ -5,7 +5,7 @@
  * What only the real database can prove for single-call payments: the
  * reference constraint (0040), the FeexPay reference data (0041, 0042) as the
  * core reads them, the reference written once, and what happens when a refusal
- * and a found reference race each other (decision of 29 Dec). No gateway is
+ * and a found reference race each other (decisions of 29 and 30 Dec). No gateway is
  * ever called: it is simulated.
  */
 import { randomUUID } from 'node:crypto'
@@ -15,8 +15,10 @@ import { createClient } from '@supabase/supabase-js'
 import { loadGatewayStrategies, resolveCaptureStrategies } from '../capture-strategy'
 import { startNewAttempt } from '../checkout-payment'
 import type { NormalizedStatus, PaymentGateway, ReferenceSearch } from '../gateway'
-import { insertSingleCallAttempt, recordGatewayReference, writeTransactionStatus } from '../idempotence'
+import { insertSingleCallAttempt, recordGatewayReference, recoverFailedAttempt, writeTransactionStatus } from '../idempotence'
 import { attachMissingReference } from '../missing-reference'
+import { pollDueAttempts } from '../polling'
+import { verifyAndFetchStatus } from '../verify-transaction'
 
 const SKIP = !process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY
 
@@ -144,12 +146,12 @@ describe.skipIf(SKIP)('single-call payments — real DB', () => {
     expect(await stored(id)).toEqual({ payment_status: 'pending', external_id: `race-1-${ts}`, failure_reason: null })
   })
 
-  it('order 2: failure written first → the reference found afterwards is kept, the attempt stays failed and is read as such', async () => {
+  it('order 2, payment not concluded: failure written first → the reference found afterwards is kept, the attempt stays failed and is read as such', async () => {
     const before = await attempt()
     expect(await fail(before.id)).toBe('failed')
     const externalId = `race-2-${ts}`
     // The search started while the attempt was still pending.
-    const found = await attachMissingReference(before, gatewayWith({ find: async () => ({ result: 'found', externalId }) }))
+    const found = await attachMissingReference(before, gatewayWith({ find: async () => ({ result: 'found', externalId, status: 'processing' }) }))
     expect(found).toMatchObject({ outcome: 'attached', row: { payment_status: 'failed', external_id: externalId } })
     expect(await stored(before.id)).toEqual({ payment_status: 'failed', external_id: externalId, failure_reason: 'unknown' })
   })
@@ -164,6 +166,43 @@ describe.skipIf(SKIP)('single-call payments — real DB', () => {
         expect(await stored(id)).toMatchObject({ payment_status: failed === 'failed' ? 'failed' : 'pending', external_id: `race-n-${i}-${ts}` })
       }),
     )
+  })
+
+  it('the way out of failed is closed to everything but a single call failed WITHOUT a reference (decision of 30 Dec)', async () => {
+    const base = { session_id: sessionId, space_id: spaceId, gateway_credential_id: credentialId, amount: 100, currency: 'XOF' }
+    const insert = async (over: Record<string, unknown>) => {
+      const { data, error } = await db.from('transactions').insert({ ...base, ...over }).select('id').single()
+      if (error) throw error
+      return data.id as string
+    }
+    const failed = { payment_status: 'failed', failure_reason: 'unknown' }
+    const closed = [
+      await insert({ ...failed, initiation_mode: 'single_call', external_id: `kept-a-${ts}` }), // failed WITH its reference
+      await insert({ ...failed, external_id: `kept-b-${ts}` }), // create_then_capture
+      await insert({ payment_status: 'pending', initiation_mode: 'single_call', external_id: null }),
+      await insert({ payment_status: 'expired', initiation_mode: 'single_call', external_id: null }),
+    ]
+    const before = await Promise.all(closed.map(stored))
+    for (const [i, id] of closed.entries()) expect(await recoverFailedAttempt(id, `way-out-${i}-${ts}`)).toBe(false)
+    expect(await Promise.all(closed.map(stored))).toEqual(before)
+
+    // The only one: recorded once, and never with the reference of another attempt.
+    const open = await insert({ ...failed, initiation_mode: 'single_call', external_id: null })
+    expect(await recoverFailedAttempt(open, `kept-a-${ts}`)).toBe(false)
+    expect(await stored(open)).toEqual({ payment_status: 'failed', external_id: null, failure_reason: 'unknown' })
+    expect(await recoverFailedAttempt(open, `way-out-${ts}`)).toBe(true)
+    expect(await recoverFailedAttempt(open, `way-out-${ts}`)).toBe(false)
+    expect(await stored(open)).toEqual({ payment_status: 'succeeded', external_id: `way-out-${ts}`, failure_reason: null })
+  })
+
+  it('a webhook on a failed attempt whose reference is known → no GET, still failed', async () => {
+    const { id } = await attempt()
+    await fail(id)
+    await recordGatewayReference(id, `hook-${ts}`)
+    const getTransactionStatus = vi.fn()
+    expect(await verifyAndFetchStatus(`hook-${ts}`, { getTransactionStatus })).toEqual({ decision: 'ignored_terminal' })
+    expect(getTransactionStatus).not.toHaveBeenCalled()
+    expect((await stored(id)).payment_status).toBe('failed')
   })
 
   describe('through the whole path', () => {
@@ -216,6 +255,96 @@ describe.skipIf(SKIP)('single-call payments — real DB', () => {
       expect(await statusOf(session)).toBe(sessionStatus)
     })
 
+    // --- A PAID payment and the failure race each other (decision of 30 Dec) ---
+    /** Polls this one attempt; `during` runs while the gateway is being searched. */
+    const pollPaid = async (id: string, externalId: string, during: () => Promise<unknown>) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      // Only this attempt is due: the others of the credential are not touched.
+      await db.from('transactions').update({ next_poll_at: new Date(Date.now() + 3_600_000).toISOString() }).eq('gateway_credential_id', credentialId).neq('id', id)
+      await db.from('transactions').update({ next_poll_at: new Date(Date.now() - 1_000).toISOString() }).eq('id', id)
+      const find = async (): Promise<ReferenceSearch> => {
+        await during()
+        return { result: 'found', externalId, status: 'succeeded' }
+      }
+      const summary = await pollDueAttempts({ deps: { loadGateway: async () => gatewayWith({ status: 'succeeded', find }) }, credentialIds: [credentialId] })
+      const events = warn.mock.calls.map(([line]) => JSON.parse(String(line)).event as string)
+      warn.mockRestore()
+      expect(summary).toMatchObject({ selected: 1, resolved: 1, errors: 0 })
+      return events
+    }
+
+    it('paid, order 1: reference written first → the failure does not apply, succeeded by the usual path', async () => {
+      const session = await openSession()
+      const { id } = await attempt({ session_id: session })
+      const externalId = `paid-1-${ts}`
+      const events = await pollPaid(id, externalId, async () => {
+        expect(await recordGatewayReference(id, externalId)).toBe(true)
+        expect(await fail(id)).toBeNull()
+      })
+      expect(await stored(id)).toEqual({ payment_status: 'succeeded', external_id: externalId, failure_reason: null })
+      expect(await statusOf(session)).toBe('reussie')
+      expect(events).toEqual([])
+    })
+
+    it('paid, order 2: failure written first → recovered to succeeded, session paid, reported', async () => {
+      const session = await openSession()
+      const { id } = await attempt({ session_id: session })
+      const events = await pollPaid(id, `paid-2-${ts}`, async () => expect(await fail(id)).toBe('failed'))
+      expect(await stored(id)).toEqual({ payment_status: 'succeeded', external_id: `paid-2-${ts}`, failure_reason: null })
+      expect(await statusOf(session)).toBe('reussie')
+      expect(events).toEqual(['payment_recovered_on_failed_attempt'])
+    })
+
+    it('paid, order 2, session already paid by another attempt → recorded, usual double payment report', async () => {
+      const session = await openSession()
+      const first = await attempt({ session_id: session })
+      const second = await attempt({ session_id: session })
+      await recordGatewayReference(second.id, `paid-other-${ts}`)
+      const events = await pollPaid(first.id, `paid-3-${ts}`, async () => {
+        await fail(first.id)
+        const paid = { getTransactionStatus: async () => ({ status: 'succeeded' as const }) }
+        expect(await verifyAndFetchStatus(`paid-other-${ts}`, paid, 0)).toMatchObject({ decision: 'status_written' })
+      })
+      expect((await attemptsOf(session)).map((a) => a.payment_status)).toEqual(['succeeded', 'succeeded'])
+      expect(await statusOf(session)).toBe('reussie')
+      expect(events).toEqual(['payment_recovered_on_failed_attempt', 'double_payment_on_session'])
+    })
+
+    it('paid, order 2, found by a new click → already paid, nothing sent', async () => {
+      const session = await openSession()
+      const { id } = await attempt({ session_id: session })
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const request = vi.fn()
+      const find = async (): Promise<ReferenceSearch> => {
+        await fail(id)
+        return { result: 'found', externalId: `paid-4-${ts}`, status: 'succeeded' }
+      }
+      expect(await click(session, gatewayWith({ request, find }))).toEqual({ kind: 'already_paid' })
+      warn.mockRestore()
+      expect(request).not.toHaveBeenCalled()
+      expect(await attemptsOf(session)).toEqual([{ id, payment_status: 'succeeded', external_id: `paid-4-${ts}` }])
+    })
+
+    it('paid, both at once, 20 times → the payment is never lost', async () => {
+      const session = await openSession()
+      const attempts = await Promise.all(Array.from({ length: 20 }, () => attempt({ session_id: session })))
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      await Promise.all(
+        attempts.map(async (row, i) => {
+          const externalId = `paid-n-${i}-${ts}`
+          const search = () => attachMissingReference(row, gatewayWith({ find: async () => ({ result: 'found', externalId, status: 'succeeded' }) }))
+          const [found, failed] = i % 2 ? await Promise.all([search(), fail(row.id)]) : (await Promise.all([fail(row.id), search()])).reverse() as [Awaited<ReturnType<typeof search>>, string | null]
+          // Failed first → recovered; otherwise still active with its reference (or expired as the sibling of a paid one).
+          const now = await stored(row.id)
+          expect(found.outcome).toBe('attached')
+          expect(now.external_id).toBe(externalId)
+          if (failed === 'failed') expect(now.payment_status).toBe('succeeded')
+          else expect(['pending', 'expired']).toContain(now.payment_status)
+        }),
+      )
+      warn.mockRestore()
+    })
+
     it('two earlier attempts both paid, one without a reference → both succeeded, one double payment, no new attempt', async () => {
       const session = await openSession()
       const lost = await attempt({ session_id: session })
@@ -224,7 +353,7 @@ describe.skipIf(SKIP)('single-call payments — real DB', () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
       const request = vi.fn()
 
-      expect(await click(session, gatewayWith({ status: 'succeeded', request, find: async () => ({ result: 'found', externalId: `double-a-${ts}` }) }))).toEqual({ kind: 'already_paid' })
+      expect(await click(session, gatewayWith({ status: 'succeeded', request, find: async () => ({ result: 'found', externalId: `double-a-${ts}`, status: 'succeeded' }) }))).toEqual({ kind: 'already_paid' })
 
       const events = warn.mock.calls.map(([line]) => JSON.parse(String(line)))
       warn.mockRestore()

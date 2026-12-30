@@ -103,8 +103,16 @@ describe('FeexPay — requestPayment (one call, never resent)', () => {
 describe('FeexPay — findReference (search by our id)', () => {
   it('found, everything matches → the reference', async () => {
     const fetchMock = reply(200, payment({ callback_info: TX }))
-    expect(await single(fetchMock).findReference({ transactionId: TX, money: MONEY })).toEqual({ result: 'found', externalId: 'ref-1' })
+    expect(await single(fetchMock).findReference({ transactionId: TX, money: MONEY })).toEqual({ result: 'found', externalId: 'ref-1', status: 'processing' })
     expect(fetchMock.mock.calls[0][0]).toBe(`https://api-v2.feexpay.me/api/transactions/public/single/status/${TX}?by=callback_info`)
+  })
+
+  it.each([
+    ['SUCCESSFUL', 'succeeded'],
+    ['FAILED', 'failed'],
+    ['SOMETHING_NEW', null],
+  ])('the same answer gives the status: %s → %s', async (status, expected) => {
+    expect(await single(reply(200, payment({ callback_info: TX, status }))).findReference({ transactionId: TX, money: MONEY })).toMatchObject({ result: 'found', status: expected })
   })
 
   it('404 NOT_FOUND → none, although the body says FAILED', async () => {
