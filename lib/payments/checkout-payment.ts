@@ -11,6 +11,7 @@ import { loadGateway as loadRegisteredGateway } from './gateways'
 import {
   ATTEMPT_COLUMNS,
   findTransactionById,
+  hasSucceededAttempt,
   insertSingleCallAttempt,
   recordGatewayReference,
   upsertTransaction,
@@ -21,6 +22,7 @@ import {
 import { attachMissingReference } from './missing-reference'
 import { FailureReason, SessionStatus, TransactionStatus, type Money } from './types'
 import { validateAmount } from './validation'
+import { isSuccessUnrecorded, SUCCESS_NOT_RECORDED, SuccessNotRecordedError } from './unrecorded-success'
 import { applyGatewayStatus, applyGatewayStatuses, verifyAndFetchStatus } from './verify-transaction'
 
 export class SessionNotFoundError extends Error {
@@ -160,7 +162,9 @@ export async function reopenPayment(sessionId: string, deps: Partial<CheckoutPay
   if (session.status === SessionStatus.reussie) return ALREADY_PAID
   assertPayable(session)
 
-  const latest = await latestAttempt(db, sessionId)
+  // A recorded payment is enough, even if the session did not follow (30 Dec).
+  const [latest, paid] = await Promise.all([latestAttempt(db, sessionId), hasSucceededAttempt(sessionId)])
+  if (paid) return ALREADY_PAID
   if (!latest) return NEW_ATTEMPT_REQUIRED
 
   // Terminal on our side: no outbound call (S3 rule).
@@ -178,7 +182,8 @@ export async function reopenPayment(sessionId: string, deps: Partial<CheckoutPay
   if (settled) return settled
   const status = await gateway.getTransactionStatus(attempt.external_id)
   if (!status) throw new PaymentUnavailableError('The status of the current attempt could not be verified')
-  await applyGatewayStatus(attempt, status)
+  const applied = await applyGatewayStatus(attempt, status)
+  if (applied.errorName === SUCCESS_NOT_RECORDED) throw new SuccessNotRecordedError()
 
   if (status.status === 'succeeded') return ALREADY_PAID
   if (status.status === 'processing') return stillPayable(gateway, attempt)
@@ -218,7 +223,13 @@ async function doStartNewAttempt(sessionId: string, attemptKey: string, deps: Ch
   assertPayable(session)
 
   // Both reads depend on the session only (21 Dec: in parallel).
-  const [sameClick, active] = await Promise.all([attemptByKey(db, sessionId, attemptKey), activeAttempts(db, sessionId)])
+  const [sameClick, active, paid] = await Promise.all([
+    attemptByKey(db, sessionId, attemptKey),
+    activeAttempts(db, sessionId),
+    hasSucceededAttempt(sessionId),
+  ])
+  // A recorded payment is enough, even if the session did not follow (30 Dec).
+  if (paid) return ALREADY_PAID
   // The same click already produced its attempt: answer with it, never a second one.
   if (sameClick) return resultFor(db, sameClick, deps)
 
@@ -233,11 +244,13 @@ async function doStartNewAttempt(sessionId: string, attemptKey: string, deps: Ch
     | { attempt: ReferencedTransaction; status: Awaited<ReturnType<PaymentGateway['getTransactionStatus']>> }
     | { failed: 'unreachable' | 'no_reference' }
     | { failed: null } // closed as failed meanwhile, already alerted
+  const recovered: ReferencedTransaction[] = []
   const checks = await Promise.all(
     active.map(async (row): Promise<Check> => {
       try {
         const gateway = await gatewayFor(db, row, deps)
-        const attempt = await withReference(row, gateway)
+        // The session follows below only, once every result is written.
+        const attempt = await withReference(row, gateway, { syncSession: false, onPaid: (tx) => recovered.push(tx) })
         if (!attempt) return { failed: 'no_reference' }
         // Settled while its reference was searched: nothing left to ask.
         if (attempt.payment_status === TransactionStatus.failed) return { failed: null }
@@ -263,7 +276,8 @@ async function doStartNewAttempt(sessionId: string, attemptKey: string, deps: Ch
     }
     verified.push({ attempt: check.attempt, status: check.status })
   }
-  await applyGatewayStatuses(verified)
+  // Throws when a proven payment could not be written: nothing is created then.
+  await applyGatewayStatuses(verified, { recovered, attemptIds: active.map((row) => row.id) })
   if (verified.some(({ status }) => status.status === 'succeeded')) return ALREADY_PAID
 
   return createAttempt(db, session, attemptKey, deps, choice)
@@ -312,6 +326,11 @@ async function createAttempt(
   // just before the calls (decision of 21 Dec; every rule is data, 0038).
   const prepared = capture.strategy === 'direct' ? await validDirectPhone(db, choice.phone) : await optionalPhone(db, choice.phone)
   const phone = prepared ? await phoneForThisGateway(db, credential.gateway, prepared) : undefined
+
+  // Last check before any payment request (decision of 30 Dec): a payment
+  // recorded meanwhile, whatever the session says. If this read fails, nothing
+  // is sent.
+  if (await hasSucceededAttempt(session.id)) return ALREADY_PAID
 
   if (initiationMode === 'single_call') {
     return payInOneCall(db, session, attemptKey, deps, choice, {
@@ -553,6 +572,8 @@ async function existsDespiteRefusal(row: TransactionRow, gateway: PaymentGateway
     if (!failed) return await answerAfterConflict(row.id, gateway)
   } catch (err) {
     Sentry.captureException(safeError(err), { level: 'warning', extra: { transactionId: row.id, sessionId: row.session_id } })
+    // Found paid, but not written: no new attempt is offered, polling settles it.
+    if (isSuccessUnrecorded(row.id)) return AWAITING_CONFIRMATION
   }
   return null
 }
@@ -587,10 +608,16 @@ function terminalAnswer(row: TransactionRow): PaymentResult | null {
 }
 
 /** The attempt with its reference, searched at the gateway if it is missing; null when no matching payment is found. */
-async function withReference(row: TransactionRow, gateway: PaymentGateway): Promise<ReferencedTransaction | null> {
+async function withReference(
+  row: TransactionRow,
+  gateway: PaymentGateway,
+  options: { syncSession?: boolean; onPaid?: (tx: ReferencedTransaction) => void } = {},
+): Promise<ReferencedTransaction | null> {
   if (row.external_id !== null) return { ...row, external_id: row.external_id }
-  const search = await attachMissingReference(row, gateway)
-  return search.outcome === 'attached' ? search.row : null
+  const search = await attachMissingReference(row, gateway, options)
+  if (search.outcome !== 'attached') return null
+  if (search.recovered === 'succeeded') options.onPaid?.(search.row)
+  return search.row
 }
 
 /**

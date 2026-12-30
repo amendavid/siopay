@@ -1,6 +1,7 @@
 import { createServerClient } from '@/lib/db/client'
 import { transitionTransaction, type TransactionEvent } from './transaction-state-machine'
 import type { CaptureStrategy } from './capture-strategy'
+import { unrecordedSuccesses } from './unrecorded-success'
 import { TransactionStatus, type FailureReason } from './types'
 
 export interface TransactionRow {
@@ -69,16 +70,25 @@ export async function insertSingleCallAttempt(attempt: {
  * UPDATE: that is what recoverFailedAttempt relies on.
  */
 export async function recordGatewayReference(transactionId: string, externalId: string, options: { unlessFailed?: boolean } = {}): Promise<boolean> {
+  return (await bindGatewayReference(transactionId, externalId, options)) !== null
+}
+
+/** Same as recordGatewayReference, but gives the attempt as the write left it; null when it is not bound to this reference. */
+export async function bindGatewayReference(
+  transactionId: string,
+  externalId: string,
+  options: { unlessFailed?: boolean } = {},
+): Promise<ReferencedTransaction | null> {
   const db = createServerClient()
   let query = db.from('transactions').update({ external_id: externalId }).eq('id', transactionId).is('external_id', null)
   if (options.unlessFailed) query = query.neq('payment_status', TransactionStatus.failed)
-  const { data, error } = await query.select('id')
+  const { data, error } = await query.select(ATTEMPT_COLUMNS)
   if (error) {
-    if (error.code === '23505') return false
+    if (error.code === '23505') return null
     throw error
   }
-  if (data.length > 0) return true
-  return (await findTransactionById(transactionId)).external_id === externalId
+  const row = data.length > 0 ? (data[0] as TransactionRow) : await findTransactionById(transactionId)
+  return row.external_id === externalId ? (row as ReferencedTransaction) : null
 }
 
 /** The two ways out of `failed`, by what the search says of the payment. */
@@ -95,9 +105,11 @@ export type RecoveredStatus = keyof typeof RECOVERY_EVENTS
  * caller holds that proof. Status and reference are written together, only
  * while the attempt is still failed AND without a reference: an attempt failed
  * with its reference can never match. Back to processing, it is an ordinary
- * active attempt again (polling, webhook, expiry). True when this call wrote it.
+ * active attempt again (polling, webhook, expiry). Returns the attempt as this
+ * write left it — never to be read again: a failed read must not hide a
+ * payment — or null when this call wrote nothing.
  */
-export async function recoverFailedAttempt(transactionId: string, externalId: string, status: RecoveredStatus): Promise<boolean> {
+export async function recoverFailedAttempt(transactionId: string, externalId: string, status: RecoveredStatus): Promise<ReferencedTransaction | null> {
   const next = transitionTransaction(TransactionStatus.failed, RECOVERY_EVENTS[status])
   if (next instanceof Error) throw next
   const db = createServerClient()
@@ -108,12 +120,12 @@ export async function recoverFailedAttempt(transactionId: string, externalId: st
     .eq('payment_status', TransactionStatus.failed)
     .eq('initiation_mode', 'single_call')
     .is('external_id', null)
-    .select('id')
+    .select(ATTEMPT_COLUMNS)
   if (error) {
-    if (error.code === '23505') return false // the reference is bound to another attempt
+    if (error.code === '23505') return null // the reference is bound to another attempt
     throw error
   }
-  return data.length > 0
+  return data.length > 0 ? (data[0] as ReferencedTransaction) : null
 }
 
 /**
@@ -137,6 +149,19 @@ export async function findTransactionByExternalId(
   const { data, error } = await query.maybeSingle()
   if (error) throw error
   return data as ReferencedTransaction | null
+}
+
+/** The session holds a recorded payment, whatever the session itself says (its own update may have failed). */
+export async function hasSucceededAttempt(sessionId: string): Promise<boolean> {
+  const db = createServerClient()
+  const { data, error } = await db
+    .from('transactions')
+    .select('id')
+    .eq('session_id', sessionId)
+    .eq('payment_status', TransactionStatus.succeeded)
+    .limit(1)
+  if (error) throw error
+  return data.length > 0
 }
 
 /** Ids of every successful attempt of a session, oldest first. */
@@ -164,6 +189,7 @@ const ACTIVE_STATUSES = ['pending', 'processing'] as const satisfies readonly Tr
  *
  * An attempt without a gateway reference is NOT expired here (decision of 24
  * Dec): it must be searched at the gateway first — see checkUnreferencedSiblingsNow.
+ * Nor is one whose success is proven but not written yet (decision of 30 Dec).
  */
 export async function expireSiblingAttempts(
   sessionId: string,
@@ -175,14 +201,15 @@ export async function expireSiblingAttempts(
     if (next instanceof Error) throw next
   }
   const db = createServerClient()
-  const { data, error } = await db
+  let query = db
     .from('transactions')
     .update({ payment_status: 'expired' })
     .eq('session_id', sessionId)
     .neq('id', succeededTransactionId)
     .in('payment_status', [...ACTIVE_STATUSES])
     .not('external_id', 'is', null)
-    .select('id, external_id')
+  for (const id of unrecordedSuccesses()) query = query.neq('id', id)
+  const { data, error } = await query.select('id, external_id')
   if (error) throw error
   return (data ?? []) as { id: string; external_id: string }[]
 }

@@ -6,7 +6,7 @@ import { TransactionStatus } from '../types'
 vi.mock('@/lib/payments/idempotence', () => ({
   findTransactionByExternalId: vi.fn(),
   writeTransactionStatus: vi.fn(),
-  listSucceededAttempts: vi.fn(),
+  listSucceededAttempts: vi.fn(async () => [{ id: 'tx-1', external_id: 'ref' }]),
   expireSiblingAttempts: vi.fn(async () => []),
   checkUnreferencedSiblingsNow: vi.fn(async () => {}),
 }))
@@ -286,7 +286,20 @@ describe('verifyAndFetchStatus — several successful attempts on one session', 
     await verifyAndFetchStatus(ref, mockProvider, 0)
 
     expect(Sentry.captureMessage).not.toHaveBeenCalled()
-    expect(mockListSucceeded).not.toHaveBeenCalled()
+  })
+
+  it('session only follows now, but another attempt was already recorded paid → double payment reported (30 Dec)', async () => {
+    const ref = uniq()
+    succeedOnSession(ref)
+    mockMarkSession.mockResolvedValueOnce({ status: 'reussie', alreadySucceeded: false })
+    mockListSucceeded.mockResolvedValueOnce([
+      { id: 'tx-earlier', external_id: 'ref-earlier' },
+      { id: 'tx-1', external_id: ref },
+    ])
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    await verifyAndFetchStatus(ref, mockProvider, 0)
+    expect(Sentry.captureMessage).toHaveBeenCalledWith('Several successful attempts on one checkout session', expect.anything())
+    warn.mockRestore()
   })
 
   it('second success on a session already reussie: recorded, then reported with session id, our ids and external ids', async () => {
@@ -342,11 +355,25 @@ describe('verifyAndFetchStatus — decisions (webhook_decision journal, 21-22 De
     expect(await verifyAndFetchStatus(ref, mockProvider, 0)).toEqual({ decision: 'error', errorName: 'UnverifiableStatus' })
   })
 
-  it('illegal transition refused by the state machine → decision error, InvalidTransition (and Sentry)', async () => {
+  it.each([
+    ['the write fails', () => mockWrite.mockRejectedValueOnce(new Error('outage'))],
+    ['the attempt moves twice under us', () => mockWrite.mockResolvedValueOnce(null).mockResolvedValueOnce(null)],
+  ])('SUCCESS proven but %s → error SuccessNotRecorded, alerted; session and siblings untouched (30 Dec)', async (_label, breakIt) => {
     const ref = uniq()
     mockFind.mockResolvedValue(makeTx(TransactionStatus.processing, ref))
     mockProvider.getTransactionStatus.mockResolvedValue({ status: 'succeeded' })
-    mockWrite.mockRejectedValueOnce(new Error('Invalid transaction transition: processing → payment_succeeded'))
+    breakIt()
+    expect(await verifyAndFetchStatus(ref, mockProvider, 0)).toEqual({ decision: 'error', errorName: 'SuccessNotRecorded' })
+    expect(Sentry.captureMessage).toHaveBeenCalledWith('Payment proven by the gateway but not recorded: to be tried again', expect.objectContaining({ level: 'error' }))
+    expect(mockMarkSession).not.toHaveBeenCalled()
+    expect(mockExpireSiblings).not.toHaveBeenCalled()
+  })
+
+  it('illegal transition refused by the state machine → decision error, InvalidTransition (and Sentry)', async () => {
+    const ref = uniq()
+    mockFind.mockResolvedValue(makeTx(TransactionStatus.processing, ref))
+    mockProvider.getTransactionStatus.mockResolvedValue({ status: 'failed', failureReason: 'unknown' })
+    mockWrite.mockRejectedValueOnce(new Error('Invalid transaction transition: processing → payment_failed'))
     expect(await verifyAndFetchStatus(ref, mockProvider, 0)).toEqual({ decision: 'error', errorName: 'InvalidTransition' })
     expect(Sentry.captureException).toHaveBeenCalled()
   })
@@ -380,7 +407,7 @@ describe('sibling attempts of a paid session (decision of 21 Dec)', () => {
     const ref = uniq()
     succeed(ref)
     mockMarkSession.mockResolvedValueOnce({ status: 'reussie', alreadySucceeded: true })
-    mockListSucceeded.mockResolvedValueOnce([{ id: 'tx-0', external_id: 'ref-first' }, { id: 'tx-1', external_id: ref }])
+    mockListSucceeded.mockResolvedValueOnce([{ id: 'tx-first', external_id: 'ref-first' }, { id: 'tx-1', external_id: ref }])
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
 
     await verifyAndFetchStatus(ref, mockProvider, 0)

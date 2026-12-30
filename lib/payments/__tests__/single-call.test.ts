@@ -6,6 +6,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { createFakeDb } from '@/test/fake-db'
+import { SuccessNotRecordedError } from '../unrecorded-success'
 
 vi.mock('@sentry/nextjs', () => ({ captureException: vi.fn(), captureMessage: vi.fn() }))
 import * as Sentry from '@sentry/nextjs'
@@ -450,6 +451,152 @@ describe('new attempt while TWO earlier ones are paid (decision of 29 Dec)', () 
   })
 })
 
+describe('a proven payment that cannot be written (decision of 30 Dec)', () => {
+  const paidWrite = (table: string, op: string, values?: Record<string, unknown>) => table === 'transactions' && op === 'update' && values?.payment_status === 'succeeded'
+  const events = () => journal().map((l) => l.event)
+  /** Two attempts, both with their reference, both paid at the gateway. */
+  const twoPaid = async () => {
+    await pay()
+    await pay()
+    remote.forEach((p) => (p.status = 'SUCCESSFUL'))
+  }
+  /** Only the SECOND write of a success fails. */
+  const breakSecondSuccess = () => {
+    let writes = 0
+    fake.failWhile((...op) => paidWrite(...op) && ++writes >= 2)
+  }
+
+  it('two successes, the second write fails → error, session untouched, nothing expired; next pass → both recorded, double payment reported', async () => {
+    await twoPaid()
+    breakSecondSuccess()
+    await expect(pay()).rejects.toThrow(SuccessNotRecordedError)
+    expect(posts).toHaveLength(2)
+    expect(rows().map((r) => r.payment_status)).toEqual(['succeeded', 'pending'])
+    expect(session().status).toBe('ouverte')
+    expect(events()).not.toContain('sibling_attempts_expired')
+    expect(alerts()).toContain('Payment proven by the gateway but not recorded: to be tried again')
+
+    fake.failWhile(null)
+    expect(await poll(rows()[1])).toBe('resolved')
+    expect(rows().map((r) => r.payment_status)).toEqual(['succeeded', 'succeeded'])
+    expect(session().status).toBe('reussie')
+    expect(journal().filter((l) => l.event === 'double_payment_on_session')).toEqual([expect.objectContaining({ transactionIds: rows().map((r) => r.id) })])
+  })
+
+  it('still not written at the LAST polling check → never expired, check not counted, due again', async () => {
+    await pay()
+    remote[0].status = 'SUCCESSFUL'
+    rows()[0].poll_count = 6
+    fake.failWhile(paidWrite)
+    expect(await poll(rows()[0])).toBe('error')
+    expect(rows()[0]).toMatchObject({ payment_status: 'pending', poll_count: 6 })
+    expect(new Date(rows()[0].next_poll_at).getTime()).toBeLessThanOrEqual(Date.now() + 2 * 60_000)
+    fake.failWhile(null)
+    expect(await poll(rows()[0])).toBe('resolved')
+    expect(rows()[0].payment_status).toBe('succeeded')
+  })
+
+  it('another attempt is paid meanwhile → the unwritten one is not expired as its sibling', async () => {
+    await twoPaid()
+    const [first, second] = rows()
+    fake.failWhile(paidWrite)
+    expect(await poll(second)).toBe('error')
+    fake.failWhile(null)
+    expect(await poll(first)).toBe('resolved')
+    expect(rows().map((r) => r.payment_status)).toEqual(['succeeded', 'pending'])
+    expect(await poll(rows()[1])).toBe('resolved')
+    expect(rows().map((r) => r.payment_status)).toEqual(['succeeded', 'succeeded'])
+    expect(events()).toContain('double_payment_on_session')
+  })
+
+  it('found paid by the search, but its reference cannot be written → a new click sends nothing', async () => {
+    onPost = (body) => {
+      create(body, { status: 'SUCCESSFUL' })
+      throw new TypeError('fetch failed')
+    }
+    await pay()
+    fake.failWhile((table, op, values) => table === 'transactions' && op === 'update' && 'external_id' in (values ?? {}))
+    await expect(pay()).rejects.toThrow(SuccessNotRecordedError)
+    expect(posts).toHaveLength(1)
+    expect(rows()).toHaveLength(1)
+    fake.failWhile(null)
+    expect((await pay()).body).toEqual({ alreadyPaid: true })
+  })
+})
+
+describe('a recorded payment is enough to refuse a new request (decision of 30 Dec)', () => {
+  it('the session could not follow → still "already paid", on a new click and on reopening', async () => {
+    await pay()
+    remote[0].status = 'SUCCESSFUL'
+    fake.failWhile((table, op) => table === 'checkout_sessions' && op === 'update')
+    expect(await poll(rows()[0])).toBe('resolved')
+    expect(rows()[0].payment_status).toBe('succeeded')
+    expect(session().status).toBe('ouverte')
+
+    expect((await pay()).body).toEqual({ alreadyPaid: true })
+    expect(await reopenPayment('sess', deps)).toEqual({ kind: 'already_paid' })
+    expect(posts).toHaveLength(1)
+    expect(rows()).toHaveLength(1)
+  })
+
+  it('the payment is recorded while the new attempt is being prepared → nothing is sent', async () => {
+    await pay()
+    onGet = () => {
+      // Another request records it just after this GET read "pending".
+      queueMicrotask(() => Object.assign(rows()[0], { payment_status: 'succeeded' }))
+      return json(200, remote[0])
+    }
+    expect((await pay()).body).toEqual({ alreadyPaid: true })
+    expect(posts).toHaveLength(1)
+    expect(rows()).toHaveLength(1)
+  })
+
+  it('that check cannot be read → nothing is sent', async () => {
+    fake.failWhile((table, op) => table === 'transactions' && op === 'select')
+    await expect(pay()).rejects.toMatchObject({ code: '57P01' })
+    expect(posts).toHaveLength(0)
+  })
+})
+
+describe('values a gateway sends that we do not know (decision of 30 Dec): a code, or a fingerprint', () => {
+  const NOT_CODES = ['Jean Dupont', '90123456', '1234', '7c9e6679-7425-40de-944b-e07fc1f90ae7', 'c56a4180-65aa-42ec-a945-5fd21dec0538', 'sk_live_abc', 'A'.repeat(65)]
+  beforeEach(() => vi.stubEnv('ENCRYPTION_KEY', Buffer.alloc(32, 7).toString('base64')))
+  afterEach(() => vi.unstubAllEnvs())
+  const all = () => emitted()
+
+  it.each(NOT_CODES)('%s → never sent, a fingerprint instead: FeexPay status and reason', async (value) => {
+    await pay()
+    const gateway = await deps.loadGateway({ id: 'cred', gateway: 'feexpay' })
+    remote[0].status = value
+    expect(await gateway.getTransactionStatus(rows()[0].external_id!)).toBeNull()
+    Object.assign(remote[0], { status: 'FAILED', reason: value })
+    expect(await gateway.getTransactionStatus(rows()[0].external_id!)).toMatchObject({ status: 'failed', failureReason: 'unknown' })
+    expect(all()).not.toContain(value)
+    expect(JSON.stringify(vi.mocked(Sentry.captureMessage).mock.calls).match(/fingerprint:[0-9a-f]{16}/g)).toHaveLength(2)
+  })
+
+  it.each(NOT_CODES)('%s → never sent, a fingerprint instead: FedaPay status, failure code and method', async (value) => {
+    const { applyGatewayStatus } = await import('../verify-transaction')
+    const { findTransactionByExternalId } = await import('../idempotence')
+    fake.tables.gateway_credentials[0].gateway = 'fedapay'
+    await fake.from('transactions').insert({ id: 'tx-feda', session_id: 'sess', space_id: 'space', external_id: '123', gateway_credential_id: 'cred', payment_status: 'pending', amount: 100, currency: 'XOF' })
+    let over: Record<string, unknown> = { status: value }
+    const answer = () => json(200, { 'v1/transaction': { id: 123, status: 'declined', amount: 100, last_error_code: null, merchant_reference: null, payment_token: null, payment_url: null, mode: null, currency: { iso: 'XOF', div: 1 }, ...over } })
+    const gateway = createFedaPayGateway({ credentialId: 'cred', credentials: { secret_key: 'sk_live_x' }, fetch: async () => answer() })
+    expect(await gateway.getTransactionStatus('123')).toBeNull()
+    over = { last_error_code: value, mode: value }
+    await applyGatewayStatus((await findTransactionByExternalId('123'))!, (await gateway.getTransactionStatus('123'))!)
+    expect(all()).not.toContain(value)
+    const sent = JSON.stringify([vi.mocked(Sentry.captureMessage).mock.calls, vi.mocked(Sentry.captureException).mock.calls.map(([e]) => String(e))])
+    expect(sent.match(/fingerprint:[0-9a-f]{16}/g)).toHaveLength(3)
+  })
+
+  it.each(['NEW_CODE', 'new_mode', 'mtn_open', 'weird_code_42', 'A'.repeat(64)])('%s → a code, sent as is', async (value) => {
+    const { codeOrFingerprint } = await import('@/lib/observability/reference-fingerprint')
+    expect(codeOrFingerprint(value)).toBe(value)
+  })
+})
+
 describe('single call — a method that cannot be offered', () => {
   it.each([
     ['disabled by the admin (no widget to fall back on)', { ...choice, paymentMethodId: DISABLED }],
@@ -597,7 +744,7 @@ describe('journal per method (decision of 28 Dec) — both gateways', () => {
       { ...FULL, anomaly: 'status_check_failed', gateway: 'feexpay', httpStatus: 401, gatewayErrorCode: 'API_KEY_BLOCKED', fields: [] },
       { ...FULL, anomaly: 'status_unreadable', gateway: 'feexpay', httpStatus: 200, gatewayErrorCode: 'STRANGE', fields: ['status'] },
       { ...FULL, anomaly: 'unknown_failure_code', gateway: 'feexpay', httpStatus: 200, gatewayErrorCode: 'NEW_CODE' },
-      { ...FULL, anomaly: 'unknown_failure_code', gateway: 'feexpay', httpStatus: 200, gatewayErrorCode: '(not a code)' },
+      { ...FULL, anomaly: 'unknown_failure_code', gateway: 'feexpay', httpStatus: 200, gatewayErrorCode: expect.stringMatching(/^fingerprint:/) },
     ])
   })
 

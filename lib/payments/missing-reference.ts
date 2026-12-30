@@ -1,11 +1,12 @@
 import * as Sentry from '@sentry/nextjs'
 import { safeError } from '@/lib/observability/safe-error'
 import type { PaymentGateway } from './gateway'
-import { findTransactionById, recordGatewayReference, recoverFailedAttempt, type RecoveredStatus, type ReferencedTransaction, type TransactionRow } from './idempotence'
+import { bindGatewayReference, findTransactionById, recoverFailedAttempt, type RecoveredStatus, type ReferencedTransaction, type TransactionRow } from './idempotence'
 import { TransactionStatus } from './types'
+import { holdUnrecordedSuccess, releaseUnrecordedSuccess } from './unrecorded-success'
 import { settleRecoveredAttempt } from './verify-transaction'
 
-export type AttachOutcome = { outcome: 'attached'; row: ReferencedTransaction } | { outcome: 'none' | 'mismatch' }
+export type AttachOutcome = { outcome: 'attached'; row: ReferencedTransaction; recovered?: RecoveredStatus } | { outcome: 'none' | 'mismatch' }
 
 /**
  * Single-call attempts only (decisions of 24 Dec): the row exists before the
@@ -13,9 +14,13 @@ export type AttachOutcome = { outcome: 'attached'; row: ReferencedTransaction } 
  * searched by OUR id; the reference is attached only when everything matches
  * (checked by the gateway). The caller then follows the usual path — except
  * for an attempt failed meanwhile, settled here: the row returned is then
- * `succeeded` or `failed`, with nothing left to ask, or `processing` again. Throws when the gateway gives no clear answer.
+ * `succeeded` or `failed`, with nothing left to ask, or `processing` again.
+ * Throws when the gateway gives no clear answer.
+ *
+ * `syncSession: false`: the caller makes the session of a recovered payment
+ * follow, once every other result of its pass is written.
  */
-export async function attachMissingReference(row: TransactionRow, gateway: PaymentGateway): Promise<AttachOutcome> {
+export async function attachMissingReference(row: TransactionRow, gateway: PaymentGateway, options: { syncSession?: boolean } = {}): Promise<AttachOutcome> {
   if (!gateway.singleCall) throw new Error(`Gateway ${gateway.name} cannot search a payment by our id`)
   const search = await gateway.singleCall.findReference({
     transactionId: row.id,
@@ -25,19 +30,31 @@ export async function attachMissingReference(row: TransactionRow, gateway: Payme
 
   const { externalId, status } = search
 
-  let bound = await recordGatewayReference(row.id, externalId, { unlessFailed: true })
-  let recovered: RecoveredStatus | null = null
-  if (!bound) {
+  // Paid, proven by this very answer: nothing may expire the attempt before it is written.
+  if (status === 'succeeded') holdUnrecordedSuccess(row.id)
+
+  // Every row below is the one its own write returned (decision of 30 Dec): it
+  // is not read again, a failed read would hide a payment.
+  let attached = await bindGatewayReference(row.id, externalId, { unlessFailed: true })
+  if (!attached) {
     // Failed while the gateway was searched. Paid or pending → status and
     // reference in one write (decisions of 30 Dec); otherwise (failed there
     // too, unknown status) the reference alone is kept.
     const current = await findTransactionById(row.id)
     if (current.payment_status === TransactionStatus.failed && current.external_id === null) {
-      if ((status === 'succeeded' || status === 'processing') && (await recover(row, externalId, status))) recovered = status
-      bound = recovered !== null || (await recordGatewayReference(row.id, externalId))
+      if (status === 'succeeded' || status === 'processing') {
+        const recovered = await recover(row, externalId, status)
+        if (recovered) {
+          releaseUnrecordedSuccess(row.id)
+          await settleRecoveredAttempt(recovered, status, { syncSession: options.syncSession ?? true })
+          return { outcome: 'attached', row: recovered, recovered: status }
+        }
+      }
+      attached = await bindGatewayReference(row.id, externalId)
     }
   }
-  if (!bound) {
+  if (!attached) {
+    releaseUnrecordedSuccess(row.id)
     Sentry.captureMessage('Gateway reference not attached: the attempt or the reference is already bound', {
       level: 'error',
       extra: { transactionId: row.id, externalId },
@@ -45,10 +62,9 @@ export async function attachMissingReference(row: TransactionRow, gateway: Payme
     return { outcome: 'mismatch' }
   }
 
-  // Read again: the attempt may have been closed while the gateway was searched.
-  const attached = { ...(await findTransactionById(row.id)), external_id: externalId }
-  if (recovered) await settleRecoveredAttempt(attached, recovered)
-  else if (attached.payment_status === TransactionStatus.failed) {
+  if (attached.payment_status === TransactionStatus.succeeded) releaseUnrecordedSuccess(row.id)
+  if (attached.payment_status === TransactionStatus.failed) {
+    releaseUnrecordedSuccess(row.id)
     Sentry.captureMessage('Gateway payment found for an attempt already failed', {
       level: 'error',
       extra: { transactionId: row.id, externalId, sessionId: row.session_id, gatewayStatus: status },
@@ -58,7 +74,7 @@ export async function attachMissingReference(row: TransactionRow, gateway: Payme
 }
 
 /** A payment we know exists must never be lost silently: a failed write is alerted, then thrown. */
-async function recover(row: TransactionRow, externalId: string, status: RecoveredStatus): Promise<boolean> {
+async function recover(row: TransactionRow, externalId: string, status: RecoveredStatus): Promise<ReferencedTransaction | null> {
   try {
     return await recoverFailedAttempt(row.id, externalId, status)
   } catch (err) {

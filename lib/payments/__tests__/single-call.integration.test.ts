@@ -12,6 +12,31 @@ import { randomUUID } from 'node:crypto'
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { createClient } from '@supabase/supabase-js'
 
+// The real client, except for the operations `outage.when` picks: they fail
+// like a lost connection, without reaching the database.
+const outage = vi.hoisted(() => ({ when: null as null | ((table: string, op: string, values: Record<string, unknown>) => boolean) }))
+vi.mock('@/lib/db/client', async (importActual) => {
+  const actual = await importActual<typeof import('@/lib/db/client')>()
+  const failed = { data: null, error: { code: '57P01', message: 'simulated outage' } }
+  const broken: object = new Proxy({}, { get: (_t, key) => (key === 'then' ? (resolve: (v: unknown) => void) => resolve(failed) : () => broken) })
+  return {
+    ...actual,
+    createServerClient: () => {
+      const client = actual.createServerClient()
+      const from = client.from.bind(client) as unknown as (table: string) => Record<string, (...args: unknown[]) => unknown>
+      const wrapped = (table: string) => {
+        const builder = from(table)
+        for (const op of ['select', 'update'] as const) {
+          const run = builder[op].bind(builder)
+          builder[op] = (...args) => (outage.when?.(table, op, (args[0] ?? {}) as Record<string, unknown>) ? broken : run(...args))
+        }
+        return builder
+      }
+      return Object.assign(client, { from: wrapped })
+    },
+  }
+})
+
 import { loadGatewayStrategies, resolveCaptureStrategies } from '../capture-strategy'
 import { startNewAttempt } from '../checkout-payment'
 import type { NormalizedStatus, PaymentGateway, ReferenceSearch } from '../gateway'
@@ -184,17 +209,17 @@ describe.skipIf(SKIP)('single-call payments — real DB', () => {
     ]
     const before = await Promise.all(closed.map(stored))
     for (const [i, id] of closed.entries()) {
-      for (const status of ['succeeded', 'processing'] as const) expect(await recoverFailedAttempt(id, `way-out-${i}-${ts}`, status)).toBe(false)
+      for (const status of ['succeeded', 'processing'] as const) expect(await recoverFailedAttempt(id, `way-out-${i}-${ts}`, status)).toBeNull()
     }
     expect(await Promise.all(closed.map(stored))).toEqual(before)
 
     // The only one: recorded once, and never with the reference of another attempt.
     const open = await insert({ ...failed, initiation_mode: 'single_call', external_id: null })
-    expect(await recoverFailedAttempt(open, `kept-a-${ts}`, 'succeeded')).toBe(false)
-    expect(await recoverFailedAttempt(open, `kept-a-${ts}`, 'processing')).toBe(false)
+    expect(await recoverFailedAttempt(open, `kept-a-${ts}`, 'succeeded')).toBeNull()
+    expect(await recoverFailedAttempt(open, `kept-a-${ts}`, 'processing')).toBeNull()
     expect(await stored(open)).toEqual({ payment_status: 'failed', external_id: null, failure_reason: 'unknown' })
-    expect(await recoverFailedAttempt(open, `way-out-${ts}`, 'succeeded')).toBe(true)
-    expect(await recoverFailedAttempt(open, `way-out-${ts}`, 'processing')).toBe(false)
+    expect(await recoverFailedAttempt(open, `way-out-${ts}`, 'succeeded')).toMatchObject({ id: open, payment_status: 'succeeded', external_id: `way-out-${ts}` })
+    expect(await recoverFailedAttempt(open, `way-out-${ts}`, 'processing')).toBeNull()
     expect(await stored(open)).toEqual({ payment_status: 'succeeded', external_id: `way-out-${ts}`, failure_reason: null })
   })
 
@@ -445,6 +470,67 @@ describe.skipIf(SKIP)('single-call payments — real DB', () => {
         }),
       )
       warn.mockRestore()
+    })
+
+    // --- Proven, but the database fails (decision of 30 Dec) ---
+    it('two successes, the second write fails → error, nothing expired; next pass → both recorded, double payment reported', async () => {
+      const session = await openSession()
+      const a = await attempt({ session_id: session })
+      const b = await attempt({ session_id: session })
+      await recordGatewayReference(a.id, `unwritten-a-${ts}`)
+      await recordGatewayReference(b.id, `unwritten-b-${ts}`)
+      const request = vi.fn()
+      let writes = 0
+      outage.when = (table, op, values) => table === 'transactions' && op === 'update' && values.payment_status === 'succeeded' && ++writes >= 2
+      const first = await quietly(async () => {
+        await expect(click(session, gatewayWith({ status: 'succeeded', request }))).rejects.toMatchObject({ name: 'SuccessNotRecorded' })
+      }).finally(() => (outage.when = null))
+      expect((await attemptsOf(session)).map((t) => t.payment_status)).toEqual(['succeeded', 'pending'])
+      expect(await statusOf(session)).toBe('ouverte')
+      expect(first.events).toEqual([])
+
+      const next = await quietly(() => pollOnce(b.id, 'succeeded'))
+      expect(next.result).toMatchObject({ selected: 1, resolved: 1 })
+      expect((await attemptsOf(session)).map((t) => t.payment_status)).toEqual(['succeeded', 'succeeded'])
+      expect(await statusOf(session)).toBe('reussie')
+      expect(next.events).toEqual(['double_payment_on_session'])
+      expect(request).not.toHaveBeenCalled()
+    })
+
+    it('recovered from failed, then every later read of it fails → recorded, session paid, no new request', async () => {
+      const session = await openSession()
+      const row = await attempt({ session_id: session })
+      await fail(row.id)
+      const request = vi.fn()
+      // Reads by id are counted: the one before the recovery passes, any later one fails.
+      let recovered = false
+      outage.when = (table, op, values) => {
+        if (table !== 'transactions') return false
+        if (op === 'update' && values.payment_status === 'succeeded') recovered = true
+        return op === 'select' && recovered
+      }
+      const { result, events } = await quietly(() =>
+        attachMissingReference(row, gatewayWith({ find: async () => ({ result: 'found', externalId: `reread-${ts}`, status: 'succeeded' }) })),
+      ).finally(() => (outage.when = null))
+      expect(result).toMatchObject({ outcome: 'attached', recovered: 'succeeded', row: { id: row.id, payment_status: 'succeeded', external_id: `reread-${ts}` } })
+      expect(events).toContain('payment_recovered_on_failed_attempt')
+      expect(await statusOf(session)).toBe('reussie')
+      expect(await click(session, gatewayWith({ request }))).toEqual({ kind: 'already_paid' })
+      expect(request).not.toHaveBeenCalled()
+    })
+
+    it('recorded, but the session could not follow → already paid, no new request', async () => {
+      const session = await openSession()
+      const { id } = await attempt({ session_id: session })
+      await recordGatewayReference(id, `unsynced-${ts}`)
+      const request = vi.fn()
+      outage.when = (table, op) => table === 'checkout_sessions' && op === 'update'
+      await verifyAndFetchStatus(`unsynced-${ts}`, { getTransactionStatus: async () => ({ status: 'succeeded' as const }) }, 0).finally(() => (outage.when = null))
+      expect((await stored(id)).payment_status).toBe('succeeded')
+      expect(await statusOf(session)).toBe('ouverte')
+      expect(await click(session, gatewayWith({ request }))).toEqual({ kind: 'already_paid' })
+      expect(request).not.toHaveBeenCalled()
+      expect(await attemptsOf(session)).toHaveLength(1)
     })
 
     it('two earlier attempts both paid, one without a reference → both succeeded, one double payment, no new attempt', async () => {

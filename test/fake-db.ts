@@ -15,6 +15,8 @@ const comparable = (v: unknown) => (typeof v === 'string' && /^\d{4}-\d\d-\d\dT/
 export function createFakeDb(tables: Record<string, Row[]>) {
   /** Makes the next matching operation fail, e.g. a database outage. */
   let failNext: { table: string; op: string } | null = null
+  /** An outage limited to the operations it picks, until it is removed. */
+  let outage: ((table: string, op: string, values?: Row) => boolean) | null = null
   let seq = 0
 
   function violation(row: Row): Result['error'] {
@@ -43,6 +45,7 @@ export function createFakeDb(tables: Record<string, Row[]>) {
         failNext = null
         return { data: null, error: { code: '57P01', message: 'fake outage' } }
       }
+      if (outage?.(table, op.kind, 'values' in op ? op.values : undefined)) return { data: null, error: { code: '57P01', message: 'fake outage' } }
       let hit: Row[]
       if (op.kind === 'insert' || op.kind === 'upsert') {
         const now = Date.now()
@@ -121,6 +124,9 @@ export function createFakeDb(tables: Record<string, Row[]>) {
     tables,
     failOnce(table: string, op: 'select' | 'insert' | 'update') {
       failNext = { table, op }
+    },
+    failWhile(when: typeof outage) {
+      outage = when
     },
   }
 }

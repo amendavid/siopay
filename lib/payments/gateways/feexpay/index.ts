@@ -1,6 +1,6 @@
 import * as Sentry from '@sentry/nextjs'
 import { z } from 'zod'
-import { maskPersonalData } from '@/lib/observability/safe-error'
+import { codeOrFingerprint } from '@/lib/observability/reference-fingerprint'
 import { createServerClient } from '@/lib/db/client'
 import { decryptJson, fromBytea } from '@/lib/crypto/encrypt'
 import { findTransactionByExternalId } from '@/lib/payments/idempotence'
@@ -19,7 +19,6 @@ import {
 } from './config'
 
 const GATEWAY_NAME = 'feexpay'
-const CODE = /^[A-Z][A-Z0-9_]{0,99}$/
 
 export class FeexPayApiError extends Error {
   name = 'FeexPayApiError'
@@ -67,7 +66,7 @@ export function normalizeFeexPayFailureReason(rawCode: string): FailureReason {
   const mapped = FEEXPAY_FAILURE_CODES[rawCode]
   if (mapped) return mapped
   // A free text could quote the buyer: only code-shaped values are repeated.
-  Sentry.captureMessage(`Unmapped FeexPay failure code: ${CODE.test(rawCode) ? rawCode : '(not a code)'}`, { level: 'warning' })
+  Sentry.captureMessage(`Unmapped FeexPay failure code: ${codeOrFingerprint(rawCode)}`, { level: 'warning' })
   return 'unknown'
 }
 
@@ -220,7 +219,7 @@ export function createFeexPayGateway({ credentialId, credentials, fetch: fetchIm
       if (!status) {
         Sentry.captureMessage('Unexpected FeexPay status — not applied', {
           level: 'error',
-          extra: { transactionId: local.id, externalId, status: maskPersonalData(payment.status).slice(0, 50) },
+          extra: { transactionId: local.id, externalId, status: codeOrFingerprint(payment.status) },
         })
         await logAttemptAnomaly('status_unreadable', { ...anomaly, gatewayErrorCode: payment.status, fields: ['status'] })
         return null

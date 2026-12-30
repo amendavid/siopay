@@ -1,4 +1,5 @@
 import * as Sentry from '@sentry/nextjs'
+import { codeOrFingerprint } from '@/lib/observability/reference-fingerprint'
 import { safeError } from '@/lib/observability/safe-error'
 import { z } from 'zod'
 import { createServerClient } from '@/lib/db/client'
@@ -110,7 +111,7 @@ function reported(mode: string | null | undefined): { reportedMethod?: string } 
 // ---------------------------------------------------------------------------
 export function mapFedaPayStatus(raw: string): NormalizedStatus['status'] {
   const mapped = FEDAPAY_STATUS_MAP[raw]
-  if (!mapped) throw new UnexpectedGatewayStatusError(`Unexpected FedaPay status: ${raw}`)
+  if (!mapped) throw new UnexpectedGatewayStatusError(`Unexpected FedaPay status: ${codeOrFingerprint(raw)}`)
   return mapped
 }
 
@@ -123,7 +124,7 @@ export function normalizeFedaPayFailureReason(lastErrorCode: string | null, stat
   if (!code) return 'unknown'
   const mapped = FEDAPAY_FAILURE_CODES[code]
   if (mapped) return mapped
-  Sentry.captureMessage(`Unmapped FedaPay failure code: ${code}`, { level: 'warning' })
+  Sentry.captureMessage(`Unmapped FedaPay failure code: ${codeOrFingerprint(code)}`, { level: 'warning' })
   return 'unknown'
 }
 

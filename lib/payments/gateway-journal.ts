@@ -1,5 +1,5 @@
 import { createServerClient } from '@/lib/db/client'
-import { maskPersonalData } from '@/lib/observability/safe-error'
+import { codeOrFingerprint } from '@/lib/observability/reference-fingerprint'
 import { gatewayRefusalOf } from './gateway'
 
 /**
@@ -23,7 +23,7 @@ export interface GatewayAnomalyLine {
   /** gateway_methods.gateway_method_code; null when no method was chosen (widget) or it could not be read. */
   method: string | null
   httpStatus: number | null
-  /** The gateway's own code or identifier, when it has the shape of one. */
+  /** The gateway's own code or identifier, when it has the shape of one; otherwise its fingerprint is written. */
   gatewayErrorCode: string | null
   /** What differs or was contested: field NAMES only. */
   fields?: string[]
@@ -32,14 +32,7 @@ export interface GatewayAnomalyLine {
   sessionId?: string
 }
 
-const CODE = /^[A-Za-z][A-Za-z0-9_.-]{0,99}$/
 const FIELD = /^[A-Za-z][A-Za-z0-9_.[\]-]{0,59}$/
-
-/** A gateway's code is repeated only if it looks like a code: a free text could quote the buyer. */
-function codeOnly(value: string | null): string | null {
-  if (value === null) return null
-  return CODE.test(value) && maskPersonalData(value) === value ? value : '(not a code)'
-}
 
 /** Never the gateway's message, a payload, a URL, a phone number, a key or a token. */
 export function logGatewayAnomaly(anomaly: GatewayAnomaly, line: GatewayAnomalyLine): void {
@@ -48,7 +41,7 @@ export function logGatewayAnomaly(anomaly: GatewayAnomaly, line: GatewayAnomalyL
       event: 'gateway_anomaly',
       anomaly,
       ...line,
-      gatewayErrorCode: codeOnly(line.gatewayErrorCode),
+      gatewayErrorCode: line.gatewayErrorCode === null ? null : codeOrFingerprint(line.gatewayErrorCode),
       ...(line.fields ? { fields: line.fields.filter((name) => FIELD.test(name)) } : {}),
     }),
   )

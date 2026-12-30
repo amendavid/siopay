@@ -6,6 +6,7 @@ import { loadGateway as loadRegisteredGateway } from './gateways'
 import { findTransactionById, writeTransactionStatus } from './idempotence'
 import { attachMissingReference, reportExpiredWithoutReference } from './missing-reference'
 import { SessionStatus, TransactionStatus } from './types'
+import { isSuccessUnrecorded } from './unrecorded-success'
 import { verifyAndFetchStatus } from './verify-transaction'
 
 /**
@@ -158,7 +159,8 @@ export async function pollAttempt(attempt: DueAttempt, deps: PollDeps = defaultD
   // webhook can still resolve it. A single-call attempt is verified first
   // (below): its reference may have just been found, on a payment nobody saw.
   const singleCall = attempt.external_id === null || attempt.initiation_mode === 'single_call'
-  if (!singleCall) {
+  // Never without a GET when a payment is already proven on it (30 Dec).
+  if (!singleCall && !isSuccessUnrecorded(attempt.id)) {
     const paidSession = await expireIfSessionPaid(db, attempt.id, externalId)
     if (paidSession) return paidSession
   }
@@ -179,6 +181,10 @@ export async function pollAttempt(attempt: DueAttempt, deps: PollDeps = defaultD
     // toward N, so an attempt can never stay active forever. Ids only.
     console.warn(JSON.stringify({ event: 'payment_poll_get_failed', transactionId: attempt.id, externalId }))
   }
+  // Paid, proven, but not written (decision of 30 Dec): never expired, not even
+  // at the last check, and this check does not count. The reservation above is
+  // left as is, so the attempt is due again when it ends.
+  if (isSuccessUnrecorded(attempt.id)) return 'error'
   if (singleCall && settled) {
     const paidSession = await expireIfSessionPaid(db, attempt.id, externalId)
     if (paidSession) return paidSession
