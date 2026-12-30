@@ -61,7 +61,7 @@ export function anomalyOf(err: unknown): Pick<GatewayAnomalyLine, 'httpStatus' |
   return {
     httpStatus: refusal?.httpStatus ?? (typeof status === 'number' ? status : null),
     gatewayErrorCode: refusal?.code ?? null,
-    fields: refusal?.fields.map((field) => field.name) ?? [],
+    fields: refusal?.fields ?? [],
   }
 }
 

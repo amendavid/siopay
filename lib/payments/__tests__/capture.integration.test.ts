@@ -340,8 +340,7 @@ describe.skipIf(SKIP)('capture strategy — real DB, simulated gateway', () => {
     const REFUSAL: GatewayRefusal = {
       httpStatus: 422,
       code: 'invalid_phone',
-      message: 'Le numéro 0166000001 est invalide',
-      fields: [{ name: 'phone_number', messages: ['Le numéro 0166000001 est invalide'] }],
+      fields: ['phone_number'],
     }
     const refused = () => new FedaPayApiError('FedaPay POST /transactions/x failed: HTTP 422', 422, ['phone_number'], REFUSAL)
     const refusalLogs = () =>
@@ -373,11 +372,11 @@ describe.skipIf(SKIP)('capture strategy — real DB, simulated gateway', () => {
       expect(err.testDiagnostic).toBeNull()
     })
 
-    it('TEST session (is_test) → the masked refusal travels with the error, for the test page only', async () => {
+    it('TEST session (is_test) → HTTP status and error code travel with the error, for the test page only', async () => {
       const sess = await openSession({ isTest: true })
       captureError = refused()
       const err = (await startNewAttempt(sess, randomUUID(), deps, direct(m.direct)).catch((e: unknown) => e)) as CaptureRejectedError
-      expect(err.testDiagnostic).toEqual(REFUSAL)
+      expect(err.testDiagnostic).toEqual({ httpStatus: 422, code: 'invalid_phone' })
       expect(JSON.stringify(err)).not.toContain('est invalide')
     })
 
@@ -393,7 +392,7 @@ describe.skipIf(SKIP)('capture strategy — real DB, simulated gateway', () => {
 
       expect(errReal).toBeInstanceOf(InitiationRejectedError)
       expect(errReal.testDiagnostic).toBeNull()
-      expect(errTest.testDiagnostic).toEqual(REFUSAL)
+      expect(errTest.testDiagnostic).toEqual({ httpStatus: 422, code: 'invalid_phone' })
       expect(await rows(real)).toHaveLength(0)
       expect(captureCalls).toHaveLength(0)
       expect(refusalLogs()).toEqual([

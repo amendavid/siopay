@@ -125,7 +125,7 @@ describe('PaymentStep — step 2 of the S4 test checkout', () => {
     expect(calls('reopen')).toHaveLength(2)
   })
 
-  it('test page: the real gateway refusal is shown (HTTP status, code, message, fields) — decision of 21 Dec', async () => {
+  it('test page: a gateway refusal shows its HTTP status and error code, never a text (decisions of 21 and 29 Dec)', async () => {
     answers.attempts = [
       {
         status: 422,
@@ -141,9 +141,7 @@ describe('PaymentStep — step 2 of the S4 test checkout', () => {
     const box = await screen.findByTestId('gateway-error')
     expect(box.textContent).toContain('HTTP 422')
     expect(box.textContent).toContain('invalid_phone')
-    expect(box.textContent).toContain('Numéro invalide')
-    expect(box.textContent).toContain('phone_number')
-    expect(box.textContent).toContain('format incorrect')
+    expect(box.textContent).not.toMatch(/Numéro invalide|phone_number|format incorrect/)
     expect((screen.getByRole('button', { name: /MTN Mobile Money Bénin/ }) as HTMLButtonElement).disabled).toBe(false)
   })
 

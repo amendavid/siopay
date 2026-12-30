@@ -130,6 +130,34 @@ export async function verifyAndFetchStatus(
  * status is always written the same way whatever triggered the GET.
  */
 export async function applyGatewayStatus(tx: ReferencedTransaction, gatewayResult: GatewayStatus): Promise<VerifyOutcome> {
+  const outcome = await writeGatewayStatus(tx, gatewayResult)
+  if (outcome.decision === 'status_written') await syncSession(outcome)
+  return outcome
+}
+
+/**
+ * Several attempts of ONE session checked together (decision of 29 Dec): every
+ * status is written BEFORE the session follows. Otherwise the first success
+ * would expire a sibling already known to be paid, and the second payment
+ * would be lost. One status that cannot be written never stops the others.
+ */
+export async function applyGatewayStatuses(checks: { attempt: ReferencedTransaction; status: GatewayStatus }[]): Promise<void> {
+  const paid: VerifyResult[] = []
+  for (const { attempt, status } of checks) {
+    try {
+      const outcome = await writeGatewayStatus(attempt, status)
+      if (outcome.decision === 'status_written' && outcome.newStatus === TransactionStatus.succeeded) paid.push(outcome)
+    } catch (err) {
+      Sentry.captureException(safeError(err), {
+        extra: { transactionId: attempt.id, externalId: attempt.external_id, sessionId: attempt.session_id, gatewayStatus: status.status },
+      })
+    }
+  }
+  for (const result of paid) await syncSession(result)
+}
+
+/** The status write alone: the caller makes the session follow. */
+async function writeGatewayStatus(tx: ReferencedTransaction, gatewayResult: GatewayStatus): Promise<VerifyOutcome> {
   // The reported method is stored whatever the status does, and never
   // influences it: a failure to store it must not block the payment.
   try {
@@ -157,7 +185,11 @@ export async function applyGatewayStatus(tx: ReferencedTransaction, gatewayResul
   // CAS missed — retry once on concurrent conflict.
   if (next === null) {
     const refreshed = await findTransactionByExternalId(tx.external_id, scope)
-    if (!refreshed || TERMINAL.has(refreshed.payment_status as TransactionStatus)) return UNCHANGED
+    if (!refreshed) return UNCHANGED
+    if (TERMINAL.has(refreshed.payment_status as TransactionStatus)) {
+      if (refreshed.payment_status === TransactionStatus.failed && gatewayResult.status === 'succeeded') reportPaymentOnFailedAttempt(refreshed)
+      return UNCHANGED
+    }
 
     // The concurrent writer may have moved the row (e.g. to expired):
     // re-derive the event from the refreshed status.
@@ -172,11 +204,11 @@ export async function applyGatewayStatus(tx: ReferencedTransaction, gatewayResul
     if (next === null) return UNCHANGED
 
     if (retryEvent === 'late_webhook_succeeded') reportPaymentOnClosedAttempt(refreshed, next)
-    return written(await syncSession({ transaction: refreshed, newStatus: next }))
+    return written({ transaction: refreshed, newStatus: next })
   }
 
   if (event === 'late_webhook_succeeded') reportPaymentOnClosedAttempt(tx, next)
-  return written(await syncSession({ transaction: tx, newStatus: next }))
+  return written({ transaction: tx, newStatus: next })
 }
 
 /**
@@ -213,6 +245,13 @@ function reportPaymentOnClosedAttempt(tx: ReferencedTransaction, status: Transac
   Sentry.captureMessage('Payment received on an already closed attempt', { level: 'warning', extra: fields })
 }
 
+/** `failed` is final (state machine): the payment cannot be recorded, so a human must know. Ids only. */
+function reportPaymentOnFailedAttempt(tx: ReferencedTransaction): void {
+  const fields = { transactionId: tx.id, externalId: tx.external_id, sessionId: tx.session_id }
+  console.warn(JSON.stringify({ event: 'payment_on_failed_attempt', ...fields }))
+  Sentry.captureMessage('Payment succeeded on an attempt already failed: not recorded', { level: 'error', extra: fields })
+}
+
 /**
  * A successful attempt closes its checkout session (reussie). A failed one
  * leaves it untouched — still `ouverte`, so the buyer can retry.
@@ -221,8 +260,8 @@ function reportPaymentOnClosedAttempt(tx: ReferencedTransaction, status: Transac
  * expired — also when the session was already reussie. Only once the session
  * is reussie: the expiry follows the session.
  */
-async function syncSession(result: VerifyResult): Promise<VerifyResult> {
-  if (result.newStatus !== TransactionStatus.succeeded) return result
+async function syncSession(result: VerifyResult): Promise<void> {
+  if (result.newStatus !== TransactionStatus.succeeded) return
 
   try {
     const session = await markSessionSucceeded(result.transaction.session_id)
@@ -232,11 +271,10 @@ async function syncSession(result: VerifyResult): Promise<VerifyResult> {
     Sentry.captureException(safeError(err), {
       extra: { transactionId: result.transaction.id, sessionId: result.transaction.session_id },
     })
-    return result
+    return
   }
 
   await expireSiblings(result.transaction)
-  return result
 }
 
 /**

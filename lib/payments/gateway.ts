@@ -1,3 +1,4 @@
+import { maskPersonalData } from '@/lib/observability/safe-error'
 import type { FailureReason, Money } from './types'
 
 // Contract every payment gateway implements (PRD §4 "Abstraction des
@@ -56,17 +57,32 @@ export interface DirectCaptureParams {
 }
 
 /**
- * What a gateway said when it refused a request (4xx), secrets masked.
- * Shown on the TEST PAGE only (decision of 21 Dec) — never in the real
- * checkout, never logged: its messages may quote buyer data. Logs keep the
- * status, the code and the field NAMES.
+ * What is kept of a gateway's refusal (4xx). Never its free text (decision of
+ * 29 Dec): a sentence can quote the buyer in any form, and no mask catches
+ * them all (an 8-digit number, a name, our own transaction id).
  */
 export interface GatewayRefusal {
   httpStatus: number
   /** The gateway's own error code, when it sends one. */
   code: string | null
-  message: string | null
-  fields: { name: string; messages: string[] }[]
+  /** NAMES of the refused fields, for the journal. */
+  fields: string[]
+}
+
+/** The only two facts of a refusal the TEST PAGE receives (decision of 29 Dec) — never the real checkout. */
+export type TestDiagnostic = Pick<GatewayRefusal, 'httpStatus' | 'code'>
+
+export function testDiagnosticOf(err: unknown): TestDiagnostic | null {
+  const refusal = gatewayRefusalOf(err)
+  return refusal && { httpStatus: refusal.httpStatus, code: refusal.code }
+}
+
+const ERROR_CODE = /^[A-Za-z]+(?:_[A-Za-z0-9]+)*$/
+
+/** An error code sent by a gateway, or null if it is not shaped like one (sentence, number, key, UUID). */
+export function errorCode(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > 100 || !ERROR_CODE.test(value)) return null
+  return /\d{4}/.test(value) || maskPersonalData(value) !== value ? null : value
 }
 
 /** The refusal a gateway error carries, if any (gateway errors expose it as `refusal`). */

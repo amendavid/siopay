@@ -65,8 +65,7 @@ describe.skipIf(SKIP)('no sensitive data in any output — complete journey (aud
         throw new FedaPayApiError('FedaPay POST /mtn_open failed: HTTP 422', 422, ['phone_number'], {
           httpStatus: 422,
           code: null,
-          message: `Numéro ${PHONE} refusé pour ${EMAIL}`,
-          fields: [{ name: 'phone_number', messages: [`${PHONE} invalide`] }],
+          fields: ['phone_number'],
         })
       }
     },

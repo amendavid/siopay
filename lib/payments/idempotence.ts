@@ -183,12 +183,15 @@ export async function checkUnreferencedSiblingsNow(sessionId: string, succeededT
  * UPDATE: the composite CHECK (payment_status = 'failed') = (failure_reason
  * is not null) rejects either column written alone. Any other target status
  * must not carry one. Both rules are enforced here, before touching the DB.
+ *
+ * `onlyWithoutReference` (decision of 29 Dec) adds `external_id IS NULL` to the
+ * same UPDATE: an attempt whose reference was found meanwhile is not touched.
  */
 export async function writeTransactionStatus(
   transactionId: string,
   expectedCurrentStatus: TransactionStatus,
   event: TransactionEvent,
-  options: { failureReason?: FailureReason } = {},
+  options: { failureReason?: FailureReason; onlyWithoutReference?: boolean } = {},
 ): Promise<TransactionStatus | null> {
   const next = transitionTransaction(expectedCurrentStatus, event)
   if (next instanceof Error) throw next
@@ -202,12 +205,13 @@ export async function writeTransactionStatus(
   }
 
   const db = createServerClient()
-  const { data, error } = await db
+  let query = db
     .from('transactions')
     .update(next === 'failed' ? { payment_status: next, failure_reason: failureReason } : { payment_status: next })
     .eq('id', transactionId)
     .eq('payment_status', expectedCurrentStatus)
-    .select('id')
+  if (options.onlyWithoutReference) query = query.is('external_id', null)
+  const { data, error } = await query.select('id')
 
   if (error) throw error
   return data && data.length > 0 ? next : null

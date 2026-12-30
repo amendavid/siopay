@@ -10,7 +10,7 @@ import {
   SessionNotFoundError,
   type PaymentResult,
 } from './checkout-payment'
-import type { GatewayRefusal } from './gateway'
+import type { TestDiagnostic } from './gateway'
 
 /** HTTP answer for a reopen / new-attempt result. */
 export function paymentResponse(result: PaymentResult): Response {
@@ -38,8 +38,8 @@ export function paymentErrorResponse(err: unknown): Response {
   if (err instanceof InvalidPhoneError) return Response.json({ error: 'invalid_phone' }, { status: 400 })
   // Clear refusal: nothing reached the phone, the UI may offer a new attempt
   // at once. Already reported to Sentry with its ids; never retried.
-  // The gateway's own words are added for TEST sessions only (decision of 21
-  // Dec: test page diagnostic, never the real checkout); secrets are masked.
+  // The HTTP status and error code are added for TEST sessions only (test page
+  // diagnostic, 21 Dec) — never the gateway's words (29 Dec).
   if (err instanceof CaptureRejectedError) return Response.json(withTestDiagnostic('capture_rejected', err.testDiagnostic), { status: 422 })
   // Creation clearly refused: nothing exists at the gateway, a new attempt
   // (new reference) can be offered at once. Already reported to Sentry.
@@ -48,6 +48,6 @@ export function paymentErrorResponse(err: unknown): Response {
   return Response.json({ error: 'payment_unavailable' }, { status: 500 })
 }
 
-function withTestDiagnostic(error: string, diagnostic: GatewayRefusal | null): { error: string; gatewayError?: GatewayRefusal } {
+function withTestDiagnostic(error: string, diagnostic: TestDiagnostic | null): { error: string; gatewayError?: TestDiagnostic } {
   return diagnostic ? { error, gatewayError: diagnostic } : { error }
 }

@@ -90,11 +90,11 @@ describe.each(actions)('POST payment/$name — shared answers', ({ route, mock, 
     expect(await res.json()).toEqual({ error: 'capture_rejected' })
   })
 
-  it('capture refused on a TEST session → the masked gateway refusal is added, for the test page (decision of 21 Dec)', async () => {
-    mock.mockRejectedValue(new CaptureRejectedError('tx-1', '114700955', { httpStatus: 422, code: 'invalid_phone', message: 'Le numéro est invalide', fields: [{ name: 'phone_number', messages: ['invalide'] }] }))
+  it('capture refused on a TEST session → HTTP status and error code are added, for the test page (decisions of 21 and 29 Dec)', async () => {
+    mock.mockRejectedValue(new CaptureRejectedError('tx-1', '114700955', { httpStatus: 422, code: 'invalid_phone' }))
     const res = await route(post(body), ctx())
     expect(res.status).toBe(422)
-    expect(await res.json()).toEqual({ error: 'capture_rejected', gatewayError: { httpStatus: 422, code: 'invalid_phone', message: 'Le numéro est invalide', fields: [{ name: 'phone_number', messages: ['invalide'] }] } })
+    expect(await res.json()).toEqual({ error: 'capture_rejected', gatewayError: { httpStatus: 422, code: 'invalid_phone' } })
   })
 
   it('creation clearly refused (4xx) → 422 initiation_rejected; the refusal only when the session is a test one', async () => {
@@ -103,14 +103,14 @@ describe.each(actions)('POST payment/$name — shared answers', ({ route, mock, 
     expect(real.status).toBe(422)
     expect(await real.json()).toEqual({ error: 'initiation_rejected' })
 
-    mock.mockRejectedValueOnce(new InitiationRejectedError('tx-2', { httpStatus: 422, code: 'invalid_phone', message: 'Le numéro est invalide', fields: [{ name: 'phone_number', messages: ['invalide'] }] }))
+    mock.mockRejectedValueOnce(new InitiationRejectedError('tx-2', { httpStatus: 422, code: 'invalid_phone' }))
     const test = await route(post(body), ctx())
-    expect(await test.json()).toEqual({ error: 'initiation_rejected', gatewayError: { httpStatus: 422, code: 'invalid_phone', message: 'Le numéro est invalide', fields: [{ name: 'phone_number', messages: ['invalide'] }] } })
+    expect(await test.json()).toEqual({ error: 'initiation_rejected', gatewayError: { httpStatus: 422, code: 'invalid_phone' } })
   })
 
   it('OUR transaction id never reaches the browser, whatever the answer (decision of 24 Dec)', async () => {
     const OURS = '7c9e6679-7425-40de-944b-e07fc1f90ae7'
-    const refusal = { httpStatus: 422, code: null, message: null, fields: [] }
+    const refusal = { httpStatus: 422, code: null }
     mock.mockResolvedValueOnce(WIDGET)
     for (const err of [new CaptureRejectedError(OURS, null, refusal), new InitiationRejectedError(OURS, refusal), new Error(`failed for ${OURS}`)]) mock.mockRejectedValueOnce(err)
     for (let i = 0; i < 4; i++) {

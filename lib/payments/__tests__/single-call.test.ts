@@ -15,6 +15,7 @@ vi.mock('@/lib/db/client', () => ({ createServerClient: () => h.db }))
 
 import { CaptureRejectedError, PaymentMethodUnavailableError, reopenPayment, startNewAttempt } from '../checkout-payment'
 import { paymentErrorResponse, paymentResponse } from '../checkout-response'
+import { errorCode } from '../gateway'
 import { withReadJournal } from '../gateways'
 import { createFedaPayGateway } from '../gateways/fedapay'
 import { createFeexPayGateway } from '../gateways/feexpay'
@@ -270,6 +271,103 @@ describe('single call — clear refusal, then a search by our id', () => {
     onGet = () => json(401, KEY_BLOCKED)
     expect(await poll(rows()[0])).toBe('rescheduled')
     expect(rows()[0].payment_status).toBe('pending')
+  })
+})
+
+describe('refusal shown on the test page (decision of 29 Dec): HTTP status and code, never a text', () => {
+  const NAME = 'Kossi Mensah'
+  const texts = (transactionId: string) => [
+    `Le numéro 90123456 est refusé`, // Togo, 8 digits
+    `Numéro +228 90 12 34 56 / 90-12-34-56 invalide`,
+    `Compte de ${NAME} bloqué`,
+    `callback_info ${transactionId} déjà utilisé`,
+  ]
+
+  it.each([0, 1, 2, 3])('gateway text %i → nothing of it reaches the browser, the logs or Sentry', async (i) => {
+    session().is_test = true
+    let text = ''
+    onPost = (body) => {
+      text = texts(String(body.callback_info))[i]
+      // The same text everywhere a gateway could put it.
+      return json(400, { statusCode: 400, code: 'BAD_REQUEST', message: [text], error: text, errors: { phone: [text] } })
+    }
+    expect(await pay()).toEqual({ status: 422, body: { error: 'capture_rejected', gatewayError: { httpStatus: 400, code: 'BAD_REQUEST' } } })
+    for (const piece of [text, '90123456', '90 12 34 56', '90-12-34-56', NAME]) expect(httpBodies.join() + emitted()).not.toContain(piece)
+    expect(httpBodies.join()).not.toContain(rows()[0].id)
+  })
+
+  it.each([0, 1, 2, 3])('text %i sent AS the error code → code null', async (i) => {
+    session().is_test = true
+    onPost = (body) => json(400, { code: texts(String(body.callback_info))[i] })
+    expect((await pay()).body).toEqual({ error: 'capture_rejected', gatewayError: { httpStatus: 400, code: null } })
+  })
+
+  it.each([['90123456'], ['ERR_90123456'], ['7c9e6679-7425-40de-944b-e07fc1f90ae7'], [API_KEY], ['sk_live_abc'], [42]])('%j is not an error code', (value) => {
+    expect(errorCode(value)).toBeNull()
+  })
+})
+
+describe('refusal and reference found at the same time (decision of 29 Dec)', () => {
+  /** The gateway refuses, our search finds nothing; `meanwhile` runs just before the failure is written. */
+  const refusedWhile = (meanwhile: (tx: Tx) => void) => {
+    onPost = () => json(400, { code: 'BAD_REQUEST' })
+    onGet = () => {
+      onGet = null
+      meanwhile(rows()[0])
+      return json(404, NOT_FOUND)
+    }
+  }
+
+  it.each([
+    ['PENDING', { awaitingConfirmation: true }, 'processing'],
+    ['SUCCESSFUL', { alreadyPaid: true }, 'succeeded'],
+    ['FAILED', { error: 'new_attempt_required', failureReason: 'unknown' }, 'failed'],
+  ])('reference attached first, payment %s → never failed blindly: the gateway decides', async (status, answer, stored) => {
+    refusedWhile((tx) => {
+      tx.external_id = create({ callback_info: tx.id, amount: 100 }, { status }).reference
+    })
+    expect((await pay()).body).toEqual(answer)
+    expect(rows()[0]).toMatchObject({ payment_status: stored, external_id: remote[0].reference })
+    expect(session().status).toBe(status === 'SUCCESSFUL' ? 'reussie' : 'ouverte')
+  })
+
+  it('failed first, payment found afterwards → reference kept, a human is alerted, nothing is overwritten', async () => {
+    const { attachMissingReference } = await import('../missing-reference')
+    onPost = () => json(400, { code: 'BAD_REQUEST' })
+    await pay()
+    const [tx] = rows()
+    expect(tx.payment_status).toBe('failed')
+    create({ callback_info: tx.id, amount: 100 }, { status: 'SUCCESSFUL' })
+    const found = await attachMissingReference({ ...tx, payment_status: 'pending' } as never, await deps.loadGateway({ id: 'cred', gateway: 'feexpay' }))
+    expect(found).toMatchObject({ outcome: 'attached', row: { payment_status: 'failed' } })
+    expect(rows()[0]).toMatchObject({ payment_status: 'failed', external_id: remote[0].reference })
+    expect(alerts()).toContain('Gateway payment found for an attempt already failed')
+  })
+})
+
+describe('new attempt while TWO earlier ones are paid (decision of 29 Dec)', () => {
+  it('both recorded succeeded, never expired; one double payment reported; nothing sent — one of them had no reference', async () => {
+    onPost = (body) => {
+      create(body)
+      throw new TypeError('fetch failed') // answer lost: no reference
+    }
+    onGet = () => json(503, {})
+    await pay()
+    onPost = (body) => json(202, { reference: create(body).reference, callback_info: body.callback_info })
+    await pay()
+    onGet = null
+    expect(rows().map((r) => r.external_id)).toEqual([null, remote[1].reference])
+    remote.forEach((p) => (p.status = 'SUCCESSFUL'))
+
+    expect((await pay()).body).toEqual({ alreadyPaid: true })
+    expect(posts).toHaveLength(2)
+    expect(rows().map((r) => [r.payment_status, r.external_id])).toEqual(remote.map((p) => ['succeeded', p.reference]))
+    expect(session().status).toBe('reussie')
+    const events = journal().map((l) => l.event)
+    expect(events.filter((e) => e === 'double_payment_on_session')).toHaveLength(1)
+    expect(journal()).toContainEqual(expect.objectContaining({ event: 'double_payment_on_session', transactionIds: rows().map((r) => r.id) }))
+    // Never closed in between, not even for an instant.
+    for (const e of ['sibling_attempts_expired', 'payment_on_closed_attempt']) expect(events).not.toContain(e)
   })
 })
 

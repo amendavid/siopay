@@ -5,7 +5,7 @@ import { createServerClient } from '@/lib/db/client'
 import { decryptJson, fromBytea } from '@/lib/crypto/encrypt'
 import { findTransactionByExternalId } from '@/lib/payments/idempotence'
 import { logAttemptAnomaly, logGatewayAnomaly } from '@/lib/payments/gateway-journal'
-import type { GatewayRefusal, NormalizedStatus, PaymentGateway, ReferenceSearch, SingleCallParams } from '@/lib/payments/gateway'
+import { errorCode, type GatewayRefusal, type NormalizedStatus, type PaymentGateway, type ReferenceSearch, type SingleCallParams } from '@/lib/payments/gateway'
 import type { FailureReason, Money } from '@/lib/payments/types'
 import {
   FEEXPAY_API_BASE_URL,
@@ -23,7 +23,7 @@ const CODE = /^[A-Z][A-Z0-9_]{0,99}$/
 
 export class FeexPayApiError extends Error {
   name = 'FeexPayApiError'
-  /** What FeexPay said, masked — test page only. Not enumerable, never logged. */
+  /** Status and error code of a refusal, never FeexPay's words. Not enumerable. */
   declare readonly refusal: GatewayRefusal | null
   constructor(
     message: string,
@@ -96,16 +96,7 @@ interface CreateOptions {
 
 export function createFeexPayGateway({ credentialId, credentials, fetch: fetchImpl = fetch }: CreateOptions): PaymentGateway {
   function refusalFrom(status: number, body: unknown): GatewayRefusal {
-    const b = body && typeof body === 'object' ? (body as Record<string, unknown>) : {}
-    // Validation errors: `message` can be an array of strings (docs).
-    const words = (Array.isArray(b.message) ? b.message : [b.message]).filter((m): m is string => typeof m === 'string').join(' ; ')
-    const masked = maskPersonalData(words.split(credentials.api_key).join('[clé]').split(credentials.shop_id).join('[boutique]'))
-    return {
-      httpStatus: status,
-      code: typeof b.code === 'string' && CODE.test(b.code) ? b.code : null,
-      message: masked ? masked.slice(0, 300) : null,
-      fields: [],
-    }
+    return { httpStatus: status, code: errorCode((body as { code?: unknown } | null)?.code), fields: [] }
   }
 
   async function request(label: string, path: string, init: RequestInit): Promise<{ httpStatus: number; body: unknown }> {
@@ -122,6 +113,9 @@ export function createFeexPayGateway({ credentialId, credentials, fetch: fetchIm
 
   async function readPayment(label: string, path: string): Promise<Payment> {
     const { httpStatus, body } = await request(label, path, { method: 'GET', signal: AbortSignal.timeout(FEEXPAY_READ_TIMEOUT_MS) })
+    // Exactly 200 (decision of 29 Dec): a 202 is only an accepted request, its
+    // body proves nothing about a payment.
+    if (httpStatus !== 200) throw new FeexPayApiError(`Unexpected FeexPay ${label} answer: HTTP ${httpStatus}`, httpStatus)
     const parsed = PaymentSchema.safeParse(body)
     if (!parsed.success) throw new FeexPayApiError(`Unexpected FeexPay ${label} response shape`, httpStatus)
     return parsed.data

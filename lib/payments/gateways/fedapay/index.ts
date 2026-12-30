@@ -1,11 +1,11 @@
 import * as Sentry from '@sentry/nextjs'
-import { maskPersonalData, safeError } from '@/lib/observability/safe-error'
+import { safeError } from '@/lib/observability/safe-error'
 import { z } from 'zod'
 import { createServerClient } from '@/lib/db/client'
 import { decryptJson, fromBytea } from '@/lib/crypto/encrypt'
 import { findTransactionByExternalId } from '@/lib/payments/idempotence'
 import { logAttemptAnomaly } from '@/lib/payments/gateway-journal'
-import type { DirectCaptureParams, GatewayRefusal, InitiateParams, NormalizedStatus, PaymentGateway, PaymentInitResult } from '@/lib/payments/gateway'
+import { errorCode, type DirectCaptureParams, type GatewayRefusal, type InitiateParams, type NormalizedStatus, type PaymentGateway, type PaymentInitResult } from '@/lib/payments/gateway'
 import type { FailureReason, Money } from '@/lib/payments/types'
 import {
   FEDAPAY_API_BASE_URL,
@@ -28,9 +28,8 @@ export class UnexpectedGatewayStatusError extends Error {
 export class FedaPayApiError extends Error {
   name = 'FedaPayApiError'
   /**
-   * What FedaPay said, keys and token masked — for the test page only
-   * (decision of 21 Dec). Not enumerable: it never reaches a serialized error,
-   * a log or Sentry, since its messages may quote buyer data.
+   * Status, error code and refused field names — never FedaPay's words
+   * (decision of 29 Dec). Not enumerable.
    */
   declare readonly refusal: GatewayRefusal | null
   constructor(
@@ -45,36 +44,13 @@ export class FedaPayApiError extends Error {
   }
 }
 
-const MASK = '[masqué]'
-const KEY_PATTERN = /\b[ps]k_[A-Za-z0-9]+_[A-Za-z0-9_-]+/g
-const MAX_TEXT = 300
 const MAX_FIELDS = 20
 
-/** Gateway text with every known secret and anything key-shaped masked. */
-function masked(text: string, secrets: readonly string[]): string {
-  let out = text
-  for (const secret of secrets) if (secret) out = out.split(secret).join(MASK)
-  // The gateway's words may quote the buyer (phone, e-mail): masked too (22 Dec).
-  return maskPersonalData(out.replace(KEY_PATTERN, MASK)).slice(0, MAX_TEXT)
-}
-
-/** FedaPay error body → diagnostic. The body shape is not documented: only `message`, `error_code`/`code` and `errors` are read. */
-function refusalFrom(status: number, body: unknown, secrets: readonly string[]): GatewayRefusal {
+/** FedaPay error body → status, code and refused field names. Its shape is not documented: only `error_code`/`code` and the keys of `errors` are read, never a message. */
+function refusalFrom(status: number, body: unknown): GatewayRefusal {
   const b = body && typeof body === 'object' ? (body as Record<string, unknown>) : {}
-  const code = [b.error_code, b.code].find((v): v is string => typeof v === 'string') ?? null
-  const errors = b.errors && typeof b.errors === 'object' ? (b.errors as Record<string, unknown>) : {}
-  const fields = Object.entries(errors)
-    .slice(0, MAX_FIELDS)
-    .map(([name, value]) => ({
-      name,
-      messages: (Array.isArray(value) ? value : [value]).filter((m): m is string => typeof m === 'string').map((m) => masked(m, secrets)),
-    }))
-  return {
-    httpStatus: status,
-    code: code === null ? null : masked(code, secrets),
-    message: typeof b.message === 'string' ? masked(b.message, secrets) : null,
-    fields,
-  }
+  const errors = b.errors && typeof b.errors === 'object' ? b.errors : {}
+  return { httpStatus: status, code: errorCode(b.error_code) ?? errorCode(b.code), fields: Object.keys(errors).slice(0, MAX_FIELDS) }
 }
 
 // FedaPay answers HTTP 400 with errors.merchant_reference when the reference
@@ -161,7 +137,7 @@ interface CreateOptions {
 }
 
 export function createFedaPayGateway({ credentialId, credentials, fetch: fetchImpl = fetch }: CreateOptions): PaymentGateway {
-  async function request(path: string, init: RequestInit = {}, secrets: readonly string[] = []): Promise<unknown> {
+  async function request(path: string, init: RequestInit = {}): Promise<unknown> {
     const headers = new Headers(init.headers)
     headers.set('Authorization', `Bearer ${credentials.secret_key}`)
     headers.set('Accept', 'application/json')
@@ -171,14 +147,13 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
     if (!res.ok) {
       // The message and the enumerable fields carry the status and the
       // rejected field NAMES only — the body may echo payment tokens or
-      // customer data. What FedaPay said goes to `refusal` (not enumerable),
-      // masked, for the test page.
+      // customer data, and FedaPay's words are never kept.
       const body: unknown = await res.json().catch(() => null)
-      const refusal = refusalFrom(res.status, body, [credentials.secret_key, credentials.public_key ?? '', ...secrets])
+      const refusal = refusalFrom(res.status, body)
       throw new FedaPayApiError(
         `FedaPay ${init.method ?? 'GET'} ${path.split('?')[0]} failed: HTTP ${res.status}`,
         res.status,
-        refusal.fields.map((field) => field.name),
+        refusal.fields,
         refusal,
       )
     }
@@ -254,18 +229,14 @@ export function createFedaPayGateway({ credentialId, credentials, fetch: fetchIm
         // Nothing was sent: classified as a clear refusal (notSent).
         throw Object.assign(new FedaPayApiError('FedaPay direct capture refused locally: invalid payment mode identifier'), { notSent: true })
       }
-      await request(
-        `/${gatewayMethodCode}`,
-        {
-          method: 'POST',
-          signal: AbortSignal.timeout(FEDAPAY_CAPTURE_TIMEOUT_MS),
-          body: JSON.stringify({
-            token: paymentToken,
-            ...(phone ? { phone_number: { number: phone.number, country: phone.country.toLowerCase() } } : {}),
-          }),
-        },
-        [paymentToken],
-      )
+      await request(`/${gatewayMethodCode}`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(FEDAPAY_CAPTURE_TIMEOUT_MS),
+        body: JSON.stringify({
+          token: paymentToken,
+          ...(phone ? { phone_number: { number: phone.number, country: phone.country.toLowerCase() } } : {}),
+        }),
+      })
     },
 
     async getTransactionStatus(externalId: string): Promise<NormalizedStatus | null> {

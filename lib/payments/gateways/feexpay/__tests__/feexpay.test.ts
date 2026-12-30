@@ -78,7 +78,7 @@ describe('FeexPay — requestPayment (one call, never resent)', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
-  it('4xx → clear refusal; what FeexPay says is masked (key, shop, phone) and stays out of the error itself', async () => {
+  it('4xx → clear refusal; what FeexPay says is not kept (key, shop, phone)', async () => {
     const fetchMock = reply(400, { statusCode: 400, message: [`numéro ${BUYER} refusé`, `boutique ${SHOP} clé ${API_KEY}`] })
     const err = await single(fetchMock).requestPayment(CALL).catch((e: unknown) => e)
     expect(classifyCaptureError(err)).toBe('rejected')
@@ -128,6 +128,18 @@ describe('FeexPay — findReference (search by our id)', () => {
   ])('%s differs → never attached, alerted', async (field, over) => {
     expect(await single(reply(200, payment(over))).findReference({ transactionId: TX, money: MONEY })).toEqual({ result: 'mismatch' })
     expect(Sentry.captureMessage).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ level: 'error', extra: expect.objectContaining({ different: [field] }) }))
+  })
+})
+
+describe('FeexPay — a payment is only read from an exact HTTP 200 (decision of 29 Dec)', () => {
+  it.each([201, 202, 203])('HTTP %i with a perfect "SUCCESSFUL" body → refused, for the status and for the search', async (httpStatus) => {
+    const body = payment({ status: 'SUCCESSFUL', callback_info: TX })
+    await expect(gateway(reply(httpStatus, body)).getTransactionStatus('ref-1')).rejects.toMatchObject({ name: 'FeexPayApiError', status: httpStatus })
+    await expect(single(reply(httpStatus, body)).findReference({ transactionId: TX, money: MONEY })).rejects.toMatchObject({ status: httpStatus })
+  })
+
+  it('the payment REQUEST still accepts a 202', async () => {
+    expect(await single(reply(202, accepted('ref-1', TX))).requestPayment(CALL)).toEqual({ externalId: 'ref-1' })
   })
 })
 

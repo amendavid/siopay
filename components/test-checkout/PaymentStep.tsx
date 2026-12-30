@@ -37,24 +37,17 @@ function noticeFor(body: Record<string, unknown>): string {
   return cause ? `${message} (cause : ${cause})` : message
 }
 
-/** The gateway's own refusal, sent for TEST sessions only (decision of 21 Dec). */
+/** HTTP status and error code of a gateway refusal, sent for TEST sessions only (decisions of 21 and 29 Dec). */
 interface GatewayError {
   httpStatus: number
   code: string | null
-  message: string | null
-  fields: { name: string; messages: string[] }[]
 }
 
 function gatewayErrorFrom(body: Record<string, unknown>): GatewayError | null {
   const g = body.gatewayError
   if (!g || typeof g !== 'object' || typeof (g as GatewayError).httpStatus !== 'number') return null
   const e = g as GatewayError
-  return {
-    httpStatus: e.httpStatus,
-    code: typeof e.code === 'string' ? e.code : null,
-    message: typeof e.message === 'string' ? e.message : null,
-    fields: Array.isArray(e.fields) ? e.fields.filter((f) => typeof f?.name === 'string' && Array.isArray(f.messages)) : [],
-  }
+  return { httpStatus: e.httpStatus, code: typeof e.code === 'string' ? e.code : null }
 }
 
 async function readJson(res: Response): Promise<Record<string, unknown>> {
@@ -169,16 +162,6 @@ export function PaymentStep({ sessionId, title, price, directChoices, widgetAvai
                 Réponse de la passerelle (page de test) : HTTP {gatewayError.httpStatus}
                 {gatewayError.code ? ` — ${gatewayError.code}` : ''}
               </p>
-              {gatewayError.message && <p>{gatewayError.message}</p>}
-              {gatewayError.fields.length > 0 && (
-                <ul className="list-disc pl-5">
-                  {gatewayError.fields.map((field) => (
-                    <li key={field.name}>
-                      <code>{field.name}</code> : {field.messages.join(' ; ')}
-                    </li>
-                  ))}
-                </ul>
-              )}
             </div>
           )}
 

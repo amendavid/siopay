@@ -1,6 +1,6 @@
 import * as Sentry from '@sentry/nextjs'
 import type { PaymentGateway } from './gateway'
-import { recordGatewayReference, type ReferencedTransaction, type TransactionRow } from './idempotence'
+import { findTransactionById, recordGatewayReference, type ReferencedTransaction, type TransactionRow } from './idempotence'
 
 export type AttachOutcome = { outcome: 'attached'; row: ReferencedTransaction } | { outcome: 'none' | 'mismatch' }
 
@@ -26,7 +26,15 @@ export async function attachMissingReference(row: TransactionRow, gateway: Payme
     })
     return { outcome: 'mismatch' }
   }
-  return { outcome: 'attached', row: { ...row, external_id: search.externalId } }
+  // Read again: the attempt may have been closed while the gateway was searched.
+  const attached = { ...(await findTransactionById(row.id)), external_id: search.externalId }
+  if (attached.payment_status === 'failed') {
+    Sentry.captureMessage('Gateway payment found for an attempt already failed', {
+      level: 'error',
+      extra: { transactionId: row.id, externalId: search.externalId, sessionId: row.session_id },
+    })
+  }
+  return { outcome: 'attached', row: attached }
 }
 
 /** A single-call attempt closed without a reference (decision of 24 Dec): a late payment on it could not be detected. */

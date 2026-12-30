@@ -5,11 +5,12 @@ import { createServerClient } from '@/lib/db/client'
 import { classifyCaptureError, isKeyRefusal } from './capture-outcome'
 import { loadGatewayStrategies, resolveCaptureStrategy, type CaptureStrategy, type ResolvedCapture } from './capture-strategy'
 import { normalizePhoneNumber, phoneForGateway, type CountryPhoneRules } from '@/lib/phone'
-import { gatewayRefusalOf, type GatewayRefusal, type PaymentGateway } from './gateway'
+import { gatewayRefusalOf, testDiagnosticOf, type PaymentGateway, type TestDiagnostic } from './gateway'
 import { anomalyOf, logGatewayAnomaly } from './gateway-journal'
 import { loadGateway as loadRegisteredGateway } from './gateways'
 import {
   ATTEMPT_COLUMNS,
+  findTransactionById,
   insertSingleCallAttempt,
   recordGatewayReference,
   upsertTransaction,
@@ -20,7 +21,7 @@ import {
 import { attachMissingReference } from './missing-reference'
 import { FailureReason, SessionStatus, TransactionStatus, type Money } from './types'
 import { validateAmount } from './validation'
-import { applyGatewayStatus, verifyAndFetchStatus } from './verify-transaction'
+import { applyGatewayStatus, applyGatewayStatuses, verifyAndFetchStatus } from './verify-transaction'
 
 export class SessionNotFoundError extends Error {
   name = 'SessionNotFoundError'
@@ -63,12 +64,12 @@ export class AttemptNotRecordedError extends Error {
  */
 export class CaptureRejectedError extends Error {
   name = 'CaptureRejectedError'
-  /** What the gateway said — TEST sessions only (decision of 21 Dec), null otherwise. Not enumerable. */
-  declare readonly testDiagnostic: GatewayRefusal | null
+  /** HTTP status and error code — TEST sessions only (decisions of 21 and 29 Dec), null otherwise. Not enumerable. */
+  declare readonly testDiagnostic: TestDiagnostic | null
   constructor(
     readonly transactionId: string,
     readonly externalId: string | null,
-    testDiagnostic: GatewayRefusal | null = null,
+    testDiagnostic: TestDiagnostic | null = null,
   ) {
     super(`Direct capture refused by the gateway for attempt ${transactionId} (gateway transaction ${externalId ?? 'none'})`)
     Object.defineProperty(this, 'testDiagnostic', { value: testDiagnostic, enumerable: false })
@@ -82,11 +83,11 @@ export class CaptureRejectedError extends Error {
  */
 export class InitiationRejectedError extends Error {
   name = 'InitiationRejectedError'
-  /** What the gateway said — TEST sessions only (decision of 21 Dec), null otherwise. Not enumerable. */
-  declare readonly testDiagnostic: GatewayRefusal | null
+  /** HTTP status and error code — TEST sessions only (decisions of 21 and 29 Dec), null otherwise. Not enumerable. */
+  declare readonly testDiagnostic: TestDiagnostic | null
   constructor(
     readonly transactionId: string,
-    testDiagnostic: GatewayRefusal | null,
+    testDiagnostic: TestDiagnostic | null,
     options?: { cause?: unknown },
   ) {
     super(`Payment creation refused by the gateway for attempt ${transactionId}`, options)
@@ -223,8 +224,9 @@ async function doStartNewAttempt(sessionId: string, attemptKey: string, deps: Ch
   // must not be charged again. A pending one does NOT block the new attempt,
   // and neither does one we cannot verify (amount mismatch, unknown status,
   // gateway unreachable): the buyer is never stuck — it is reported instead.
-  // The GETs run in PARALLEL (21 Dec); the outcomes are then applied in
-  // creation order, stopping at the first paid one — the same rule as before.
+  // The GETs run in PARALLEL (21 Dec). EVERY outcome is then applied before
+  // answering (29 Dec): two attempts may both be paid, and the second payment
+  // must be recorded and reported, never expired as a sibling of the first.
   type Check =
     | { attempt: ReferencedTransaction; status: Awaited<ReturnType<PaymentGateway['getTransactionStatus']>> }
     | { failed: 'unreachable' | 'no_reference' }
@@ -240,6 +242,7 @@ async function doStartNewAttempt(sessionId: string, attemptKey: string, deps: Ch
       }
     }),
   )
+  const verified: Parameters<typeof applyGatewayStatuses>[0] = []
   for (const [i, row] of active.entries()) {
     const check = checks[i]
     if ('failed' in check) {
@@ -250,9 +253,10 @@ async function doStartNewAttempt(sessionId: string, attemptKey: string, deps: Ch
       reportUnverifiablePreviousAttempt(check.attempt, 'unverifiable')
       continue
     }
-    await applyGatewayStatus(check.attempt, check.status)
-    if (check.status.status === 'succeeded') return ALREADY_PAID
+    verified.push({ attempt: check.attempt, status: check.status })
   }
+  await applyGatewayStatuses(verified)
+  if (verified.some(({ status }) => status.status === 'succeeded')) return ALREADY_PAID
 
   return createAttempt(db, session, attemptKey, deps, choice)
 }
@@ -346,7 +350,7 @@ async function createAttempt(
     const outcome = classifyCaptureError(err)
     logGatewayAnomaly(`request_${outcome === 'rejected' ? 'refused' : 'uncertain'}`, { ...source, ...anomalyOf(err), transactionId, externalId: null, sessionId: session.id })
     if (outcome === 'rejected') {
-      throw new InitiationRejectedError(transactionId, session.is_test ? gatewayRefusalOf(err) : null, { cause: err })
+      throw new InitiationRejectedError(transactionId, session.is_test ? testDiagnosticOf(err) : null, { cause: err })
     }
     throw err
   }
@@ -402,7 +406,7 @@ async function createAttempt(
       logGatewayAnomaly(`request_${outcome === 'rejected' ? 'refused' : 'uncertain'}`, { ...source, ...anomalyOf(err), transactionId, externalId, sessionId: session.id })
       if (outcome === 'rejected') {
         Sentry.captureException(safeError(err), { extra })
-        throw new CaptureRejectedError(transactionId, externalId, session.is_test ? gatewayRefusalOf(err) : null)
+        throw new CaptureRejectedError(transactionId, externalId, session.is_test ? testDiagnosticOf(err) : null)
       }
       // Uncertain: the prompt may be on the phone. Telling the buyer to check
       // it (rather than offering a new attempt) avoids a second prompt and a
@@ -479,8 +483,9 @@ async function payInOneCall(
     }
     if (isKeyRefusal(err)) reportRefusedKeys(payment.gatewayCode, payment.credentialId)
     else Sentry.captureException(safeError(err), { extra })
-    if (await existsDespiteRefusal(row, gateway, err, deps.refusalSearchDelayMs)) return AWAITING_CONFIRMATION
-    throw new CaptureRejectedError(transactionId, null, session.is_test ? gatewayRefusalOf(err) : null)
+    const existing = await existsDespiteRefusal(row, gateway, err, deps.refusalSearchDelayMs)
+    if (existing) return existing
+    throw new CaptureRejectedError(transactionId, null, session.is_test ? testDiagnosticOf(err) : null)
   }
 
   // The phone is ringing: from here on, no failure may look like a refusal.
@@ -512,11 +517,16 @@ function reportRefusedKeys(gateway: string, gatewayCredentialId: string): void {
 
 /**
  * After a clear refusal (decision of 24 Dec): the gateway is searched by our
- * id a few seconds later. Nothing there → the attempt is failed. A payment
- * there → true. No clear answer → the attempt stays pending, polling settles it.
+ * id a few seconds later. Nothing there → the attempt is failed, null. A payment
+ * there → the answer for it. No clear answer → null too, but the attempt stays
+ * pending and polling settles it.
  * Refused keys (decision of 29 Dec): failed at once, without any search.
+ *
+ * The failure is written only while the attempt is pending AND still without a
+ * reference, in one UPDATE (decision of 29 Dec): another request may have found
+ * the payment since our own search.
  */
-async function existsDespiteRefusal(row: TransactionRow, gateway: PaymentGateway, refused: unknown, delayMs: number): Promise<boolean> {
+async function existsDespiteRefusal(row: TransactionRow, gateway: PaymentGateway, refused: unknown, delayMs: number): Promise<PaymentResult | null> {
   try {
     // Refused by our own checks (nothing left this server) or for its keys
     // (nothing was created): nothing to search.
@@ -525,16 +535,39 @@ async function existsDespiteRefusal(row: TransactionRow, gateway: PaymentGateway
     if (!neverSent && !keysRefused) {
       await new Promise((resolve) => setTimeout(resolve, delayMs))
       const { outcome } = await attachMissingReference(row, gateway)
-      if (outcome !== 'none') return outcome === 'attached'
+      if (outcome !== 'none') return outcome === 'attached' ? AWAITING_CONFIRMATION : null
     }
     // Refused keys are not the buyer's fault: `unknown`, whatever the code.
     const code = keysRefused ? null : gatewayRefusalOf(refused)?.code
     const failureReason = code ? gateway.normalizeFailureReason(code) : FailureReason.unknown
-    await writeTransactionStatus(row.id, TransactionStatus.pending, 'payment_failed', { failureReason })
+    const failed = await writeTransactionStatus(row.id, TransactionStatus.pending, 'payment_failed', { failureReason, onlyWithoutReference: true })
+    if (!failed) return await answerAfterConflict(row.id, gateway)
   } catch (err) {
     Sentry.captureException(safeError(err), { level: 'warning', extra: { transactionId: row.id, sessionId: row.session_id } })
   }
-  return false
+  return null
+}
+
+/** Another request moved the attempt first: read it again and, if it now has a reference, let the gateway decide. */
+async function answerAfterConflict(transactionId: string, gateway: PaymentGateway): Promise<PaymentResult | null> {
+  const current = await findTransactionById(transactionId)
+  if (current.payment_status === TransactionStatus.succeeded) return ALREADY_PAID
+  if (current.payment_status === TransactionStatus.failed) return newAttemptRequired(current.failure_reason)
+  if (current.external_id === null) return null
+
+  const attempt = { ...current, external_id: current.external_id }
+  try {
+    const status = await gateway.getTransactionStatus(attempt.external_id)
+    if (status) {
+      await applyGatewayStatus(attempt, status)
+      if (status.status === 'succeeded') return ALREADY_PAID
+      if (status.status === 'failed') return newAttemptRequired(status.failureReason)
+    }
+  } catch (err) {
+    Sentry.captureException(safeError(err), { level: 'warning', extra: { transactionId, externalId: attempt.external_id } })
+  }
+  // The payment exists: the phone may be ringing, polling settles it.
+  return AWAITING_CONFIRMATION
 }
 
 /** The attempt with its reference, searched at the gateway if it is missing; null when no matching payment is found. */
