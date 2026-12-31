@@ -6,16 +6,20 @@ import { loadFedaPayGateway } from './fedapay'
 import { fedapayWebhookSchema } from './fedapay/webhook'
 import { loadFeexPayGateway } from './feexpay'
 import { feexpayWebhookSchema } from './feexpay/webhook'
+import { loadPayDunyaGateway } from './paydunya'
+import { paydunyaWebhookSchema } from './paydunya/webhook'
 
 // gateways.code → loader. Business code resolves a gateway from a
 // gateway_credentials row and never imports an implementation directly.
 const LOADERS: Readonly<Record<string, (credentialId: string) => Promise<PaymentGateway>>> = {
   fedapay: (credentialId) => loadFedaPayGateway(credentialId),
   feexpay: (credentialId) => loadFeexPayGateway(credentialId),
+  paydunya: (credentialId) => loadPayDunyaGateway(credentialId),
 }
 
 registerWebhookSchema('fedapay', fedapayWebhookSchema)
 registerWebhookSchema('feexpay', feexpayWebhookSchema)
+registerWebhookSchema('paydunya', paydunyaWebhookSchema)
 
 export async function loadGateway(credential: { id: string; gateway: string }): Promise<PaymentGateway> {
   const loader = LOADERS[credential.gateway]

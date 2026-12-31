@@ -1,5 +1,5 @@
 import { createServerClient } from '@/lib/db/client'
-import { loadGatewayStrategies, resolveCaptureStrategies } from '@/lib/payments/capture-strategy'
+import { loadGatewayStrategies, loadHostedPageDomain, resolveCaptureStrategies } from '@/lib/payments/capture-strategy'
 import { validateAmount } from '@/lib/payments/validation'
 import type { Money } from '@/lib/payments/types'
 
@@ -161,10 +161,14 @@ export interface TestCheckoutView {
   status: string
   title: string
   price: Money
-  /** Methods currently resolved to direct capture; everything else goes through the widget, if any. */
-  directChoices: { paymentMethodId: string; name: string }[]
-  /** "Autre moyen de paiement": only for a gateway that has a widget (decision of 24 Dec). */
-  widgetAvailable: boolean
+  /** Methods currently resolved to direct capture or to a redirection (`redirects`: a page or an application opens). */
+  choices: { paymentMethodId: string; name: string; redirects: boolean }[]
+  /** "Autre moyen de paiement": the gateway's widget, or else its hosted page (31 Dec); null hides it. */
+  otherMeans: 'widget' | 'page' | null
+  /** The gateway asks for the buyer's name: typed at step 2, never stored. */
+  nameRequired: boolean
+  /** The last attempt is a redirection still undecided: the page starts on "vérification en cours". */
+  redirectPending: boolean
   phone: { number: string; country: string } | null
 }
 
@@ -211,24 +215,32 @@ export async function loadTestCheckout(sessionId: string): Promise<TestCheckoutV
   // ONE read for every method of the country (capabilities, policies,
   // preferences), decided in memory (21 Dec). Shown only: at the click, the
   // server re-resolves the chosen method — the browser never decides.
-  const directChoices: TestCheckoutView['directChoices'] = []
-  const [methods, gatewayStrategies] = await Promise.all([
+  const choices: TestCheckoutView['choices'] = []
+  const [methods, gatewayStrategies, gateway, latest] = await Promise.all([
     credential && typeof country === 'string' ? resolveCaptureStrategies(credential.gateway, session.space_id, { countryCode: country }) : [],
     credential ? loadGatewayStrategies(credential.gateway) : null,
+    credential ? db.from('gateways').select('direct_requires_customer_name').eq('code', credential.gateway).single() : null,
+    db.from('transactions').select('capture_strategy, payment_status').eq('session_id', sessionId).order('created_at', { ascending: false }).limit(1).maybeSingle(),
   ])
-  if (gatewayStrategies?.has('direct')) {
-    for (const method of methods) {
-      if (method.strategy === 'direct') directChoices.push({ paymentMethodId: method.paymentMethodId, name: method.name })
-    }
-    directChoices.sort((a, b) => a.name.localeCompare(b.name, 'fr'))
+  if (gateway?.error) throw gateway.error
+  if (latest.error) throw latest.error
+  for (const { strategy, paymentMethodId, name } of methods) {
+    if (!strategy || strategy === 'widget' || !gatewayStrategies?.has(strategy)) continue
+    choices.push({ paymentMethodId, name, redirects: strategy === 'redirect' })
   }
+  choices.sort((a, b) => a.name.localeCompare(b.name, 'fr'))
+
+  let otherMeans: TestCheckoutView['otherMeans'] = gatewayStrategies?.has('widget') ? 'widget' : null
+  if (credential && !otherMeans && methods.some((m) => m.strategy) && (await loadHostedPageDomain(credential.gateway))) otherMeans = 'page'
 
   return {
     status: session.status,
     title: link.title,
     price: { amount, currency: link.offers.base_price_currency },
-    directChoices,
-    widgetAvailable: gatewayStrategies?.has('widget') ?? false,
+    choices,
+    otherMeans,
+    nameRequired: gateway?.data.direct_requires_customer_name ?? false,
+    redirectPending: latest.data?.capture_strategy === 'redirect' && ['pending', 'processing'].includes(latest.data.payment_status),
     phone,
   }
 }

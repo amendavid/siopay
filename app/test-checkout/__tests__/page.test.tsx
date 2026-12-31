@@ -15,8 +15,10 @@ vi.mock('@/lib/checkout/test-checkout', async (importOriginal) => ({
     status: 'ouverte',
     title: 'Offre',
     price: { amount: 100, currency: 'XOF' },
-    directChoices: [],
-    widgetAvailable: true,
+    choices: [],
+    otherMeans: 'widget',
+    nameRequired: false,
+    redirectPending: false,
     phone: { number: '0161000000', country: 'BJ' },
   })),
 }))

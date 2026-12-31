@@ -204,9 +204,10 @@ describe.skipIf(SKIP)('pollDueAttempts — real DB, simulated gateway', () => {
     const a = await attempt({ lateMs: 20 * MIN })
     await db.from('transactions').update({ created_at: new Date(Date.now() - 25 * MIN).toISOString() }).eq('id', a.id)
 
+    const before = Date.now() // read before the run: a slow network must not count
     await run()
 
-    expect(new Date((await read(a.id)).next_poll_at).getTime()).toBeGreaterThanOrEqual(Date.now() - 1000)
+    expect(new Date((await read(a.id)).next_poll_at).getTime()).toBeGreaterThanOrEqual(before)
   })
 
   it('expires at the 7th check, failed GETs included — not before', async () => {

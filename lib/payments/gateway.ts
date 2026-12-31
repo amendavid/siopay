@@ -5,7 +5,8 @@ import type { FailureReason, Money } from './types'
 // passerelles"). Business code receives a PaymentGateway, never imports an
 // implementation directly. Two ways to start a payment (decision of 24 Dec),
 // declared as DATA per gateway and strategy (gateway_strategies, 0040):
-//   create_then_capture: initiatePayment, then the widget or captureDirect;
+//   create_then_capture: initiatePayment, then the widget, the gateway's hosted
+//     page, or captureDirect;
 //   single_call: one request does everything (`singleCall`).
 //
 // No verifyWebhookSignature / parseWebhookPayload here, unlike the first draft
@@ -22,16 +23,26 @@ export interface InitiateParams {
     email: string
     firstName?: string
     lastName?: string
+    /** As typed by the buyer, for a gateway that requires it. Never stored nor logged. */
+    fullName?: string
     phone?: { number: string; country: string }
   }
   /** Where the gateway sends the buyer back after payment (redirect strategy only). */
   callbackUrl?: string
+  /** What the buyer may pay with, as gateway identifiers: the method chosen, or every one offered on the hosted page. */
+  gatewayMethodCodes?: string[]
+  /** No method was chosen: the buyer picks one on the gateway's hosted page. */
+  onHostedPage?: boolean
+  /** Our webhook address, for a gateway that takes it with each payment. Null when this deployment does not know its own address. */
+  webhookUrl?: string | null
+  /** Our page the buyer comes back to; it believes nothing from its URL. */
+  returnUrl?: string | null
 }
 
 export interface PaymentInitResult {
   /** Gateway-side reference, stored as transactions.external_id. */
   externalId: string
-  /** Hosted payment URL or token, depending on the gateway. */
+  /** Hosted payment page. Read for the redirect strategy only: null there means that captureDirect gives the link. */
   paymentUrl: string | null
   // Bearer-like secret for this one payment: lives only in the request that
   // created it — never stored, logged, or sent to the browser.
@@ -47,6 +58,16 @@ export type NormalizedStatus =
   | { status: 'succeeded'; money: Money; reportedMethod?: string }
   | { status: 'failed'; money: Money; failureReason: FailureReason; reportedMethod?: string }
 
+/**
+ * Where the buyer goes to pay, as the gateway sent it: checked by
+ * acceptPaymentLinks before anything reaches the browser. `mobileUrl` opens an
+ * application on the phone; `url` then suits a computer (e.g. a QR code).
+ */
+export interface GatewayLinks {
+  url: string | null
+  mobileUrl?: string | null
+}
+
 export interface DirectCaptureParams {
   externalId: string
   /** From initiatePayment, in memory within the same request — never stored. */
@@ -54,6 +75,8 @@ export interface DirectCaptureParams {
   /** The method's identifier at the gateway (gateway_methods.gateway_method_code). */
   gatewayMethodCode: string
   phone?: { number: string; country: string }
+  /** For a gateway that requires them at capture. Never logged. */
+  customer?: { name: string; email: string }
 }
 
 /**
@@ -128,8 +151,10 @@ export interface PaymentGateway {
   /**
    * Direct capture: asks the buyer's phone to confirm the payment. Sends a
    * real prompt — called once per attempt, never retried, never on reopen.
+   * With the redirect strategy, the same single call gives the link(s) to open
+   * instead; nothing is returned otherwise.
    */
-  captureDirect(params: DirectCaptureParams): Promise<void>
+  captureDirect(params: DirectCaptureParams): Promise<GatewayLinks | void>
   /** Only for a gateway declared `single_call` for at least one strategy. */
   readonly singleCall?: SingleCallPayments
   /**

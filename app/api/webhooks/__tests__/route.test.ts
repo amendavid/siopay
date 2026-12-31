@@ -58,6 +58,25 @@ function expectNoPayloadInLogs() {
   for (const leaked of ['GUARD', 'guard@example.test', 'paid_customer', 'metadata', '"amount"']) expect(printed).not.toContain(leaked)
 }
 
+describe('form bodies (PayDunya, 31 Dec)', () => {
+  const form = (body: string, type = 'application/x-www-form-urlencoded; charset=UTF-8') =>
+    new Request('https://siopay.test/api/webhooks/paydunya', { method: 'POST', headers: { 'content-type': type, 'x-forwarded-for': `10.2.0.${++ipSeq % 250}` }, body })
+  const paydunya = { params: Promise.resolve({ gateway: 'paydunya' }) }
+
+  it('fields are handed over as they are, under "form"', async () => {
+    mockHandle.mockResolvedValue({ decision: 'verified_unchanged', externalId: 'tok', eventName: null })
+    const res = await POST(form('data%5Binvoice%5D%5Btoken%5D=tok&data[status]=completed'), paydunya)
+    expect(res.status).toBe(200)
+    expect(mockHandle).toHaveBeenCalledWith('paydunya', { form: { 'data[invoice][token]': 'tok', 'data[status]': 'completed' } })
+  })
+
+  it('larger than 64 KB → 200, never handed over', async () => {
+    const res = await POST(form(`a=${'x'.repeat(70_000)}`), paydunya)
+    expect(res.status).toBe(200)
+    expect(mockHandle).not.toHaveBeenCalled()
+  })
+})
+
 describe('POST /api/webhooks/[gateway]', () => {
   it('hands the raw body and the gateway code to the verification, nothing pre-read', async () => {
     mockHandle.mockResolvedValue({ decision: 'verified_unchanged', externalId: '42', eventName: 'transaction.approved' })

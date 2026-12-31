@@ -245,8 +245,10 @@ describe.skipIf(SKIP)('test checkout page — real DB', () => {
         phone: { number: '+22966000003', country: 'BJ' },
         // widget-only and disabled-direct methods go through the widget; the
         // other country's direct method is not offered to this buyer
-        directChoices: [{ paymentMethodId: m.direct, name: `Zeta direct ${ts}` }],
-        widgetAvailable: true,
+        choices: [{ paymentMethodId: m.direct, name: `Zeta direct ${ts}`, redirects: false }],
+        otherMeans: 'widget',
+        nameRequired: false,
+        redirectPending: false,
       })
     })
 
@@ -266,7 +268,7 @@ describe.skipIf(SKIP)('test checkout page — real DB', () => {
       try {
         const sessionId = await startTestCheckoutSession(linkWithPrice, { email: email('two'), phone: '+22966000005', country: 'BJ' })
         const view = await loadTestCheckout(sessionId)
-        expect(view?.directChoices.map((c) => c.paymentMethodId)).toEqual([m.disabled, m.direct])
+        expect(view?.choices.map((c) => c.paymentMethodId)).toEqual([m.disabled, m.direct])
       } finally {
         await db
           .from('gateway_method_policies')
@@ -279,8 +281,8 @@ describe.skipIf(SKIP)('test checkout page — real DB', () => {
     it('country chosen at step 1 → only that country’s direct methods (from our data); another country → its own', async () => {
       const bj = await startTestCheckoutSession(linkWithPrice, { email: email('country-bj'), phone: '+22966000007', country: 'BJ' })
       const tg = await startTestCheckoutSession(linkWithPrice, { email: email('country-tg'), phone: '+22890000007', country: 'TG' })
-      expect((await loadTestCheckout(bj))?.directChoices.map((c) => c.paymentMethodId)).toEqual([m.direct])
-      expect((await loadTestCheckout(tg))?.directChoices.map((c) => c.paymentMethodId)).toEqual([m.otherCountry])
+      expect((await loadTestCheckout(bj))?.choices.map((c) => c.paymentMethodId)).toEqual([m.direct])
+      expect((await loadTestCheckout(tg))?.choices.map((c) => c.paymentMethodId)).toEqual([m.otherCountry])
     })
 
     it('ONE read of the capture strategies whatever the number of methods (21 Dec, performance): same request count for 3 methods (BJ) and 1 (TG)', async () => {
@@ -306,8 +308,9 @@ describe.skipIf(SKIP)('test checkout page — real DB', () => {
       const tgTables = await count(tg)
 
       // session, link, buyer, gateway credential, then ONE strategies read
-      // and ONE read of what the gateway can do (is there a widget?).
-      expect(bjTables.sort()).toEqual(['checkout_sessions', 'customers', 'gateway_credentials', 'gateway_methods', 'gateway_strategies', 'payment_links'])
+      // and ONE read of what the gateway can do (is there a widget?); since
+      // 31 Dec, what it asks for (name) and the last attempt (redirection).
+      expect(bjTables.sort()).toEqual(['checkout_sessions', 'customers', 'gateway_credentials', 'gateway_methods', 'gateway_strategies', 'gateways', 'payment_links', 'transactions'])
       expect(tgTables.sort()).toEqual(bjTables)
       for (const table of ['gateway_method_strategies', 'gateway_method_policies', 'space_gateway_method_preferences']) {
         expect(bjTables).not.toContain(table)

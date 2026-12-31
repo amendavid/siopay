@@ -7,9 +7,10 @@ import { openFedaPayWidget } from '../fedapay-widget'
 import { PaymentStep } from '../PaymentStep'
 
 const SESSION = '3f2b6c1e-8a4d-4c2b-9f1e-2d3c4b5a6e7f'
-const MTN = { paymentMethodId: '6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', name: 'MTN Mobile Money Bénin' }
+const MTN = { paymentMethodId: '6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', name: 'MTN Mobile Money Bénin', redirects: false }
+const WAVE = { paymentMethodId: '7b1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', name: 'Wave Sénégal', redirects: true }
 const PHONE = { number: '+22966000001', country: 'BJ' }
-const props = { sessionId: SESSION, title: 'Formation test', price: { amount: 100, currency: 'XOF' }, directChoices: [MTN], widgetAvailable: true, phone: PHONE }
+const props = { sessionId: SESSION, title: 'Formation test', price: { amount: 100, currency: 'XOF' }, choices: [MTN], otherMeans: 'widget' as const, nameRequired: false, redirectPending: false, phone: PHONE }
 
 type Answer = { status: number; body: unknown }
 let answers: Record<string, Answer[]>
@@ -78,13 +79,13 @@ describe('PaymentStep — step 2 of the S4 test checkout', () => {
   })
 
   it('gateway without a widget → "Autre moyen de paiement" is hidden (decision of 24 Dec), the direct methods stay', () => {
-    render(<PaymentStep {...props} widgetAvailable={false} />)
+    render(<PaymentStep {...props} otherMeans={null} />)
     expect(screen.queryByRole('button', { name: /Autre moyen de paiement/ })).toBeNull()
     expect(screen.getByRole('button', { name: /MTN Mobile Money Bénin/ })).toBeTruthy()
   })
 
   it('no widget and no method for this country → said plainly', () => {
-    render(<PaymentStep {...props} directChoices={[]} widgetAvailable={false} />)
+    render(<PaymentStep {...props} choices={[]} otherMeans={null} />)
     expect(screen.getByText(/Aucun moyen de paiement disponible/)).toBeTruthy()
   })
 
@@ -172,8 +173,87 @@ describe('PaymentStep — step 2 of the S4 test checkout', () => {
     await screen.findByText(/cause : insufficient_balance/)
   })
 
+  describe('redirection (31 Dec)', () => {
+    const QR = 'https://app.paydunya.com/qr'
+    const APP = 'https://sugu.orange-sonatel.com/x'
+    const redirecting = { ...props, choices: [WAVE], otherMeans: 'page' as const, nameRequired: true }
+    const openTab = () => {
+      const tab = { opener: {}, document: { title: '' }, location: { replace: vi.fn() }, close: vi.fn() }
+      vi.stubGlobal('open', vi.fn(() => tab))
+      return tab
+    }
+    const device = (ua: string) => vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(ua)
+    const start = async () => {
+      fireEvent.change(screen.getByLabelText('Nom complet'), { target: { value: ' Awa Diop ' } })
+      fireEvent.click(screen.getByRole('button', { name: /Wave Sénégal/ }))
+      await screen.findByText('Vérification en cours.')
+    }
+
+    it('computer → the page opens in a tab; name and phone sent; this page keeps checking', async () => {
+      device('Windows')
+      const tab = openTab()
+      answers.attempts = [{ status: 200, body: { redirect: { url: QR, mobileUrl: APP } } }]
+      render(<PaymentStep {...redirecting} />)
+      await start()
+      expect(tab.location.replace).toHaveBeenCalledWith(QR)
+      expect(tab.opener).toBeNull()
+      expect(bodyOf(calls('attempts')[0] as [string, RequestInit])).toMatchObject({ paymentMethodId: WAVE.paymentMethodId, phone: PHONE, customerName: 'Awa Diop' })
+      expect(screen.queryByRole('button', { name: /Wave Sénégal/ })).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: 'Choisir un autre moyen' }))
+      expect(screen.getByRole('button', { name: /Wave Sénégal/ })).toBeTruthy()
+    })
+
+    it('phone → the application, the QR code stays available', async () => {
+      device('Mozilla/5.0 (Linux; Android 15)')
+      const tab = openTab()
+      answers.attempts = [{ status: 200, body: { redirect: { url: QR, mobileUrl: APP } } }]
+      render(<PaymentStep {...redirecting} />)
+      await start()
+      expect(tab.location.replace).toHaveBeenCalledWith(APP)
+      expect(screen.getByRole('link', { name: 'Ouvrir la page de paiement' }).getAttribute('href')).toBe(APP)
+      expect(screen.getByRole('link', { name: 'Payer avec le QR code' }).getAttribute('href')).toBe(QR)
+    })
+
+    it('refused → the empty tab is closed, the methods stay offered', async () => {
+      const tab = openTab()
+      answers.attempts = [{ status: 422, body: { error: 'capture_rejected' } }]
+      render(<PaymentStep {...redirecting} />)
+      fireEvent.change(screen.getByLabelText('Nom complet'), { target: { value: 'Awa Diop' } })
+      fireEvent.click(screen.getByRole('button', { name: /Wave Sénégal/ }))
+      await screen.findByText(/Choisissez un autre moyen/)
+      expect(tab.close).toHaveBeenCalled()
+      expect(screen.getByRole('button', { name: /Wave Sénégal/ })).toBeTruthy()
+    })
+
+    it('no name → asked for, nothing sent', () => {
+      render(<PaymentStep {...redirecting} />)
+      fireEvent.click(screen.getByRole('button', { name: /Wave Sénégal/ }))
+      expect(screen.getByText('Indiquez votre nom complet.')).toBeTruthy()
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('hosted page → the country is sent, no name needed', async () => {
+      openTab()
+      answers.attempts = [{ status: 200, body: { redirect: { url: QR, mobileUrl: null } } }]
+      render(<PaymentStep {...redirecting} />)
+      fireEvent.click(screen.getByRole('button', { name: /Autre moyen de paiement/ }))
+      await screen.findByText('Vérification en cours.')
+      expect(bodyOf(calls('attempts')[0] as [string, RequestInit])).toEqual({ attemptKey: expect.any(String), phone: PHONE })
+    })
+
+    it('page reloaded during a redirection → still checking, then paid', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true })
+      answers.reopen = [{ status: 200, body: { redirect: { url: QR, mobileUrl: null } } }, { status: 200, body: { alreadyPaid: true } }]
+      render(<PaymentStep {...redirecting} redirectPending />)
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+      expect(screen.getByRole('link', { name: 'Ouvrir la page de paiement' })).toBeTruthy()
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+      await screen.findByText(/Paiement reçu/)
+    })
+  })
+
   it('no direct method available → only the widget option is offered', () => {
-    render(<PaymentStep {...props} directChoices={[]} />)
+    render(<PaymentStep {...props} choices={[]} />)
     expect(screen.queryByRole('button', { name: /MTN/ })).toBeNull()
     expect(screen.getByRole('button', { name: /Autre moyen de paiement/ })).toBeTruthy()
   })

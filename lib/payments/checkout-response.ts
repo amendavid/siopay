@@ -23,6 +23,8 @@ export function paymentResponse(result: PaymentResult): Response {
   }
   // Direct capture: the buyer confirms on the phone; nothing else to send.
   if (result.kind === 'awaiting_confirmation') return Response.json({ awaitingConfirmation: true })
+  // Redirection (31 Dec): the checked links only. The browser opens the one that suits the device.
+  if (result.kind === 'redirect') return Response.json({ redirect: { url: result.links.url, mobileUrl: result.links.mobileUrl } })
   // Exactly these three fields reach the browser: the widget is opened with
   // the gateway transaction id alone (an amount would make FedaPay create its
   // own transaction), the vendor's public key, and the environment — always
