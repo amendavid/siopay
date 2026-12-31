@@ -8,13 +8,15 @@
  * and a found reference race each other (decisions of 29 and 30 Dec). No gateway is
  * ever called: it is simulated.
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { createClient } from '@supabase/supabase-js'
 
 // The real client, except for the operations `outage.when` picks: they fail
 // like a lost connection, without reaching the database.
-const outage = vi.hoisted(() => ({ when: null as null | ((table: string, op: string, values: Record<string, unknown>) => boolean) }))
+type Outage = null | ((table: string, op: string, values: Record<string, unknown>) => boolean)
+const outage = vi.hoisted(() => ({ when: null as Outage, perInstance: null as null | (() => { when: Outage } | undefined) }))
 vi.mock('@/lib/db/client', async (importActual) => {
   const actual = await importActual<typeof import('@/lib/db/client')>()
   const failed = { data: null, error: { code: '57P01', message: 'simulated outage' } }
@@ -28,7 +30,7 @@ vi.mock('@/lib/db/client', async (importActual) => {
         const builder = from(table)
         for (const op of ['select', 'update'] as const) {
           const run = builder[op].bind(builder)
-          builder[op] = (...args) => (outage.when?.(table, op, (args[0] ?? {}) as Record<string, unknown>) ? broken : run(...args))
+          builder[op] = (...args) => ((outage.perInstance?.() ?? outage).when?.(table, op, (args[0] ?? {}) as Record<string, unknown>) ? broken : run(...args))
         }
         return builder
       }
@@ -426,7 +428,7 @@ describe.skipIf(SKIP)('single-call payments — real DB', () => {
       const { events } = await quietly(async () => {
         const paid = { getTransactionStatus: async () => ({ status: 'succeeded' as const }) }
         await verifyAndFetchStatus(`pend-5-other-${ts}`, paid, 0)
-        expect((await stored(id)).payment_status).toBe('expired') // sibling of a paid attempt
+        expect((await pollOnce(id, 'processing')).expired).toBe(1) // sibling of a paid attempt
         await verifyAndFetchStatus(`pend-5-${ts}`, paid, 0) // late webhook
       })
       expect((await attemptsOf(session)).map((a) => a.payment_status)).toEqual(['succeeded', 'succeeded'])
@@ -483,7 +485,7 @@ describe.skipIf(SKIP)('single-call payments — real DB', () => {
       let writes = 0
       outage.when = (table, op, values) => table === 'transactions' && op === 'update' && values.payment_status === 'succeeded' && ++writes >= 2
       const first = await quietly(async () => {
-        await expect(click(session, gatewayWith({ status: 'succeeded', request }))).rejects.toMatchObject({ name: 'SuccessNotRecorded' })
+        expect(await click(session, gatewayWith({ status: 'succeeded', request }))).toEqual({ kind: 'verification_in_progress' })
       }).finally(() => (outage.when = null))
       expect((await attemptsOf(session)).map((t) => t.payment_status)).toEqual(['succeeded', 'pending'])
       expect(await statusOf(session)).toBe('ouverte')
@@ -553,6 +555,159 @@ describe.skipIf(SKIP)('single-call payments — real DB', () => {
       expect(await statusOf(session)).toBe('reussie')
       expect(events.filter((e) => e.event === 'double_payment_on_session')).toEqual([expect.objectContaining({ transactionIds: [lost.id, second.id] })])
       expect(events.map((e) => e.event)).not.toContain('payment_on_closed_attempt')
+    })
+
+    // --- Two server instances (decisions of 31 Dec) ---
+    describe('two instances without any shared memory', () => {
+      type Provider = Parameters<typeof verifyAndFetchStatus>[1]
+      const context = new AsyncLocalStorage<{ when: Outage }>()
+      /** The payment core loaded afresh: its own module memory, and its own outage. */
+      async function instance() {
+        vi.resetModules()
+        const [verify, polling, checkout] = await Promise.all([import('../verify-transaction'), import('../polling'), import('../checkout-payment')])
+        const own = { when: null as Outage }
+        const on = <T>(run: () => Promise<T>) => context.run(own, run)
+        return {
+          own,
+          modules: verify,
+          verify: (ref: string, provider: Provider) => on(() => verify.verifyAndFetchStatus(ref, provider, 0)),
+          click: (session: string, gateway: PaymentGateway) =>
+            on(() => checkout.startNewAttempt(session, randomUUID(), { loadGateway: async () => gateway, refusalSearchDelayMs: 0 }, { paymentMethodId: mtn, phone: { number: '0100000000', country: 'BJ' } })),
+          /** One polling check of this attempt, as due now. */
+          poll: async (id: string, gateway: PaymentGateway) => {
+            const { data } = await db.from('transactions').select('id, external_id, initiation_mode, poll_count, next_poll_at, created_at').eq('id', id).single()
+            return on(() => polling.pollAttempt({ ...data, credential: { id: credentialId, gateway: 'feexpay' } }, { loadGateway: async () => gateway }))
+          },
+        }
+      }
+      let one: Awaited<ReturnType<typeof instance>>
+      let two: Awaited<ReturnType<typeof instance>>
+      beforeAll(async () => {
+        outage.perInstance = () => context.getStore()
+        one = await instance()
+        two = await instance()
+        expect(one.modules.verifyAndFetchStatus).not.toBe(two.modules.verifyAndFetchStatus)
+      })
+      afterAll(() => void (outage.perInstance = null))
+
+      const PAID: Provider = { getTransactionStatus: async () => ({ status: 'succeeded' }) }
+      /** The success cannot be written, nor anything after it: this instance lost the database once it had its answer. */
+      const lostAfterAnswer: Outage = (table, op, values) => table === 'transactions' && op === 'update' && ('payment_status' in values || 'next_poll_at' in values)
+      const referenced = async (session: string, name: string) => {
+        const { id } = await attempt({ session_id: session })
+        const externalId = `two-${name}-${ts}`
+        await recordGatewayReference(id, externalId)
+        return { id, externalId }
+      }
+      const gate = () => {
+        let open!: () => void
+        const opened = new Promise<void>((r) => (open = r))
+        return { opened, open }
+      }
+      /** Its first GET read "pending", but the answer only arrives when released; later GETs say paid. */
+      const slowPending = (request = vi.fn()) => {
+        const [asked, release] = [gate(), gate()]
+        let gets = 0
+        const gateway = gatewayWith({ request })
+        gateway.getTransactionStatus = async () => {
+          if (++gets > 1) return { status: 'succeeded', money }
+          asked.open()
+          await release.opened
+          return { status: 'processing', money }
+        }
+        return { gateway, asked: asked.opened, release: release.open, request }
+      }
+
+      it('B paid but not written on one, session synced by the other → B never expired, then recorded with the double payment', async () => {
+        const session = await openSession()
+        const a = await referenced(session, 'a')
+        const b = await referenced(session, 'b')
+        one.own.when = lostAfterAnswer
+        await quietly(async () => expect(await one.verify(b.externalId, PAID)).toEqual({ decision: 'error', errorName: 'SuccessNotRecorded' }))
+
+        await quietly(async () => expect(await two.verify(a.externalId, PAID)).toMatchObject({ decision: 'status_written' }))
+        expect(await statusOf(session)).toBe('reussie')
+        expect((await stored(b.id)).payment_status).toBe('pending')
+
+        // Polling asks before expiring. The write fails again: still not expired.
+        // The reservation itself passes; only the result cannot be written.
+        let claimed = false
+        two.own.when = (table, op, values) => {
+          if (table === 'transactions' && op === 'update' && 'next_poll_at' in values && !claimed) return !(claimed = true)
+          return lostAfterAnswer!(table, op, values)
+        }
+        await quietly(async () => expect(await two.poll(b.id, gatewayWith({ status: 'succeeded' }))).toBe('error'))
+        expect((await stored(b.id)).payment_status).toBe('pending')
+
+        one.own.when = two.own.when = null
+        const { events } = await quietly(async () => expect(await one.poll(b.id, gatewayWith({ status: 'succeeded' }))).toBe('resolved'))
+        expect((await attemptsOf(session)).map((t) => t.payment_status)).toEqual(['succeeded', 'succeeded'])
+        expect(events).toEqual(['double_payment_on_session'])
+      })
+
+      it('recovery from failed cannot be written, then new clicks on both → no new request; then already paid', async () => {
+        const session = await openSession()
+        const { id } = await attempt({ session_id: session })
+        await fail(id)
+        const request = vi.fn()
+        const paid = gatewayWith({ request, find: async () => ({ result: 'found', externalId: `two-recover-${ts}`, status: 'succeeded' }) })
+        const unreachable = gatewayWith({ request, find: async () => Promise.reject(new TypeError('fetch failed')) })
+        one.own.when = two.own.when = lostAfterAnswer
+        await quietly(async () => {
+          expect(await one.click(session, paid)).toEqual({ kind: 'verification_in_progress' })
+          expect(await two.click(session, paid)).toEqual({ kind: 'verification_in_progress' })
+          one.own.when = two.own.when = null
+          expect(await two.click(session, unreachable)).toEqual({ kind: 'verification_in_progress' })
+          expect(await stored(id)).toMatchObject({ payment_status: 'failed', external_id: null })
+          expect(await two.click(session, paid)).toEqual({ kind: 'already_paid' })
+        })
+        expect(request).not.toHaveBeenCalled()
+        expect(await attemptsOf(session)).toEqual([{ id, payment_status: 'succeeded', external_id: `two-recover-${ts}` }])
+        expect(await statusOf(session)).toBe('reussie')
+      })
+
+      it.each([
+        ['could not be written', lostAfterAnswer],
+        ['was written', null],
+      ])('LAST polling check: an older "pending" arrives after a "paid" that %s → never expired', async (label, when) => {
+        const session = await openSession()
+        const tx = await referenced(session, `poll-${when ? 'lost' : 'kept'}`)
+        await db.from('transactions').update({ poll_count: 6 }).eq('id', tx.id)
+        const slow = slowPending()
+        await quietly(async () => {
+          const polling = one.poll(tx.id, slow.gateway)
+          await slow.asked
+          two.own.when = when
+          expect((await two.verify(tx.externalId, PAID)).decision).toBe(when ? 'error' : 'status_written')
+          two.own.when = null
+          slow.release()
+          expect(await polling, label).toBe(when ? 'rescheduled' : 'resolved')
+          expect((await stored(tx.id)).payment_status).toBe(when ? 'pending' : 'succeeded')
+          if (when) expect(await one.poll(tx.id, slow.gateway)).toBe('resolved')
+        })
+        expect((await stored(tx.id)).payment_status).toBe('succeeded')
+        expect(await statusOf(session)).toBe('reussie')
+      })
+
+      it.each([
+        ['could not be written', lostAfterAnswer],
+        ['was written', null],
+      ])('NEW CLICK: an older "pending" arrives after a "paid" that %s → already paid, no new request', async (_label, when) => {
+        const session = await openSession()
+        const tx = await referenced(session, `click-${when ? 'lost' : 'kept'}`)
+        const slow = slowPending()
+        await quietly(async () => {
+          const clicking = one.click(session, slow.gateway)
+          await slow.asked
+          two.own.when = when
+          await two.verify(tx.externalId, PAID)
+          two.own.when = null
+          slow.release()
+          expect(await clicking).toEqual({ kind: 'already_paid' })
+        })
+        expect(slow.request).not.toHaveBeenCalled()
+        expect(await attemptsOf(session)).toEqual([{ id: tx.id, payment_status: 'succeeded', external_id: tx.externalId }])
+      })
     })
   })
 })

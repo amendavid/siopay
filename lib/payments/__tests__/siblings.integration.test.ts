@@ -2,10 +2,10 @@
  * Integration test — runs against a Supabase PREVIEW BRANCH only (.env.test.local;
  * test/integration-setup.ts refuses production). Run: npm run test:integration
  *
- * Sibling attempts of a paid session (decisions of 21-22 Dec): as soon as one
- * attempt succeeds, the other active attempts of the session are expired —
- * with no outbound call; polling expires (without a GET) any active attempt of
- * a session already reussie; a late webhook still resolves an expired sibling
+ * Sibling attempts of a paid session (decision of 31 Dec, replaces 21-22 Dec):
+ * once one attempt succeeds, the check of the others is made due at once, and
+ * polling expires each one just AFTER a GET that still says pending; one found
+ * paid is recorded and the double payment reported; a late webhook still resolves an expired sibling
  * (succeeded = double payment, recorded and reported). Simulated gateway.
  */
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
@@ -163,8 +163,16 @@ describe.skipIf(SKIP)('sibling attempts of a paid session — real DB, simulated
   const pollDeps = (status: NormalizedStatus | null, g?: Promise<void>) => ({ loadGateway: async () => fakeGateway(status, g) })
   const credential = () => ({ id: credentialId, gateway: gatewayCode })
 
+  /** The next polling run, for this sibling, as the database now holds it. */
+  const pollSibling = async (id: string, status: NormalizedStatus | null, g?: Promise<void>) => {
+    const { data } = await db.from('transactions').select('id, external_id, initiation_mode, poll_count, next_poll_at, created_at').eq('id', id).single()
+    return pollAttempt({ ...data, credential: credential() }, pollDeps(status, g))
+  }
+  const PENDING: NormalizedStatus = { status: 'processing', money: MONEY }
+  const PAID: NormalizedStatus = { status: 'succeeded', money: MONEY }
+
   // ---------------------------------------------------------------------------
-  it('one attempt succeeds → session reussie, the other ACTIVE attempts expired with zero outbound call; a failed one stays failed', async () => {
+  it('one attempt succeeds → session reussie, the other ACTIVE attempts are due at once, then expired after a GET; a failed one stays failed', async () => {
     const s = await openSession()
     const winner = await attempt(s, TransactionStatus.processing)
     const pending = await attempt(s, TransactionStatus.pending)
@@ -176,15 +184,19 @@ describe.skipIf(SKIP)('sibling attempts of a paid session — real DB, simulated
     expect(result).toMatchObject({ decision: 'status_written', newStatus: 'succeeded' })
     expect(calls).toEqual([winner.externalId])
     expect(await sessionStatus(s)).toBe('reussie')
-    expect((await statusOf(pending.id)).payment_status).toBe('expired')
-    expect((await statusOf(processing.id)).payment_status).toBe('expired')
+    expect((await statusOf(pending.id)).payment_status).toBe('pending')
+    expect((await statusOf(processing.id)).payment_status).toBe('processing')
+    calls = []
+    for (const sibling of [pending, processing]) {
+      expect(await pollSibling(sibling.id, PENDING)).toBe('expired')
+      expect((await statusOf(sibling.id)).payment_status).toBe('expired')
+    }
+    expect(calls).toEqual([pending.externalId, processing.externalId])
     expect(await statusOf(failed.id)).toEqual({ payment_status: 'failed', failure_reason: 'unknown' })
-    const [line] = logged('sibling_attempts_expired')
-    expect(line).toMatchObject({ sessionId: s, succeededTransactionId: winner.id })
-    expect([...line.transactionIds].sort()).toEqual([pending.id, processing.id].sort())
+    expect(logged('sibling_expired_by_polling').map((l) => l.transactionId)).toEqual([pending.id, processing.id])
   })
 
-  it('session ALREADY reussie + a second success → remaining siblings expired, double payment reported', async () => {
+  it('session ALREADY reussie + a second success → remaining sibling due, then expired after its GET, double payment reported', async () => {
     // State left by data from before the decision (e.g. 115051477): the session
     // was paid while other attempts stayed active (no attempt can be ADDED to a
     // reussie session — trigger 0018 — so they all exist beforehand).
@@ -199,22 +211,37 @@ describe.skipIf(SKIP)('sibling attempts of a paid session — real DB, simulated
     await verifyAndFetchStatus(second.externalId, provider(SUCCEEDED), 0)
 
     expect((await statusOf(second.id)).payment_status).toBe('succeeded')
-    expect((await statusOf(leftover.id)).payment_status).toBe('expired')
+    expect(await pollSibling(leftover.id, PENDING)).toBe('expired')
     expect(sentryMessages('Several successful attempts')).toHaveLength(1)
     expect(logged('double_payment_on_session')).toHaveLength(1)
   })
 
-  it('polling: an active attempt of a session already reussie is expired WITHOUT any GET', async () => {
+  it('polling: an active attempt of a session already reussie is expired after ONE GET, never without a clear answer', async () => {
     const s = await openSession()
     const stray = await attempt(s, TransactionStatus.processing)
     await db.from('checkout_sessions').update({ status: 'reussie' }).eq('id', s)
 
-    const outcome = await pollAttempt({ ...stray, credential: credential() }, pollDeps({ status: 'processing', money: MONEY }))
-
-    expect(outcome).toBe('expired')
-    expect(calls).toEqual([])
+    // No trustworthy answer: kept.
+    expect(await pollSibling(stray.id, null)).toBe('rescheduled')
+    expect((await statusOf(stray.id)).payment_status).toBe('processing')
+    calls = []
+    expect(await pollSibling(stray.id, PENDING)).toBe('expired')
+    expect(calls).toEqual([stray.externalId])
     expect((await statusOf(stray.id)).payment_status).toBe('expired')
     expect(logged('sibling_expired_by_polling')).toEqual([{ event: 'sibling_expired_by_polling', sessionId: s, transactionId: stray.id, externalId: stray.externalId }])
+  })
+
+  it('polling: the sibling was paid too → recorded, double payment reported, never expired', async () => {
+    const s = await openSession()
+    const winner = await attempt(s, TransactionStatus.processing)
+    const sibling = await attempt(s, TransactionStatus.processing)
+    await verifyAndFetchStatus(winner.externalId, provider(SUCCEEDED), 0)
+    vi.mocked(Sentry.captureMessage).mockClear()
+
+    expect(await pollSibling(sibling.id, PAID)).toBe('resolved')
+    expect((await statusOf(sibling.id)).payment_status).toBe('succeeded')
+    expect(sentryMessages('Several successful attempts')).toHaveLength(1)
+    expect(sentryMessages('already closed attempt')).toHaveLength(0)
   })
 
   it('late webhook SUCCEEDED on an expired sibling → succeeded, recorded and reported (closed attempt + double payment)', async () => {
@@ -222,7 +249,7 @@ describe.skipIf(SKIP)('sibling attempts of a paid session — real DB, simulated
     const winner = await attempt(s, TransactionStatus.processing)
     const sibling = await attempt(s, TransactionStatus.pending)
     await verifyAndFetchStatus(winner.externalId, provider(SUCCEEDED), 0)
-    expect((await statusOf(sibling.id)).payment_status).toBe('expired')
+    expect(await pollSibling(sibling.id, PENDING)).toBe('expired')
     vi.mocked(Sentry.captureMessage).mockClear()
 
     const result = await verifyAndFetchStatus(sibling.externalId, provider(SUCCEEDED), 0)
@@ -239,6 +266,7 @@ describe.skipIf(SKIP)('sibling attempts of a paid session — real DB, simulated
     const winner = await attempt(s, TransactionStatus.processing)
     const sibling = await attempt(s, TransactionStatus.processing)
     await verifyAndFetchStatus(winner.externalId, provider(SUCCEEDED), 0)
+    expect(await pollSibling(sibling.id, PENDING)).toBe('expired')
 
     await verifyAndFetchStatus(sibling.externalId, provider(FAILED), 0)
 
@@ -246,7 +274,7 @@ describe.skipIf(SKIP)('sibling attempts of a paid session — real DB, simulated
   })
 
   // --- races ---------------------------------------------------------------------
-  it('race 1: polling GET in flight on a sibling while another attempt succeeds → the sibling stays expired, polling says resolved', async () => {
+  it('race 1: polling GET in flight on a sibling while another attempt succeeds → the check asked for meanwhile is kept, the next one expires it', async () => {
     const s = await openSession()
     const winner = await attempt(s, TransactionStatus.processing)
     const sibling = await attempt(s, TransactionStatus.processing)
@@ -257,11 +285,13 @@ describe.skipIf(SKIP)('sibling attempts of a paid session — real DB, simulated
     await verifyAndFetchStatus(winner.externalId, provider(SUCCEEDED), 0)
     g.open()
 
-    expect(await polling).toBe('resolved')
-    expect((await statusOf(sibling.id)).payment_status).toBe('expired')
+    expect(await polling).toBe('rescheduled')
+    const { data } = await db.from('transactions').select('next_poll_at').eq('id', sibling.id).single()
+    expect(new Date(data.next_poll_at).getTime()).toBeLessThanOrEqual(Date.now() + 5_000) // still due, not pushed back
+    expect(await pollSibling(sibling.id, PENDING)).toBe('expired')
   })
 
-  it('race 1 bis: that in-flight GET reports SUCCEEDED → recorded as succeeded (late) and the double payment reported', async () => {
+  it('race 1 bis: that in-flight GET reports SUCCEEDED → recorded as succeeded and the double payment reported', async () => {
     const s = await openSession()
     const winner = await attempt(s, TransactionStatus.processing)
     const sibling = await attempt(s, TransactionStatus.processing)
@@ -278,7 +308,7 @@ describe.skipIf(SKIP)('sibling attempts of a paid session — real DB, simulated
     expect(sentryMessages('Several successful attempts')).toHaveLength(1)
   })
 
-  it('race 2: webhook on a sibling and its expiry at the same time → the authenticated status wins, nothing lost', async () => {
+  it('race 2: webhook GET in flight on a sibling while polling expires it → the authenticated status wins, nothing lost', async () => {
     const s = await openSession()
     const winner = await attempt(s, TransactionStatus.processing)
     const sibling = await attempt(s, TransactionStatus.processing)
@@ -286,7 +316,8 @@ describe.skipIf(SKIP)('sibling attempts of a paid session — real DB, simulated
 
     const webhook = verifyAndFetchStatus(sibling.externalId, provider(FAILED, g.promise), 0)
     await new Promise((r) => setTimeout(r, 200))
-    await verifyAndFetchStatus(winner.externalId, provider(SUCCEEDED), 0) // expires the sibling meanwhile
+    await verifyAndFetchStatus(winner.externalId, provider(SUCCEEDED), 0)
+    expect(await pollSibling(sibling.id, PENDING)).toBe('expired') // meanwhile
     g.open()
 
     expect(await webhook).toMatchObject({ decision: 'status_written', newStatus: 'failed' })
@@ -306,7 +337,7 @@ describe.skipIf(SKIP)('sibling attempts of a paid session — real DB, simulated
     expect(sentryMessages('Several successful attempts')).toHaveLength(1)
   })
 
-  it("race 4: the polling's 7th check expires a sibling at the moment another attempt expires it → expired once, no error", async () => {
+  it("race 4: the 7th check of a sibling is in flight when another attempt succeeds → asked again, then expired once, no error", async () => {
     const s = await openSession()
     const winner = await attempt(s, TransactionStatus.processing)
     const sibling = await attempt(s, TransactionStatus.processing)
@@ -318,7 +349,8 @@ describe.skipIf(SKIP)('sibling attempts of a paid session — real DB, simulated
     await verifyAndFetchStatus(winner.externalId, provider(SUCCEEDED), 0)
     g.open()
 
-    expect(['resolved', 'expired']).toContain(await polling)
+    expect(await polling).toBe('rescheduled')
+    expect(await pollSibling(sibling.id, PENDING)).toBe('expired')
     expect((await statusOf(sibling.id)).payment_status).toBe('expired')
     expect(Sentry.captureException).not.toHaveBeenCalled()
   })

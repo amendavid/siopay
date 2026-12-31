@@ -1,7 +1,6 @@
 import { createServerClient } from '@/lib/db/client'
 import { transitionTransaction, type TransactionEvent } from './transaction-state-machine'
 import type { CaptureStrategy } from './capture-strategy'
-import { unrecordedSuccesses } from './unrecorded-success'
 import { TransactionStatus, type FailureReason } from './types'
 
 export interface TransactionRow {
@@ -18,13 +17,20 @@ export interface TransactionRow {
   capture_strategy?: string | null
   /** Normalised cause of a failed attempt (FailureReason), null otherwise. */
   failure_reason?: string | null
+  /**
+   * Set by the database on EVERY write of the row: its version. Every check
+   * writes the row before its GET (claimAttempt), so a decision taken on that
+   * GET applies only if nobody checked or wrote the attempt since (31 Dec).
+   */
+  updated_at?: string
+  created_at?: string
 }
 
 /** An attempt the gateway can be asked about: its reference is known. */
 export type ReferencedTransaction = TransactionRow & { external_id: string }
 
 export const ATTEMPT_COLUMNS =
-  'id, session_id, space_id, external_id, gateway_credential_id, payment_status, amount, currency, capture_strategy, failure_reason' as const
+  'id, session_id, space_id, external_id, gateway_credential_id, payment_status, amount, currency, capture_strategy, failure_reason, updated_at, created_at' as const
 
 export async function findTransactionById(id: string): Promise<TransactionRow> {
   const db = createServerClient()
@@ -180,61 +186,105 @@ export async function listSucceededAttempts(sessionId: string): Promise<{ id: st
 const ACTIVE_STATUSES = ['pending', 'processing'] as const satisfies readonly TransactionStatus[]
 
 /**
- * Decision of 21 Dec: once an attempt succeeded (session reussie), the OTHER
- * active attempts of the session (pending / processing) are expired at once —
- * no outbound call. One compare-and-swap UPDATE on the active statuses
- * (.select + data.length, never count): an attempt that a concurrent writer
- * already resolved is left alone. Polling never re-checks an expired attempt;
- * only a late webhook can still resolve it (S3).
- *
- * An attempt without a gateway reference is NOT expired here (decision of 24
- * Dec): it must be searched at the gateway first — see checkUnreferencedSiblingsNow.
- * Nor is one whose success is proven but not written yet (decision of 30 Dec).
+ * To call BEFORE a GET: writes the attempt, which changes its version for every
+ * other instance, and returns it as it is now. Null when it is no longer in one
+ * of these statuses. The polling schedule is not touched.
  */
-export async function expireSiblingAttempts(
-  sessionId: string,
-  succeededTransactionId: string,
-): Promise<{ id: string; external_id: string }[]> {
-  // Both transitions are legal, checked by the state machine anyway.
-  for (const status of ACTIVE_STATUSES) {
-    const next = transitionTransaction(status, 'expire')
-    if (next instanceof Error) throw next
-  }
+export async function claimAttempt(id: string): Promise<ReferencedTransaction | null> {
   const db = createServerClient()
-  let query = db
+  const { data, error } = await db
     .from('transactions')
-    .update({ payment_status: 'expired' })
-    .eq('session_id', sessionId)
-    .neq('id', succeededTransactionId)
-    .in('payment_status', [...ACTIVE_STATUSES])
-    .not('external_id', 'is', null)
-  for (const id of unrecordedSuccesses()) query = query.neq('id', id)
-  const { data, error } = await query.select('id, external_id')
+    .update({ updated_at: new Date().toISOString() }) // the trigger sets its own time
+    .eq('id', id)
+    .in('payment_status', [...ACTIVE_STATUSES, TransactionStatus.expired])
+    .select(ATTEMPT_COLUMNS)
   if (error) throw error
-  return (data ?? []) as { id: string; external_id: string }[]
+  return data.length > 0 ? (data[0] as ReferencedTransaction) : null
+}
+
+/** Same as claimAttempt, for every active attempt of a session, oldest first. */
+export async function claimActiveAttempts(sessionId: string): Promise<TransactionRow[]> {
+  const db = createServerClient()
+  const { data, error } = await db
+    .from('transactions')
+    .update({ updated_at: new Date().toISOString() })
+    .eq('session_id', sessionId)
+    .in('payment_status', [...ACTIVE_STATUSES])
+    .select(ATTEMPT_COLUMNS)
+  if (error) throw error
+  return (data as TransactionRow[]).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)))
+}
+
+/** Another request checked or wrote one of these attempts since the version given. */
+export async function movedSince(attempts: TransactionRow[]): Promise<boolean> {
+  if (attempts.length === 0) return false
+  const db = createServerClient()
+  const { data, error } = await db.from('transactions').select('id, updated_at').in('id', attempts.map((a) => a.id))
+  if (error) throw error
+  const now = new Map(data.map((row) => [row.id, row.updated_at]))
+  return attempts.some((a) => now.get(a.id) !== a.updated_at)
+}
+
+const RECENT_FAILURE_MS = 30 * 60_000
+
+/**
+ * Single-call attempts that became failed WITHOUT a reference in the last 30
+ * minutes (decision of 31 Dec): their payment may exist all the same, so the
+ * gateway is asked again before any new request. The failure is the last write
+ * of such a row, hence updated_at.
+ */
+export async function recentFailuresWithoutReference(sessionId: string): Promise<TransactionRow[]> {
+  const db = createServerClient()
+  const { data, error } = await db
+    .from('transactions')
+    .select(ATTEMPT_COLUMNS)
+    .eq('session_id', sessionId)
+    .eq('payment_status', TransactionStatus.failed)
+    .eq('initiation_mode', 'single_call')
+    .is('external_id', null)
+    .gte('updated_at', new Date(Date.now() - RECENT_FAILURE_MS).toISOString())
+    .order('created_at')
+  if (error) throw error
+  return data as TransactionRow[]
+}
+
+/** Makes the next polling run check this attempt, if it is still active. */
+export async function checkAttemptNow(id: string): Promise<void> {
+  const db = createServerClient()
+  const { error } = await db
+    .from('transactions')
+    .update({ next_poll_at: new Date().toISOString() })
+    .eq('id', id)
+    .in('payment_status', [...ACTIVE_STATUSES])
+  if (error) throw error
 }
 
 /** Younger than this, an attempt may still be waiting for the gateway's answer. */
 const REQUEST_IN_FLIGHT_MS = 60_000
 
 /**
- * The siblings left aside by expireSiblingAttempts: their check is made due
- * now, so the next polling run searches them, then expires them (decision of
- * 24 Dec). No outbound call here. A very recent one keeps its own schedule
+ * Once an attempt succeeded (session reussie), the OTHER active attempts of the
+ * session are never expired here (decision of 31 Dec, replaces the immediate
+ * expiry of 21 Dec): their check is made due now, and the next polling run asks
+ * the gateway about each one just before expiring it. No outbound call here.
+ * An attempt still without a reference and very recent keeps its own schedule
  * (first check one minute after creation).
  */
-export async function checkUnreferencedSiblingsNow(sessionId: string, succeededTransactionId: string): Promise<void> {
+export async function checkSiblingsNow(sessionId: string, succeededTransactionId: string): Promise<void> {
   const now = Date.now()
   const db = createServerClient()
-  const { error } = await db
-    .from('transactions')
-    .update({ next_poll_at: new Date(now).toISOString() })
-    .eq('session_id', sessionId)
-    .neq('id', succeededTransactionId)
-    .in('payment_status', [...ACTIVE_STATUSES])
-    .is('external_id', null)
-    .lte('created_at', new Date(now - REQUEST_IN_FLIGHT_MS).toISOString())
-  if (error) throw error
+  const siblings = () =>
+    db
+      .from('transactions')
+      .update({ next_poll_at: new Date(now).toISOString() })
+      .eq('session_id', sessionId)
+      .neq('id', succeededTransactionId)
+      .in('payment_status', [...ACTIVE_STATUSES])
+  const results = await Promise.all([
+    siblings().not('external_id', 'is', null),
+    siblings().is('external_id', null).lte('created_at', new Date(now - REQUEST_IN_FLIGHT_MS).toISOString()),
+  ])
+  for (const { error } of results) if (error) throw error
 }
 
 /**
@@ -253,12 +303,15 @@ export async function checkUnreferencedSiblingsNow(sessionId: string, succeededT
  *
  * `onlyWithoutReference` (decision of 29 Dec) adds `external_id IS NULL` to the
  * same UPDATE: an attempt whose reference was found meanwhile is not touched.
+ *
+ * `version` (decision of 31 Dec) does the same with the version read before the
+ * GET: a decision never applies over a more recent check.
  */
 export async function writeTransactionStatus(
   transactionId: string,
   expectedCurrentStatus: TransactionStatus,
   event: TransactionEvent,
-  options: { failureReason?: FailureReason; onlyWithoutReference?: boolean } = {},
+  options: { failureReason?: FailureReason; onlyWithoutReference?: boolean; version?: string } = {},
 ): Promise<TransactionStatus | null> {
   // Its conditions are not checked here: recoverFailedAttempt only.
   if (expectedCurrentStatus === TransactionStatus.failed && (Object.values(RECOVERY_EVENTS) as TransactionEvent[]).includes(event)) throw new Error('writeTransactionStatus: use recoverFailedAttempt')
@@ -280,6 +333,7 @@ export async function writeTransactionStatus(
     .eq('id', transactionId)
     .eq('payment_status', expectedCurrentStatus)
   if (options.onlyWithoutReference) query = query.is('external_id', null)
+  if (options.version) query = query.eq('updated_at', options.version)
   const { data, error } = await query.select('id')
 
   if (error) throw error

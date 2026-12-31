@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button'
 import { FEE_DISCLAIMER } from '@/lib/checkout/fee-disclaimer'
 import { openFedaPayWidget } from './fedapay-widget'
 
-type Phase = 'choose' | 'awaiting' | 'paid'
+type Phase = 'choose' | 'awaiting' | 'verifying' | 'paid'
 
 interface PaymentStepProps {
   sessionId: string
@@ -103,6 +103,7 @@ export function PaymentStep({ sessionId, title, price, directChoices, widgetAvai
       const body = await readJson(res)
 
       if (res.ok && body.alreadyPaid) return setPhase('paid')
+      if (res.ok && body.verificationInProgress) return setPhase('verifying')
       if (res.ok && body.awaitingConfirmation) return setPhase('awaiting')
       if (res.ok && typeof body.gatewayTransactionId === 'string' && typeof body.publicKey === 'string') {
         setPhase('choose')
@@ -117,6 +118,7 @@ export function PaymentStep({ sessionId, title, price, directChoices, widgetAvai
         })
         return
       }
+      setPhase((current) => (current === 'verifying' ? 'choose' : current))
       setNotice(noticeFor(body))
       setGatewayError(gatewayErrorFrom(body))
     } catch {
@@ -148,6 +150,15 @@ export function PaymentStep({ sessionId, title, price, directChoices, widgetAvai
               <p className="text-sm text-ink-700">
                 Rien reçu, ou vous voulez changer de numéro ou de moyen de paiement ? Vous pouvez faire une nouvelle tentative
                 tout de suite.
+              </p>
+            </div>
+          )}
+          {phase === 'verifying' && (
+            <div role="status" className="rounded-md border border-ink-300 p-3 text-ink-900">
+              <p>Vérification en cours.</p>
+              <p className="text-sm text-ink-700">
+                Votre paiement précédent est peut-être passé : aucune nouvelle demande n&apos;a été envoyée. Patientez un
+                instant, puis appuyez de nouveau : nous vérifierons d&apos;abord ce paiement.
               </p>
             </div>
           )}

@@ -310,7 +310,8 @@ describe.skipIf(SKIP)('handleGatewayWebhook — real DB, simulated gateway', () 
       const { row: sibling } = await upsertTransaction({ session_id: w.session_id, space_id: spaceId, external_id: String(900_000_000 + Math.floor(Math.random() * 99_999_999)), gateway_credential_id: credentialId, amount: 100, currency: 'XOF' })
       reported = { status: 'succeeded', money: MONEY }
       await handleGatewayWebhook(gatewayCode, event('transaction.approved', winner.externalId), deferDeps())
-      expect((await db.from('transactions').select('payment_status').eq('id', sibling.id).single()).data.payment_status).toBe('expired')
+      // Expired by polling after its own GET (31 Dec): written here directly.
+      await writeTransactionStatus(sibling.id, TransactionStatus.pending, 'expire')
 
       reported = { status: 'processing', money: MONEY }
       await handleGatewayWebhook(gatewayCode, event('transaction.updated', String(sibling.external_id)), deferDeps())

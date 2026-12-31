@@ -18,6 +18,9 @@ export function createFakeDb(tables: Record<string, Row[]>) {
   /** An outage limited to the operations it picks, until it is removed. */
   let outage: ((table: string, op: string, values?: Row) => boolean) | null = null
   let seq = 0
+  /** updated_at as the database trigger sets it: new on every write. */
+  let last = 0
+  const version = () => new Date((last = Math.max(last + 1, Date.now()))).toISOString()
 
   function violation(row: Row): Result['error'] {
     const others = tables.transactions.filter((r) => r !== row && r.id !== row.id)
@@ -56,6 +59,7 @@ export function createFakeDb(tables: Record<string, Row[]>) {
             failure_reason: null,
             created_at: new Date(now + seq++).toISOString(),
             next_poll_at: new Date(now + 60_000).toISOString(),
+            updated_at: version(),
           }),
           ...op.values,
         }
@@ -73,7 +77,7 @@ export function createFakeDb(tables: Record<string, Row[]>) {
         if (op.kind === 'update') {
           for (const row of hit) {
             const before = { ...row }
-            Object.assign(row, op.values)
+            Object.assign(row, op.values, table === 'transactions' && { updated_at: version() })
             const error = table === 'transactions' ? violation(row) : null
             if (error) {
               Object.assign(row, before)
@@ -110,6 +114,7 @@ export function createFakeDb(tables: Record<string, Row[]>) {
       is: (path: string, v: null) => filter((r) => (at(r, path) ?? null) === v),
       not: (path: string, _op: 'is', v: null) => filter((r) => (at(r, path) ?? null) !== v),
       lte: (path: string, v: string) => filter((r) => comparable(at(r, path)) <= comparable(v)),
+      gte: (path: string, v: string) => filter((r) => comparable(at(r, path)) >= comparable(v)),
       order: (path: string, o?: { ascending?: boolean }) => (orders.push({ path, asc: o?.ascending ?? true }), builder),
       limit: (n: number) => ((limit = n), builder),
       single: () => ((one = 'single'), builder),

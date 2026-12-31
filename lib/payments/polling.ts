@@ -3,11 +3,11 @@ import { safeError } from '@/lib/observability/safe-error'
 import { createServerClient } from '@/lib/db/client'
 import type { PaymentGateway } from './gateway'
 import { loadGateway as loadRegisteredGateway } from './gateways'
-import { findTransactionById, writeTransactionStatus } from './idempotence'
+import { ATTEMPT_COLUMNS, writeTransactionStatus, type ReferencedTransaction, type TransactionRow } from './idempotence'
 import { attachMissingReference, reportExpiredWithoutReference } from './missing-reference'
 import { SessionStatus, TransactionStatus } from './types'
-import { isSuccessUnrecorded } from './unrecorded-success'
-import { verifyAndFetchStatus } from './verify-transaction'
+import { recordReportedMethod } from './reported-method'
+import { applyGatewayStatus, noteOutboundCheck, SUCCESS_NOT_RECORDED, SuccessNotRecordedError, type GatewayStatus } from './verify-transaction'
 
 /**
  * Autonomous polling. A webhook is only a signal and may never come, so every
@@ -118,129 +118,136 @@ export async function pollDueAttempts(
 }
 
 /**
- * One check of one attempt: reserve it (CAS on next_poll_at), GET through
- * verifyAndFetchStatus — unchanged, with every S3 guard and the CAS write of
- * the status — then schedule the next check or stop in `expired`.
+ * One check of one attempt: reserve it (CAS on next_poll_at), ask the gateway,
+ * write what it says, then schedule the next check or stop in `expired`.
+ *
+ * An attempt is expired here and nowhere else (decision of 31 Dec): at the last
+ * check, or as soon as its session is paid by another attempt — always just
+ * after a GET (or the search by our id when it has no reference), and only if
+ * nobody checked or wrote it since that GET started. Nothing is remembered from
+ * one pass to the next.
  */
 export async function pollAttempt(attempt: DueAttempt, deps: PollDeps = defaultDeps): Promise<PollOutcome> {
   const db = createServerClient()
 
   // Reservation: only the run that moves next_poll_at from the value it read
   // checks this attempt; an overlapping run (other instance, late trigger)
-  // gets 0 rows and skips. select('id') + length, never count (PostgREST).
+  // gets 0 rows and skips. select + length, never count (PostgREST). The row
+  // returned carries its version: this write comes before the GET.
+  const lease = new Date(Date.now() + POLL_LEASE_MS).toISOString()
   const { data: claimed, error: claimError } = await db
     .from('transactions')
-    .update({ next_poll_at: new Date(Date.now() + POLL_LEASE_MS).toISOString() })
+    .update({ next_poll_at: lease })
     .eq('id', attempt.id)
     .eq('next_poll_at', attempt.next_poll_at)
     .in('payment_status', ACTIVE)
-    .select('id')
+    .select(ATTEMPT_COLUMNS)
   if (claimError) throw claimError
   if (!claimed || claimed.length === 0) return 'skipped'
+  let row = claimed[0] as TransactionRow
+
+  const checks = attempt.poll_count + 1
+  const lastCheck = checks >= POLL_MAX_CHECKS
+  const sessionPaid = await isSessionPaid(db, row.session_id)
 
   // Missing reference (decisions of 24 Dec): searched at the gateway by our id
   // BEFORE anything else, even for an attempt about to expire because its
-  // session is paid. Found → the usual verification below.
-  let externalId = attempt.external_id
+  // session is paid.
+  let answer: GatewayStatus | null = null
   let settled = true // false: the gateway gave no trustworthy answer this time
-  if (externalId === null) {
+  if (row.external_id === null) {
     try {
-      const found = await attachMissingReference(await findTransactionById(attempt.id), await deps.loadGateway(attempt.credential))
-      if (found.outcome === 'attached') externalId = found.row.external_id
-    } catch {
+      const found = await attachMissingReference(row, await deps.loadGateway(attempt.credential))
+      if (found.outcome === 'attached') {
+        row = found.row
+        if (!ACTIVE.includes(row.payment_status as (typeof ACTIVE)[number])) return 'resolved'
+        if (found.status === 'succeeded') answer = { status: 'succeeded' }
+      }
+    } catch (err) {
+      // Paid, but not written: never expired, and this check does not count.
+      if (err instanceof SuccessNotRecordedError) return 'error'
       settled = false
       console.warn(JSON.stringify({ event: 'payment_reference_search_failed', transactionId: attempt.id }))
     }
   }
 
-  // Defence in depth (decision of 21-22 Dec): an active attempt of a session
-  // already reussie is expired WITHOUT any GET — in case the expiry done when
-  // the session was paid failed. Never re-checked afterwards: only a late
-  // webhook can still resolve it. A single-call attempt is verified first
-  // (below): its reference may have just been found, on a payment nobody saw.
-  const singleCall = attempt.external_id === null || attempt.initiation_mode === 'single_call'
-  // Never without a GET when a payment is already proven on it (30 Dec).
-  if (!singleCall && !isSuccessUnrecorded(attempt.id)) {
-    const paidSession = await expireIfSessionPaid(db, attempt.id, externalId)
-    if (paidSession) return paidSession
-  }
-
-  // Interval 0: the cadence is held by next_poll_at in the database, not by
-  // the in-memory anti-rafale (not shared between instances).
-  const provider = {
-    getTransactionStatus: async (externalId: string) => (await deps.loadGateway(attempt.credential)).getTransactionStatus(externalId),
-  }
-  try {
-    if (externalId !== null) {
-      const { decision } = await verifyAndFetchStatus(externalId, provider, 0)
-      if (decision === 'error') settled = false
+  const externalId = row.external_id
+  if (externalId !== null) {
+    const referenced: ReferencedTransaction = { ...row, external_id: externalId }
+    try {
+      if (!answer) {
+        // The cadence is held by next_poll_at in the database, not by the
+        // in-memory anti-rafale; this GET still counts in its window.
+        noteOutboundCheck(externalId)
+        answer = await (await deps.loadGateway(attempt.credential)).getTransactionStatus(externalId)
+      }
+      if (!answer) settled = false
+      // Still pending and about to be closed: nothing is written before the
+      // expiry, which must follow this GET directly.
+      else if (answer.status !== 'processing' || !(lastCheck || sessionPaid)) {
+        const { errorName } = await applyGatewayStatus(referenced, answer)
+        if (errorName === SUCCESS_NOT_RECORDED) return 'error'
+        if (errorName) settled = false
+      }
+    } catch {
+      settled = false
+      // Gateway unreachable (or credentials unusable): the check still counts
+      // toward N, so an attempt can never stay active forever. Ids only.
+      console.warn(JSON.stringify({ event: 'payment_poll_get_failed', transactionId: attempt.id, externalId }))
     }
-  } catch {
-    settled = false
-    // Gateway unreachable (or credentials unusable): the check still counts
-    // toward N, so an attempt can never stay active forever. Ids only.
-    console.warn(JSON.stringify({ event: 'payment_poll_get_failed', transactionId: attempt.id, externalId }))
-  }
-  // Paid, proven, but not written (decision of 30 Dec): never expired, not even
-  // at the last check, and this check does not count. The reservation above is
-  // left as is, so the attempt is due again when it ends.
-  if (isSuccessUnrecorded(attempt.id)) return 'error'
-  if (singleCall && settled) {
-    const paidSession = await expireIfSessionPaid(db, attempt.id, externalId)
-    if (paidSession) return paidSession
+    if (settled && answer && answer.status !== 'processing') return 'resolved'
   }
 
-  const { data: current, error: readError } = await db
-    .from('transactions')
-    .select('payment_status')
-    .eq('id', attempt.id)
-    .single()
-  if (readError) throw readError
-  const status = current.payment_status as TransactionStatus
-  if (!ACTIVE.includes(status as (typeof ACTIVE)[number])) return 'resolved'
-
-  const checks = attempt.poll_count + 1
-  if (checks >= POLL_MAX_CHECKS) {
-    await updateSchedule(db, attempt.id, { poll_count: checks })
-    // CAS like every status write: null means another writer moved it first.
-    const moved = await writeTransactionStatus(attempt.id, status, 'expire')
-    if (moved && externalId === null) reportExpiredWithoutReference(attempt.id)
-    return moved ? 'expired' : 'resolved'
+  // The session of another payment closes this attempt only on a clear answer;
+  // the last check closes it anyway (a failed GET counts, 8 Dec).
+  if (lastCheck || (sessionPaid && settled)) {
+    const moved = await writeTransactionStatus(attempt.id, row.payment_status, 'expire', { version: row.updated_at })
+    if (!moved) return afterMissedExpiry(db, attempt.id, lease)
+    if (lastCheck) await updateSchedule(db, attempt.id, lease, { poll_count: checks })
+    if (sessionPaid) console.warn(JSON.stringify({ event: 'sibling_expired_by_polling', sessionId: row.session_id, transactionId: attempt.id, externalId }))
+    if (externalId === null) reportExpiredWithoutReference(attempt.id)
+    if (answer?.reportedMethod) await keepReportedMethod(row, answer.reportedMethod)
+    return 'expired'
   }
 
   // Next check relative to creation; never in the past after an outage.
   const planned = new Date(attempt.created_at).getTime() + POLL_SCHEDULE_MINUTES[checks] * MINUTE
-  await updateSchedule(db, attempt.id, { poll_count: checks, next_poll_at: new Date(Math.max(planned, Date.now())).toISOString() })
+  await updateSchedule(db, attempt.id, lease, { poll_count: checks, next_poll_at: new Date(Math.max(planned, Date.now())).toISOString() })
+  return (await isActive(db, attempt.id)) ? 'rescheduled' : 'resolved'
+}
+
+/** Another request checked or wrote the attempt after our GET started: its answer may be newer than ours, so nothing is decided and the next run asks again. */
+async function afterMissedExpiry(db: Db, id: string, lease: string): Promise<PollOutcome> {
+  if (!(await isActive(db, id))) return 'resolved'
+  await updateSchedule(db, id, lease, { next_poll_at: new Date().toISOString() })
   return 'rescheduled'
 }
 
-/** 'expired' / 'resolved' when the session is already reussie; null otherwise (normal check). */
-async function expireIfSessionPaid(
-  db: ReturnType<typeof createServerClient>,
-  id: string,
-  externalId: string | null,
-): Promise<'expired' | 'resolved' | null> {
-  const { data, error } = await db
-    .from('transactions')
-    .select('payment_status, session_id, checkout_sessions!inner(status)')
-    .eq('id', id)
-    .single()
-  if (error) throw error
-  const status = data.payment_status as TransactionStatus
-  if (data.checkout_sessions.status !== SessionStatus.reussie || !ACTIVE.includes(status as (typeof ACTIVE)[number])) return null
+type Db = ReturnType<typeof createServerClient>
 
-  const moved = await writeTransactionStatus(id, status, 'expire')
-  if (!moved) return 'resolved' // a concurrent writer resolved it first
-  console.warn(JSON.stringify({ event: 'sibling_expired_by_polling', sessionId: data.session_id, transactionId: id, externalId }))
-  if (externalId === null) reportExpiredWithoutReference(id)
-  return 'expired'
+async function isActive(db: Db, id: string): Promise<boolean> {
+  const { data, error } = await db.from('transactions').select('payment_status').eq('id', id).single()
+  if (error) throw error
+  return ACTIVE.includes(data.payment_status as (typeof ACTIVE)[number])
 }
 
-async function updateSchedule(
-  db: ReturnType<typeof createServerClient>,
-  id: string,
-  values: { poll_count: number; next_poll_at?: string },
-): Promise<void> {
-  const { error } = await db.from('transactions').update(values).eq('id', id)
+async function isSessionPaid(db: Db, sessionId: string): Promise<boolean> {
+  const { data, error } = await db.from('checkout_sessions').select('status').eq('id', sessionId).single()
+  if (error) throw error
+  return data.status === SessionStatus.reussie
+}
+
+/** Informational: a failure to store it changes nothing. */
+async function keepReportedMethod(row: TransactionRow, reportedMethod: string): Promise<void> {
+  try {
+    await recordReportedMethod(row, reportedMethod)
+  } catch (err) {
+    Sentry.captureException(safeError(err), { extra: { transactionId: row.id, externalId: row.external_id } })
+  }
+}
+
+/** Only while this run still holds the reservation: a check asked for meanwhile ("now") is kept. */
+async function updateSchedule(db: Db, id: string, lease: string, values: { poll_count?: number; next_poll_at?: string }): Promise<void> {
+  const { error } = await db.from('transactions').update(values).eq('id', id).eq('next_poll_at', lease)
   if (error) throw error
 }

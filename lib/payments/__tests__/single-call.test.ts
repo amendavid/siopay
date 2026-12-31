@@ -6,7 +6,6 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { createFakeDb } from '@/test/fake-db'
-import { SuccessNotRecordedError } from '../unrecorded-success'
 
 vi.mock('@sentry/nextjs', () => ({ captureException: vi.fn(), captureMessage: vi.fn() }))
 import * as Sentry from '@sentry/nextjs'
@@ -192,8 +191,9 @@ describe('single call — the request', () => {
   })
 
   it('reference received but not written (database outage) → still "check your phone", found again by polling', async () => {
-    fake.failOnce('transactions', 'update')
+    fake.failWhile((table, op, values) => table === 'transactions' && op === 'update' && 'external_id' in (values ?? {}))
     expect((await pay()).body).toEqual({ awaitingConfirmation: true })
+    fake.failWhile(null)
     expect(rows()[0].external_id).toBeNull()
     await poll(rows()[0])
     expect(rows()[0].external_id).toBe(remote[0].reference)
@@ -414,7 +414,7 @@ describe('refusal and reference found at the same time (decision of 29 Dec)', ()
       return builder
     } }
     vi.mocked(Sentry.captureException).mockClear()
-    await expect(attachMissingReference({ ...tx, payment_status: 'pending' } as never, await deps.loadGateway({ id: 'cred', gateway: 'feexpay' }))).rejects.toMatchObject({ code: '57P01' })
+    await expect(attachMissingReference({ ...tx, payment_status: 'pending' } as never, await deps.loadGateway({ id: 'cred', gateway: 'feexpay' }))).rejects.toMatchObject({ name: 'SuccessNotRecorded' })
     expect(Sentry.captureException).toHaveBeenCalledWith(expect.anything(), { extra: { transactionId: tx.id, externalId: remote[0].reference, sessionId: 'sess', gatewayStatus: 'succeeded' } })
     expect(rows()[0]).toMatchObject({ payment_status: 'failed', external_id: null })
   })
@@ -447,7 +447,7 @@ describe('new attempt while TWO earlier ones are paid (decision of 29 Dec)', () 
     expect(events.filter((e) => e === 'double_payment_on_session')).toHaveLength(1)
     expect(journal()).toContainEqual(expect.objectContaining({ event: 'double_payment_on_session', transactionIds: rows().map((r) => r.id) }))
     // Never closed in between, not even for an instant.
-    for (const e of ['sibling_attempts_expired', 'payment_on_closed_attempt']) expect(events).not.toContain(e)
+    for (const e of ['sibling_expired_by_polling', 'payment_on_closed_attempt']) expect(events).not.toContain(e)
   })
 })
 
@@ -469,11 +469,11 @@ describe('a proven payment that cannot be written (decision of 30 Dec)', () => {
   it('two successes, the second write fails → error, session untouched, nothing expired; next pass → both recorded, double payment reported', async () => {
     await twoPaid()
     breakSecondSuccess()
-    await expect(pay()).rejects.toThrow(SuccessNotRecordedError)
+    expect(await pay()).toEqual({ status: 200, body: { verificationInProgress: true } })
     expect(posts).toHaveLength(2)
     expect(rows().map((r) => r.payment_status)).toEqual(['succeeded', 'pending'])
     expect(session().status).toBe('ouverte')
-    expect(events()).not.toContain('sibling_attempts_expired')
+    expect(events()).not.toContain('sibling_expired_by_polling')
     expect(alerts()).toContain('Payment proven by the gateway but not recorded: to be tried again')
 
     fake.failWhile(null)
@@ -491,6 +491,21 @@ describe('a proven payment that cannot be written (decision of 30 Dec)', () => {
     expect(await poll(rows()[0])).toBe('error')
     expect(rows()[0]).toMatchObject({ payment_status: 'pending', poll_count: 6 })
     expect(new Date(rows()[0].next_poll_at).getTime()).toBeLessThanOrEqual(Date.now() + 2 * 60_000)
+    fake.failWhile(null)
+    expect(await poll(rows()[0])).toBe('resolved')
+    expect(rows()[0].payment_status).toBe('succeeded')
+  })
+
+  it('LAST check, found paid by the search but its reference cannot be written → never expired', async () => {
+    onPost = (body) => {
+      create(body, { status: 'SUCCESSFUL' })
+      throw new TypeError('fetch failed')
+    }
+    await pay()
+    rows()[0].poll_count = 6
+    fake.failWhile((table, op, values) => table === 'transactions' && op === 'update' && 'external_id' in (values ?? {}))
+    expect(await poll(rows()[0])).toBe('error')
+    expect(rows()[0]).toMatchObject({ payment_status: 'pending', poll_count: 6 })
     fake.failWhile(null)
     expect(await poll(rows()[0])).toBe('resolved')
     expect(rows()[0].payment_status).toBe('succeeded')
@@ -516,11 +531,65 @@ describe('a proven payment that cannot be written (decision of 30 Dec)', () => {
     }
     await pay()
     fake.failWhile((table, op, values) => table === 'transactions' && op === 'update' && 'external_id' in (values ?? {}))
-    await expect(pay()).rejects.toThrow(SuccessNotRecordedError)
+    expect(await pay()).toEqual({ status: 200, body: { verificationInProgress: true } })
     expect(posts).toHaveLength(1)
     expect(rows()).toHaveLength(1)
     fake.failWhile(null)
     expect((await pay()).body).toEqual({ alreadyPaid: true })
+  })
+})
+
+describe('a single call failed without a reference is searched again before any new request (decision of 31 Dec)', () => {
+  /** Refused, nothing found: failed. Then `status` appears at the gateway under our id. */
+  const failedThen = async (status: string | null) => {
+    const accept = onPost
+    onPost = () => json(400, { code: 'BAD_REQUEST' })
+    await pay()
+    expect(rows()[0]).toMatchObject({ payment_status: 'failed', external_id: null })
+    onPost = accept
+    posts = []
+    if (status) create({ callback_info: rows()[0].id, amount: 100 }, { status })
+  }
+  const VERIFYING = { status: 200, body: { verificationInProgress: true } }
+
+  it('paid → recovered, already paid, nothing sent', async () => {
+    await failedThen('SUCCESSFUL')
+    expect((await pay()).body).toEqual({ alreadyPaid: true })
+    expect(rows().map((r) => r.payment_status)).toEqual(['succeeded'])
+    expect(session().status).toBe('reussie')
+    expect(posts).toHaveLength(0)
+  })
+
+  it('pending → active again; like any pending attempt it does not block the new one', async () => {
+    await failedThen('PENDING')
+    expect((await pay()).body).toEqual({ awaitingConfirmation: true })
+    expect(rows().map((r) => r.payment_status)).toEqual(['processing', 'pending'])
+    expect(posts).toHaveLength(1)
+  })
+
+  it('nothing there → the new request is sent', async () => {
+    await failedThen(null)
+    expect((await pay()).body).toEqual({ awaitingConfirmation: true })
+    expect(posts).toHaveLength(1)
+  })
+
+  it.each([
+    ['the search fails', () => (onGet = () => json(503, {}))],
+    ['the payment found does not match', () => (remote[0].amount = 102)],
+    ['its status is unknown', () => (remote[0].status = 'SOMETHING_NEW')],
+    ['the recovery cannot be written', () => fake.failWhile((table, op, values) => table === 'transactions' && op === 'update' && 'external_id' in (values ?? {}))],
+  ])('%s → "verification in progress", nothing sent', async (_label, breakIt) => {
+    await failedThen('SUCCESSFUL')
+    breakIt()
+    expect(await pay()).toEqual(VERIFYING)
+    expect(posts).toHaveLength(0)
+    expect(rows()).toHaveLength(1)
+  })
+
+  it('failed more than 30 minutes ago → not searched any more', async () => {
+    await failedThen('SUCCESSFUL')
+    Object.assign(rows()[0], { updated_at: new Date(Date.now() - 31 * 60_000).toISOString() })
+    expect((await pay()).body).toEqual({ awaitingConfirmation: true })
   })
 })
 
@@ -543,7 +612,7 @@ describe('a recorded payment is enough to refuse a new request (decision of 30 D
     await pay()
     onGet = () => {
       // Another request records it just after this GET read "pending".
-      queueMicrotask(() => Object.assign(rows()[0], { payment_status: 'succeeded' }))
+      queueMicrotask(() => Object.assign(rows()[0], { payment_status: 'succeeded', updated_at: new Date(Date.now() + 1_000).toISOString() }))
       return json(200, remote[0])
     }
     expect((await pay()).body).toEqual({ alreadyPaid: true })

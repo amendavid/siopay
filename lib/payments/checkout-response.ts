@@ -15,6 +15,8 @@ import type { TestDiagnostic } from './gateway'
 /** HTTP answer for a reopen / new-attempt result. */
 export function paymentResponse(result: PaymentResult): Response {
   if (result.kind === 'already_paid') return Response.json({ alreadyPaid: true })
+  // Nothing was sent (31 Dec). Not an error: an error would invite the buyer to pay again.
+  if (result.kind === 'verification_in_progress') return Response.json({ verificationInProgress: true })
   // The normalised cause of a failed attempt goes with it (decision of 22 Dec) — never the gateway's text.
   if (result.kind === 'new_attempt_required') {
     return Response.json({ error: 'new_attempt_required', ...(result.failureReason ? { failureReason: result.failureReason } : {}) }, { status: 409 })
