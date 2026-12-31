@@ -41,11 +41,14 @@ vi.mock('@/lib/db/client', async (importActual) => {
 
 import { loadGatewayStrategies, resolveCaptureStrategies } from '../capture-strategy'
 import { startNewAttempt } from '../checkout-payment'
+import { createFeexPayGateway } from '../gateways/feexpay'
+import { API_KEY, payment, SHOP } from '../gateways/feexpay/__tests__/fixtures'
 import type { NormalizedStatus, PaymentGateway, ReferenceSearch } from '../gateway'
 import { insertSingleCallAttempt, recordGatewayReference, recoverFailedAttempt, writeTransactionStatus } from '../idempotence'
 import { attachMissingReference } from '../missing-reference'
 import { pollDueAttempts } from '../polling'
 import { verifyAndFetchStatus } from '../verify-transaction'
+import { handleGatewayWebhook } from '../webhook'
 
 const SKIP = !process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY
 
@@ -557,6 +560,66 @@ describe.skipIf(SKIP)('single-call payments — real DB', () => {
       expect(events.map((e) => e.event)).not.toContain('payment_on_closed_attempt')
     })
 
+    // --- Unknown status, unusable answer (decisions of 31 Dec) ---
+    /** Failed without a reference, then found by a click while its status is unknown. */
+    const foundUnknown = async (name: string) => {
+      const session = await openSession()
+      const { id } = await attempt({ session_id: session })
+      await fail(id)
+      const externalId = `unknown-${name}-${ts}`
+      const request = vi.fn(async (tx: string) => ({ externalId: `new-${tx}` }))
+      const find = async (): Promise<ReferenceSearch> => ({ result: 'found', externalId, status: null })
+      const { result, events } = await quietly(() => click(session, gatewayWith({ request, find })))
+      // Like a pending payment: active again, and the new attempt is not blocked.
+      expect(result).toEqual({ kind: 'awaiting_confirmation' })
+      expect(await stored(id)).toEqual({ payment_status: 'processing', external_id: externalId, failure_reason: null })
+      expect(events).toContain('payment_recovered_on_failed_attempt')
+      expect(request).toHaveBeenCalledTimes(1)
+      return { session, id, externalId, request }
+    }
+
+    it('unknown status → processing; the NEXT CLICK finds it paid → already paid, nothing more is sent', async () => {
+      const { session, id, externalId, request } = await foundUnknown('click')
+      const gateway = gatewayWith({ request })
+      gateway.getTransactionStatus = async (ref) => ({ status: ref === externalId ? 'succeeded' : 'processing', money })
+      await quietly(async () => expect(await click(session, gateway)).toEqual({ kind: 'already_paid' }))
+      expect(request).toHaveBeenCalledTimes(1)
+      expect((await stored(id)).payment_status).toBe('succeeded')
+      expect(await statusOf(session)).toBe('reussie')
+    })
+
+    it('unknown status → processing; then a WEBHOOK → succeeded, on the authenticated GET', async () => {
+      const { session, id, externalId } = await foundUnknown('webhook')
+      const getTransactionStatus = vi.fn(async () => ({ status: 'succeeded', money }) as NormalizedStatus)
+      const { result } = await quietly(() => handleGatewayWebhook('feexpay', { reference: externalId }, { loadGateway: async () => ({ ...gatewayWith({}), getTransactionStatus }) }))
+      expect(result).toMatchObject({ decision: 'status_written', newStatus: 'succeeded' })
+      expect(getTransactionStatus).toHaveBeenCalledTimes(1)
+      expect((await stored(id)).payment_status).toBe('succeeded')
+      expect(await statusOf(session)).toBe('reussie')
+    })
+
+    it.each([
+      ['amount', { amount: 102 }],
+      ['currency', { currency: 'XAF' }],
+      ['shop', { shop: 'another-shop' }],
+    ])('sibling of a paid session, HTTP 200 but another %s → not expired before its last check', async (_field, over) => {
+      const session = await openSession()
+      const { id } = await attempt({ session_id: session })
+      await db.from('checkout_sessions').update({ status: 'reussie' }).eq('id', session)
+      const answer = vi.fn<typeof fetch>(async () => new Response(JSON.stringify(payment({ callback_info: id, status: 'PENDING', ...over })), { status: 200 }))
+      const gateway = createFeexPayGateway({ credentialId, credentials: { api_key: API_KEY, shop_id: SHOP }, fetch: answer })
+      const check = async () => {
+        await db.from('transactions').update({ next_poll_at: new Date(Date.now() + 3_600_000).toISOString() }).eq('gateway_credential_id', credentialId).neq('id', id)
+        await db.from('transactions').update({ next_poll_at: new Date(Date.now() - 1_000).toISOString() }).eq('id', id)
+        return (await quietly(() => pollDueAttempts({ deps: { loadGateway: async () => gateway }, credentialIds: [credentialId] }))).result
+      }
+      expect(await check()).toMatchObject({ selected: 1, rescheduled: 1, expired: 0 })
+      expect(await stored(id)).toMatchObject({ payment_status: 'pending', external_id: null })
+      await db.from('transactions').update({ poll_count: 6 }).eq('id', id)
+      expect(await check()).toMatchObject({ selected: 1, expired: 1 })
+      expect(answer).toHaveBeenCalledTimes(2)
+    })
+
     // --- Two server instances (decisions of 31 Dec) ---
     describe('two instances without any shared memory', () => {
       type Provider = Parameters<typeof verifyAndFetchStatus>[1]
@@ -564,13 +627,14 @@ describe.skipIf(SKIP)('single-call payments — real DB', () => {
       /** The payment core loaded afresh: its own module memory, and its own outage. */
       async function instance() {
         vi.resetModules()
-        const [verify, polling, checkout] = await Promise.all([import('../verify-transaction'), import('../polling'), import('../checkout-payment')])
+        const [verify, polling, checkout, missing] = await Promise.all([import('../verify-transaction'), import('../polling'), import('../checkout-payment'), import('../missing-reference')])
         const own = { when: null as Outage }
         const on = <T>(run: () => Promise<T>) => context.run(own, run)
         return {
           own,
           modules: verify,
           verify: (ref: string, provider: Provider) => on(() => verify.verifyAndFetchStatus(ref, provider, 0)),
+          attach: (row: Parameters<typeof attachMissingReference>[0], gateway: PaymentGateway) => on(() => missing.attachMissingReference(row, gateway)),
           click: (session: string, gateway: PaymentGateway) =>
             on(() => checkout.startNewAttempt(session, randomUUID(), { loadGateway: async () => gateway, refusalSearchDelayMs: 0 }, { paymentMethodId: mtn, phone: { number: '0100000000', country: 'BJ' } })),
           /** One polling check of this attempt, as due now. */
@@ -663,6 +727,36 @@ describe.skipIf(SKIP)('single-call payments — real DB', () => {
         })
         expect(request).not.toHaveBeenCalled()
         expect(await attemptsOf(session)).toEqual([{ id, payment_status: 'succeeded', external_id: `two-recover-${ts}` }])
+        expect(await statusOf(session)).toBe('reussie')
+      })
+
+      it('two searches at once: one says "pending" and attaches first, the other says "paid" → recorded, already paid, nothing sent by it', async () => {
+        const session = await openSession()
+        const { id } = await attempt({ session_id: session })
+        await fail(id)
+        const externalId = `two-search-${ts}`
+        const [searching, attached] = [gate(), gate()]
+        const request = vi.fn()
+        const paid = gatewayWith({
+          request,
+          find: async () => {
+            searching.open()
+            await attached.opened // the other instance writes meanwhile
+            return { result: 'found', externalId, status: 'succeeded' }
+          },
+        })
+        // The gateway's ordinary status still lags behind: the search alone is the proof.
+        await quietly(async () => {
+          const clicking = one.click(session, paid)
+          await searching.opened
+          const row = { ...(await attemptsOf(session))[0], session_id: session, space_id: spaceId, gateway_credential_id: credentialId, amount: 100, currency: 'XOF' }
+          expect(await two.attach(row as never, gatewayWith({ find: async () => ({ result: 'found', externalId, status: 'processing' }) }))).toMatchObject({ recovered: 'processing' })
+          expect((await stored(id)).payment_status).toBe('processing')
+          attached.open()
+          expect(await clicking).toEqual({ kind: 'already_paid' })
+        })
+        expect(request).not.toHaveBeenCalled()
+        expect(await attemptsOf(session)).toEqual([{ id, payment_status: 'succeeded', external_id: externalId }])
         expect(await statusOf(session)).toBe('reussie')
       })
 

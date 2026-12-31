@@ -163,6 +163,8 @@ export async function pollAttempt(attempt: DueAttempt, deps: PollDeps = defaultD
         if (!ACTIVE.includes(row.payment_status as (typeof ACTIVE)[number])) return 'resolved'
         if (found.status === 'succeeded') answer = { status: 'succeeded' }
       }
+      // A payment carries our id but does not match (31 Dec): no usable answer.
+      if (found.outcome === 'mismatch') settled = false
     } catch (err) {
       // Paid, but not written: never expired, and this check does not count.
       if (err instanceof SuccessNotRecordedError) return 'error'

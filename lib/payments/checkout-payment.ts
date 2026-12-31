@@ -299,7 +299,8 @@ async function settlePreviousAttempts(db: Db, sessionId: string, deps: CheckoutP
     Promise.all(failedRows.map((row) => recheckFailure(db, row, deps, onPaid))),
   ])
 
-  const paid = failures.includes('paid') || checks.some((check) => 'status' in check && check.status?.status === 'succeeded')
+  const verified: Parameters<typeof applyGatewayStatuses>[0] = failures.flatMap((f) => (typeof f === 'object' ? [{ attempt: f.paid, status: { status: 'succeeded' as const } }] : []))
+  const paid = verified.length > 0 || failures.includes('paid') || checks.some((check) => 'status' in check && check.status?.status === 'succeeded')
   // Someone else checked one of these attempts during our GETs: their answer
   // may be newer than our "pending" (31 Dec). Asked again, once — a page that
   // keeps checking must not block the buyer. A paid answer is always final.
@@ -308,7 +309,6 @@ async function settlePreviousAttempts(db: Db, sessionId: string, deps: CheckoutP
     return settlePreviousAttempts(db, sessionId, deps, true)
   }
 
-  const verified: Parameters<typeof applyGatewayStatuses>[0] = []
   for (const [i, row] of active.entries()) {
     const check = checks[i]
     if ('failed' in check) {
@@ -326,21 +326,32 @@ async function settlePreviousAttempts(db: Db, sessionId: string, deps: CheckoutP
   return failures.includes('unknown') ? VERIFICATION_IN_PROGRESS : null
 }
 
-/** What the gateway now says of a single call failed without a reference: 'unknown' forbids any new request. */
+/**
+ * What the gateway now says of a single call failed without a reference:
+ * 'unknown' forbids any new request; `{ paid }` is a payment proven by the
+ * search, whose success is still to be written.
+ */
 async function recheckFailure(
   db: Db,
   row: TransactionRow,
   deps: CheckoutPaymentDeps,
   onPaid: (tx: ReferencedTransaction) => void,
-): Promise<'paid' | 'clear' | 'unknown'> {
+): Promise<'paid' | 'clear' | 'unknown' | { paid: ReferencedTransaction }> {
   try {
     const search = await attachMissingReference(row, await gatewayFor(db, row, deps), { syncSession: false })
     if (search.outcome === 'none') return 'clear'
     // A payment carries our id but could not be matched: already alerted.
-    if (search.outcome === 'mismatch' || search.status === null) return 'unknown'
+    if (search.outcome === 'mismatch') return 'unknown'
     if (search.recovered === 'succeeded') onPaid(search.row)
-    // Pending again: an ordinary active attempt, which never blocks a new one.
-    return search.row.payment_status === TransactionStatus.succeeded ? 'paid' : 'clear'
+    if (search.row.payment_status === TransactionStatus.succeeded) return 'paid'
+    if (search.status === 'succeeded') {
+      // Paid, but another instance attached the reference first (31 Dec): the
+      // search is the proof. Failed there, nothing can leave that status.
+      return search.row.payment_status === TransactionStatus.failed ? 'unknown' : { paid: search.row }
+    }
+    // Pending or of unknown status: an ordinary active attempt again, which
+    // never blocks a new one. Or a failure the gateway confirms.
+    return 'clear'
   } catch (err) {
     const fields = { sessionId: row.session_id, transactionId: row.id }
     console.warn(JSON.stringify({ event: 'failed_attempt_not_rechecked', ...fields }))

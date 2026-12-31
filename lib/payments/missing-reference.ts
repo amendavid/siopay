@@ -48,15 +48,17 @@ async function attachFound(row: TransactionRow, { externalId, status }: Found, s
   let attached = await bindGatewayReference(row.id, externalId, { unlessFailed: true })
   if (!attached) {
     // Failed while the gateway was searched. Paid or pending → status and
-    // reference in one write (decisions of 30 Dec); otherwise (failed there
-    // too, unknown status) the reference alone is kept.
+    // reference in one write (decisions of 30 Dec). An unknown status is never
+    // a failure (31 Dec): active again, like a pending one. Only a failure the
+    // gateway confirms keeps the attempt failed, with the reference alone.
     const current = await findTransactionById(row.id)
     if (current.payment_status === TransactionStatus.failed && current.external_id === null) {
-      if (status === 'succeeded' || status === 'processing') {
-        const recovered = await recover(row, externalId, status)
+      if (status !== 'failed') {
+        const next = status ?? 'processing'
+        const recovered = await recover(row, externalId, next)
         if (recovered) {
-          await settleRecoveredAttempt(recovered, status, { syncSession })
-          return { outcome: 'attached', row: recovered, status, recovered: status }
+          await settleRecoveredAttempt(recovered, next, { syncSession, unknownStatus: status === null })
+          return { outcome: 'attached', row: recovered, status, recovered: next }
         }
       }
       attached = await bindGatewayReference(row.id, externalId)

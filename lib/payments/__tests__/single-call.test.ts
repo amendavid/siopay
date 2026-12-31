@@ -365,8 +365,15 @@ describe('refusal and reference found at the same time (decision of 29 Dec)', ()
     expect(session().status).toBe('reussie')
   })
 
-  it.each(['FAILED', 'SOMETHING_NEW'])('failed first, then found %s → stays failed, reference kept, a human is alerted', async (status) => {
-    expect(await searchedAfterFailure({ status })).toMatchObject({ outcome: 'attached', row: { payment_status: 'failed' } })
+  it('failed first, then found with an UNKNOWN status → active again with its reference, alerted: never a failure (31 Dec)', async () => {
+    expect(await searchedAfterFailure({ status: 'SOMETHING_NEW' })).toMatchObject({ outcome: 'attached', status: null, row: { payment_status: 'processing' } })
+    expect(rows()[0]).toMatchObject({ payment_status: 'processing', external_id: remote[0].reference, failure_reason: null })
+    expect(session().status).toBe('ouverte')
+    expect(alerts()).toContain('Payment of unknown status found on an attempt failed without a reference: active again')
+  })
+
+  it('failed first, then found FAILED → stays failed, reference kept, a human is alerted', async () => {
+    expect(await searchedAfterFailure({ status: 'FAILED' })).toMatchObject({ outcome: 'attached', row: { payment_status: 'failed' } })
     expect(rows()[0]).toMatchObject({ payment_status: 'failed', external_id: remote[0].reference })
     expect(session().status).toBe('ouverte')
     expect(alerts()).toContain('Gateway payment found for an attempt already failed')
@@ -560,8 +567,8 @@ describe('a single call failed without a reference is searched again before any 
     expect(posts).toHaveLength(0)
   })
 
-  it('pending → active again; like any pending attempt it does not block the new one', async () => {
-    await failedThen('PENDING')
+  it.each(['PENDING', 'SOMETHING_NEW'])('%s → active again; like any pending attempt it does not block the new one', async (status) => {
+    await failedThen(status)
     expect((await pay()).body).toEqual({ awaitingConfirmation: true })
     expect(rows().map((r) => r.payment_status)).toEqual(['processing', 'pending'])
     expect(posts).toHaveLength(1)
@@ -576,7 +583,6 @@ describe('a single call failed without a reference is searched again before any 
   it.each([
     ['the search fails', () => (onGet = () => json(503, {}))],
     ['the payment found does not match', () => (remote[0].amount = 102)],
-    ['its status is unknown', () => (remote[0].status = 'SOMETHING_NEW')],
     ['the recovery cannot be written', () => fake.failWhile((table, op, values) => table === 'transactions' && op === 'update' && 'external_id' in (values ?? {}))],
   ])('%s → "verification in progress", nothing sent', async (_label, breakIt) => {
     await failedThen('SUCCESSFUL')
@@ -780,6 +786,15 @@ describe('single call — sibling of a paid session', () => {
     remote.shift()
     expect(await poll(lost)).toBe('expired')
     expect(alerts()).toContain('Attempt expired without a gateway reference')
+  })
+
+  it('a payment carries our id but does not match → no usable answer: expired at the last check only (31 Dec)', async () => {
+    const lost = await paidWithLostSibling()
+    remote[0].amount = 102
+    expect(await poll(lost)).toBe('rescheduled')
+    expect(rows()[0].payment_status).toBe('pending')
+    rows()[0].poll_count = 6
+    expect(await poll(rows()[0])).toBe('expired')
   })
 
   it('no clear answer → kept for the next check, not expired', async () => {

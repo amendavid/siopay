@@ -334,13 +334,15 @@ function reportPaymentOnClosedAttempt(tx: ReferencedTransaction, status: Transac
  * Paid: the session follows as for any success — already paid means a double
  * payment, reported as usual. Pending: nothing else, the attempt is active again.
  */
-export async function settleRecoveredAttempt(tx: ReferencedTransaction, status: RecoveredStatus, options: { syncSession: boolean }): Promise<void> {
+export async function settleRecoveredAttempt(tx: ReferencedTransaction, status: RecoveredStatus, options: { syncSession: boolean; unknownStatus?: boolean }): Promise<void> {
   const fields = { transactionId: tx.id, externalId: tx.external_id, sessionId: tx.session_id, status }
   console.warn(JSON.stringify({ event: 'payment_recovered_on_failed_attempt', ...fields }))
   Sentry.captureMessage(
     status === 'succeeded'
       ? 'Payment found on an attempt failed without a reference: recorded as succeeded'
-      : 'Pending payment found on an attempt failed without a reference: active again',
+      : options.unknownStatus
+        ? 'Payment of unknown status found on an attempt failed without a reference: active again'
+        : 'Pending payment found on an attempt failed without a reference: active again',
     { level: 'error', extra: fields },
   )
   if (options.syncSession) await syncSession({ transaction: tx, newStatus: status })
