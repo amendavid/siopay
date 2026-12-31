@@ -9,7 +9,7 @@ import { PaymentStep } from '../PaymentStep'
 const SESSION = '3f2b6c1e-8a4d-4c2b-9f1e-2d3c4b5a6e7f'
 const MTN = { paymentMethodId: '6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', name: 'MTN Mobile Money Bénin' }
 const PHONE = { number: '+22966000001', country: 'BJ' }
-const props = { sessionId: SESSION, title: 'Formation test', price: { amount: 100, currency: 'XOF' }, directChoices: [MTN], phone: PHONE }
+const props = { sessionId: SESSION, title: 'Formation test', price: { amount: 100, currency: 'XOF' }, directChoices: [MTN], widgetAvailable: true, phone: PHONE }
 
 type Answer = { status: number; body: unknown }
 let answers: Record<string, Answer[]>
@@ -67,18 +67,29 @@ describe('PaymentStep — step 2 of the S4 test checkout', () => {
   })
 
   it('widget → POST attempts with the attemptKey only, then the widget opens on the returned transaction', async () => {
-    answers.attempts = [{ status: 200, body: { transactionId: '114700955', publicKey: 'pk_live_vendor', environment: 'live' } }]
+    answers.attempts = [{ status: 200, body: { gatewayTransactionId: '114700955', publicKey: 'pk_live_vendor', environment: 'live' } }]
     render(<PaymentStep {...props} />)
 
     fireEvent.click(screen.getByRole('button', { name: /Autre moyen de paiement/ }))
 
     await waitFor(() => expect(openFedaPayWidget).toHaveBeenCalledTimes(1))
     expect(bodyOf(calls('attempts')[0] as [string, RequestInit])).toEqual({ attemptKey: expect.any(String) })
-    expect(vi.mocked(openFedaPayWidget).mock.calls[0][0]).toMatchObject({ transactionId: '114700955', publicKey: 'pk_live_vendor' })
+    expect(vi.mocked(openFedaPayWidget).mock.calls[0][0]).toMatchObject({ gatewayTransactionId: '114700955', publicKey: 'pk_live_vendor' })
+  })
+
+  it('gateway without a widget → "Autre moyen de paiement" is hidden (decision of 24 Dec), the direct methods stay', () => {
+    render(<PaymentStep {...props} widgetAvailable={false} />)
+    expect(screen.queryByRole('button', { name: /Autre moyen de paiement/ })).toBeNull()
+    expect(screen.getByRole('button', { name: /MTN Mobile Money Bénin/ })).toBeTruthy()
+  })
+
+  it('no widget and no method for this country → said plainly', () => {
+    render(<PaymentStep {...props} directChoices={[]} widgetAvailable={false} />)
+    expect(screen.getByText(/Aucun moyen de paiement disponible/)).toBeTruthy()
   })
 
   it('widget closed → only a "closed" trigger is sent (no onComplete data), then the server status is asked', async () => {
-    answers.attempts = [{ status: 200, body: { transactionId: '114700955', publicKey: 'pk_live_vendor', environment: 'live' } }]
+    answers.attempts = [{ status: 200, body: { gatewayTransactionId: '114700955', publicKey: 'pk_live_vendor', environment: 'live' } }]
     answers.closed = [{ status: 204, body: null }]
     answers.reopen = [{ status: 200, body: { alreadyPaid: true } }]
     render(<PaymentStep {...props} />)
@@ -114,7 +125,7 @@ describe('PaymentStep — step 2 of the S4 test checkout', () => {
     expect(calls('reopen')).toHaveLength(2)
   })
 
-  it('test page: the real gateway refusal is shown (HTTP status, code, message, fields) — decision of 21 Dec', async () => {
+  it('test page: a gateway refusal shows its HTTP status and error code, never a text (decisions of 21 and 29 Dec)', async () => {
     answers.attempts = [
       {
         status: 422,
@@ -130,9 +141,7 @@ describe('PaymentStep — step 2 of the S4 test checkout', () => {
     const box = await screen.findByTestId('gateway-error')
     expect(box.textContent).toContain('HTTP 422')
     expect(box.textContent).toContain('invalid_phone')
-    expect(box.textContent).toContain('Numéro invalide')
-    expect(box.textContent).toContain('phone_number')
-    expect(box.textContent).toContain('format incorrect')
+    expect(box.textContent).not.toMatch(/Numéro invalide|phone_number|format incorrect/)
     expect((screen.getByRole('button', { name: /MTN Mobile Money Bénin/ }) as HTMLButtonElement).disabled).toBe(false)
   })
 

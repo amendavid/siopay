@@ -1,19 +1,21 @@
 import { createServerClient } from '@/lib/db/client'
 import { decryptJson, encryptJson, fromBytea, toBytea } from '@/lib/crypto/encrypt'
 import { FEDAPAY_LIVE_KEY_PREFIXES, FEDAPAY_SANDBOX_KEY_PREFIXES } from '@/lib/payments/gateways/fedapay/config'
+import { FEEXPAY_LIVE_KEY_PREFIX } from '@/lib/payments/gateways/feexpay/config'
 import { TestCheckoutError } from './test-checkout'
 
 /**
- * S4 test page (app/test-checkout, removed in S7): the test vendor's FedaPay
- * keys, entered once on the deployment and stored like any vendor's keys —
+ * S4 test page (app/test-checkout, removed in S7): the test vendor's gateway
+ * keys (FedaPay, or FeexPay since S5), entered once on the deployment and stored like any vendor's keys —
  * one block encrypted by lib/crypto/encrypt.ts (ENCRYPTION_KEY of the
  * deployment) in gateway_credentials.credentials_encrypted. The keys are
  * never returned, logged nor shown again: callers only get the save time and
  * the SHAPE of the public key (prefix, length) to spot a truncated key.
+ * The gateway saved last becomes the space's default, i.e. the one the test
+ * page pays with; the other one's credential is kept, no longer default.
  */
 
-// The test page drives FedaPay only (its widget, its keys).
-const TEST_PAGE_GATEWAY = 'fedapay'
+export type TestGateway = 'fedapay' | 'feexpay'
 const MAX_KEY_LENGTH = 200
 const WHITESPACE = /\s+/g
 
@@ -40,16 +42,40 @@ export function parseGatewayKeys(raw: { publicKey?: string; secretKey?: string }
   return { ok: true, keys: { publicKey, secretKey } }
 }
 
+export interface FeexPayKeys {
+  apiKey: string
+  shopId: string
+}
+
+const SHOP_ID = /^[A-Za-z0-9_-]{1,100}$/
+
+/** Live key only (fp_): a test key (test_…) is refused, like any other value. */
+export function parseFeexPayKeys(raw: { apiKey?: string; shopId?: string }): { ok: true; keys: FeexPayKeys } | { ok: false; field: keyof FeexPayKeys } {
+  const apiKey = cleaned(raw.apiKey)
+  const shopId = cleaned(raw.shopId)
+  if (!isLiveKey(apiKey, FEEXPAY_LIVE_KEY_PREFIX)) return { ok: false, field: 'apiKey' }
+  if (!SHOP_ID.test(shopId)) return { ok: false, field: 'shopId' }
+  return { ok: true, keys: { apiKey, shopId } }
+}
+
 /** A database error without its details (which could echo the written row). */
 function dbError(step: string, error: { code?: string }): Error {
   return new Error(`saveTestGatewayKeys: ${step} failed${error.code ? ` (${error.code})` : ''}`)
 }
 
+export function saveTestGatewayKeys(paymentLinkId: string, keys: GatewayKeys): Promise<{ savedAt: string }> {
+  return saveDefaultCredential(paymentLinkId, 'fedapay', { secret_key: keys.secretKey, public_key: keys.publicKey })
+}
+
+export function saveTestFeexPayKeys(paymentLinkId: string, keys: FeexPayKeys): Promise<{ savedAt: string }> {
+  return saveDefaultCredential(paymentLinkId, 'feexpay', { api_key: keys.apiKey, shop_id: keys.shopId })
+}
+
 /**
  * Saves the keys as the default credential of the space owning the payment
- * link: updates the existing FedaPay default credential, or creates it.
+ * link: updates this gateway's credential of the space, or creates it.
  */
-export async function saveTestGatewayKeys(paymentLinkId: string, keys: GatewayKeys): Promise<{ savedAt: string }> {
+async function saveDefaultCredential(paymentLinkId: string, gateway: TestGateway, credentials: Record<string, string>): Promise<{ savedAt: string }> {
   const db = createServerClient()
 
   const { data: link, error: linkError } = await db
@@ -60,23 +86,31 @@ export async function saveTestGatewayKeys(paymentLinkId: string, keys: GatewayKe
   if (linkError) throw dbError('payment link lookup', linkError)
   if (!link) throw new TestCheckoutError('Unknown payment link')
 
-  const credentialsEncrypted = toBytea(
-    await encryptJson({ secret_key: keys.secretKey, public_key: keys.publicKey }),
-  )
+  const credentialsEncrypted = toBytea(await encryptJson(credentials))
 
   const { data: current, error: currentError } = await db
     .from('gateway_credentials')
-    .select('id, gateway')
+    .select('id')
     .eq('space_id', link.space_id)
-    .eq('is_default', true)
+    .eq('gateway', gateway)
+    .order('created_at')
+    .limit(1)
     .maybeSingle()
   if (currentError) throw dbError('credential lookup', currentError)
-  if (current && current.gateway !== TEST_PAGE_GATEWAY) throw new TestCheckoutError('The default credential of this space is another gateway')
+
+  // At most one default per space (0011): the other gateway steps down first.
+  const { error: demoteError } = await db
+    .from('gateway_credentials')
+    .update({ is_default: false })
+    .eq('space_id', link.space_id)
+    .eq('is_default', true)
+    .neq('gateway', gateway)
+  if (demoteError) throw dbError('previous default update', demoteError)
 
   if (current) {
     const { data, error } = await db
       .from('gateway_credentials')
-      .update({ credentials_encrypted: credentialsEncrypted, status: 'active' })
+      .update({ credentials_encrypted: credentialsEncrypted, status: 'active', is_default: true })
       .eq('id', current.id)
       .select('updated_at')
       .single()
@@ -88,7 +122,7 @@ export async function saveTestGatewayKeys(paymentLinkId: string, keys: GatewayKe
     .from('gateway_credentials')
     .insert({
       space_id: link.space_id,
-      gateway: TEST_PAGE_GATEWAY,
+      gateway,
       credentials_encrypted: credentialsEncrypted,
       currency: link.offers.base_price_currency,
       is_default: true,
@@ -100,8 +134,10 @@ export async function saveTestGatewayKeys(paymentLinkId: string, keys: GatewayKe
 }
 
 export interface TestGatewayKeysStatus {
+  /** The gateway the test page currently pays with. */
+  gateway: TestGateway
   savedAt: string
-  /** Prefix and length of the stored public key; null when this deployment cannot decrypt it. Never the key. */
+  /** FedaPay: prefix and length of the stored public key; null for FeexPay (no public key), or when this deployment cannot decrypt it. Never the key. */
   publicKey: { prefix: string; length: number } | null
 }
 
@@ -125,7 +161,9 @@ export async function loadTestGatewayKeysStatus(paymentLinkId: string): Promise<
     .eq('is_default', true)
     .maybeSingle()
   if (error) throw dbError('credential lookup', error)
-  if (!credential || credential.gateway !== TEST_PAGE_GATEWAY) return null
+  if (!credential) return null
+  if (credential.gateway === 'feexpay') return { gateway: 'feexpay', savedAt: credential.updated_at, publicKey: null }
+  if (credential.gateway !== 'fedapay') return null
 
   let publicKey: TestGatewayKeysStatus['publicKey'] = null
   try {
@@ -134,5 +172,5 @@ export async function loadTestGatewayKeysStatus(paymentLinkId: string): Promise<
   } catch {
     // Saved with another ENCRYPTION_KEY: said as such on the page.
   }
-  return { savedAt: credential.updated_at, publicKey }
+  return { gateway: 'fedapay', savedAt: credential.updated_at, publicKey }
 }

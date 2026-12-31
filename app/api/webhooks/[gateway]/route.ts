@@ -5,7 +5,7 @@ import { consumeRateLimit } from '@/lib/rate-limit'
 import { parseIncomingWebhook } from '@/lib/payments/webhook-schemas'
 // Registers every gateway's webhook schema (also used before any verification).
 import '@/lib/payments/gateways'
-import { emitPaymentEvent, logWebhookDecision as logDecision } from '@/lib/payments/webhook-journal'
+import { emitPaymentEvent, loggedReference, logWebhookDecision as logDecision } from '@/lib/payments/webhook-journal'
 
 // Rate limit (decision of 22 Dec): 600 webhooks per minute per IP. In
 // production the webhooks of ALL vendors come from the same FedaPay IPs, so a
@@ -43,14 +43,15 @@ export async function POST(
   const ip = request.headers.get('x-forwarded-for') ?? 'unknown'
   const limit = consumeRateLimit(`webhook:${ip}`, RATE_LIMIT)
   if (!limit.allowed) {
-    // Not processed: no DB read, no GET. The ids come from the body only.
+    // Not processed: no DB read, no GET. The reference was never looked up:
+    // fingerprint only (decision of 29 Dec).
     const ref = parseIncomingWebhook(gateway, rawBody)
     const ids = { externalId: ref?.externalId ?? null, eventName: ref?.eventName ?? null }
     logDecision(gateway, { decision: 'rate_limited', ...ids })
     if (limit.count === RATE_LIMIT.max + 1) {
       Sentry.captureMessage('Webhook rate limit exceeded: webhooks not processed, polling takes over', {
         level: 'warning',
-        extra: { gateway: GATEWAY_CODE.test(gateway) ? gateway : 'invalid', externalId: ids.externalId, count: limit.count, max: RATE_LIMIT.max, windowMs: RATE_LIMIT.windowMs },
+        extra: { gateway: GATEWAY_CODE.test(gateway) ? gateway : 'invalid', ...loggedReference('rate_limited', ids.externalId), count: limit.count, max: RATE_LIMIT.max, windowMs: RATE_LIMIT.windowMs },
       })
     }
     return new Response(null, { status: 200 })

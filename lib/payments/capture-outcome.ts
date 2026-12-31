@@ -21,3 +21,13 @@ export function classifyCaptureError(err: unknown): CaptureOutcome {
   if (status >= 400 && status < 500 && status !== 408) return 'rejected'
   return 'uncertain'
 }
+
+/**
+ * The gateway refused the vendor's keys (decision of 29 Dec): the request was
+ * not even authenticated, so nothing can have been created. HTTP 401 only —
+ * proven live for FeexPay (INVALID_API_KEY, API_KEY_BLOCKED). A 403 stays an
+ * ordinary refusal: never seen for a refused key.
+ */
+export function isKeyRefusal(err: unknown): boolean {
+  return (err as { status?: unknown } | null)?.status === 401
+}

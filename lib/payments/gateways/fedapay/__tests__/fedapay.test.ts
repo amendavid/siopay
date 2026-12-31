@@ -596,7 +596,7 @@ describe('captureDirect', () => {
     for (const leaked of ['tok_SECRET_capture', 'sk_live_abc', 'invalide']) expect(text).not.toContain(leaked)
   })
 
-  it('refusal (test page diagnostic, decision of 21 Dec): HTTP status, code, message and per-field messages — token and keys masked, never enumerable', async () => {
+  it('refusal: HTTP status, error code and field NAMES only — the text of FedaPay is never kept (decision of 29 Dec), never enumerable', async () => {
     const fetchMock = vi.fn<typeof fetch>(async () =>
       new Response(
         JSON.stringify({
@@ -614,11 +614,7 @@ describe('captureDirect', () => {
     expect(err.refusal).toEqual({
       httpStatus: 422,
       code: 'invalid_phone',
-      message: 'Paiement refusé pour [masqué] (clé [masqué])',
-      fields: [
-        { name: 'phone_number', messages: ['Le numéro est invalide'] },
-        { name: 'token', messages: ['[masqué] expiré'] },
-      ],
+      fields: ['phone_number', 'token'],
     })
     expect(Object.keys(err)).not.toContain('refusal')
     expect(JSON.stringify(err)).not.toContain('invalid')
@@ -628,7 +624,7 @@ describe('captureDirect', () => {
     const fetchMock = vi.fn<typeof fetch>(async () => new Response('<html>Bad request</html>', { status: 400 }))
     const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
     const err = (await gw.captureDirect(capture).catch((e: Error) => e)) as FedaPayApiError
-    expect(err.refusal).toEqual({ httpStatus: 400, code: null, message: null, fields: [] })
+    expect(err.refusal).toEqual({ httpStatus: 400, code: null, fields: [] })
   })
 
   it('creation refused (4xx) → the same diagnostic is attached', async () => {
@@ -640,8 +636,7 @@ describe('captureDirect', () => {
     expect(err.refusal).toEqual({
       httpStatus: 422,
       code: null,
-      message: 'Données invalides',
-      fields: [{ name: 'customer.phone_number.number', messages: ['invalide'] }],
+      fields: ['customer.phone_number.number'],
     })
   })
 })
@@ -763,12 +758,12 @@ describe('FedaPay module — no environment access', () => {
 })
 
 describe('refusal diagnostic — never the buyer data (audit of 22 Dec)', () => {
-  it('phone numbers and e-mails quoted by FedaPay are masked in the test-page diagnostic', async () => {
+  it('phone numbers and e-mails quoted by FedaPay are dropped with its words', async () => {
     const fetchMock = vi.fn<typeof fetch>(async () =>
       new Response(JSON.stringify({ message: 'Numéro +2290166000000 refusé pour guard@example.test', errors: { phone_number: ['0166000000 invalide'] } }), { status: 422 }),
     )
     const gw = createFedaPayGateway({ credentialId: 'cred-1', credentials, fetch: fetchMock })
     const err = (await gw.captureDirect({ externalId: '1', paymentToken: 'tok_x', gatewayMethodCode: 'mtn_open' }).catch((e: Error) => e)) as FedaPayApiError
-    expect(err.refusal).toMatchObject({ message: 'Numéro [numéro] refusé pour [e-mail]', fields: [{ name: 'phone_number', messages: ['[numéro] invalide'] }] })
+    expect(err.refusal).toEqual({ httpStatus: 422, code: null, fields: ['phone_number'] })
   })
 })

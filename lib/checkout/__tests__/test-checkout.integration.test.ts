@@ -33,6 +33,12 @@ describe.skipIf(SKIP)('test checkout page — real DB', () => {
     gatewayCode = `test_gw_tc_${ts}`
     const { error: gwErr } = await db.from('gateways').insert({ code: gatewayCode, name: 'Integration Test Gateway (test checkout)' })
     if (gwErr) throw gwErr
+    // What the gateway can do (0040): required before any method strategy.
+    const { error: gsErr } = await db.from('gateway_strategies').insert([
+      { gateway_code: gatewayCode, strategy: 'direct', initiation_mode: 'create_then_capture' },
+      { gateway_code: gatewayCode, strategy: 'widget', initiation_mode: 'create_then_capture' },
+    ])
+    if (gsErr) throw gsErr
 
     // Names chosen so the expected order (fr collation) is not insertion order.
     const names = { direct: `Zeta direct ${ts}`, widgetOnly: `Alpha widget ${ts}`, disabled: `Beta disabled ${ts}`, otherCountry: `Gamma other country ${ts}` }
@@ -240,6 +246,7 @@ describe.skipIf(SKIP)('test checkout page — real DB', () => {
         // widget-only and disabled-direct methods go through the widget; the
         // other country's direct method is not offered to this buyer
         directChoices: [{ paymentMethodId: m.direct, name: `Zeta direct ${ts}` }],
+        widgetAvailable: true,
       })
     })
 
@@ -298,8 +305,9 @@ describe.skipIf(SKIP)('test checkout page — real DB', () => {
       const bjTables = await count(bj)
       const tgTables = await count(tg)
 
-      // session, link, buyer, gateway credential, then ONE strategies read.
-      expect(bjTables.sort()).toEqual(['checkout_sessions', 'customers', 'gateway_credentials', 'gateway_methods', 'payment_links'])
+      // session, link, buyer, gateway credential, then ONE strategies read
+      // and ONE read of what the gateway can do (is there a widget?).
+      expect(bjTables.sort()).toEqual(['checkout_sessions', 'customers', 'gateway_credentials', 'gateway_methods', 'gateway_strategies', 'payment_links'])
       expect(tgTables.sort()).toEqual(bjTables)
       for (const table of ['gateway_method_strategies', 'gateway_method_policies', 'space_gateway_method_preferences']) {
         expect(bjTables).not.toContain(table)

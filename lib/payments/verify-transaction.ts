@@ -1,10 +1,14 @@
 import * as Sentry from '@sentry/nextjs'
 import { safeError } from '@/lib/observability/safe-error'
 import {
-  expireSiblingAttempts,
+  checkAttemptNow,
+  checkSiblingsNow,
+  claimAttempt,
   findTransactionByExternalId,
   listSucceededAttempts,
   writeTransactionStatus,
+  type RecoveredStatus,
+  type ReferencedTransaction,
   type TransactionRow,
 } from './idempotence'
 import { recordReportedMethod } from './reported-method'
@@ -27,7 +31,7 @@ export interface GatewayStatusProvider {
 }
 
 export interface VerifyResult {
-  transaction: TransactionRow
+  transaction: ReferencedTransaction
   newStatus: TransactionStatus
 }
 
@@ -38,11 +42,21 @@ export interface VerifyResult {
 export type VerifyDecision = 'ignored_unknown' | 'ignored_terminal' | 'throttled' | 'verified_unchanged' | 'status_written' | 'error'
 
 export type VerifyOutcome =
-  | { decision: 'status_written'; transaction: TransactionRow; newStatus: TransactionStatus; errorName?: undefined }
+  | { decision: 'status_written'; transaction: ReferencedTransaction; newStatus: TransactionStatus; errorName?: undefined }
   | { decision: Exclude<VerifyDecision, 'status_written' | 'error' | 'throttled'>; transaction?: undefined; newStatus?: undefined; errorName?: undefined }
   /** retryInMs: time left before this reference's anti-rafale window closes (for the deferred re-check). */
   | { decision: 'throttled'; retryInMs: number; transaction?: undefined; newStatus?: undefined; errorName?: undefined }
   | { decision: 'error'; errorName: string; transaction?: undefined; newStatus?: undefined }
+
+export const SUCCESS_NOT_RECORDED = 'SuccessNotRecorded'
+
+/** A proven payment could not be written: the pass ends here, polling or a webhook tries again. */
+export class SuccessNotRecordedError extends Error {
+  name = SUCCESS_NOT_RECORDED
+  constructor() {
+    super('A payment proven by the gateway could not be recorded')
+  }
+}
 
 const UNCHANGED: VerifyOutcome = { decision: 'verified_unchanged' }
 const written = (result: VerifyResult): VerifyOutcome => ({ decision: 'status_written', ...result })
@@ -92,6 +106,8 @@ const TERMINAL: ReadonlySet<TransactionStatus> = new Set([
 
 // Anti-rafale store: externalId → timestamp of last outbound call
 const recentChecks = new Map<string, number>()
+/** For a GET made outside verifyAndFetchStatus: it counts in the anti-rafale window. */
+export const noteOutboundCheck = (externalId: string): void => void recentChecks.set(externalId, Date.now())
 
 export async function verifyAndFetchStatus(
   externalId: string,
@@ -114,12 +130,17 @@ export async function verifyAndFetchStatus(
   //    not terminal here: only this path (a late webhook) can still resolve it.
   if (TERMINAL.has(tx.payment_status as TransactionStatus)) return { decision: 'ignored_terminal' }
 
+  // Written before the GET (31 Dec): a slower check started earlier, on any
+  // instance, can no longer expire this attempt on its older answer.
+  const claimed = await claimAttempt(tx.id)
+  if (!claimed) return { decision: 'ignored_terminal' }
+
   // 4. Fetch real status from the gateway. null = no trustworthy status
   //    (amount mismatch, unexpected status), already alerted by the gateway.
   const gatewayResult = await provider.getTransactionStatus(externalId)
   if (!gatewayResult) return { decision: 'error', errorName: 'UnverifiableStatus' }
 
-  return applyGatewayStatus(tx, gatewayResult)
+  return applyGatewayStatus(claimed, gatewayResult)
 }
 
 /**
@@ -128,7 +149,84 @@ export async function verifyAndFetchStatus(
  * Shared by verifyAndFetchStatus (webhook / polling) and openPayment, so the
  * status is always written the same way whatever triggered the GET.
  */
-export async function applyGatewayStatus(tx: TransactionRow, gatewayResult: GatewayStatus): Promise<VerifyOutcome> {
+export async function applyGatewayStatus(tx: ReferencedTransaction, gatewayResult: GatewayStatus): Promise<VerifyOutcome> {
+  const outcome = await writeGatewayStatus(tx, gatewayResult)
+  if (outcome.decision === 'status_written') await syncSession(outcome)
+  return outcome
+}
+
+/**
+ * Several attempts of ONE session checked together (decision of 29 Dec): every
+ * status is written BEFORE the session follows, so that one report holds every
+ * payment. One status that cannot be written never stops the others.
+ *
+ * `recovered`: attempts already written succeeded in this pass, whose session
+ * has not followed yet. `unrecorded`: a success of this pass is already known
+ * not to be written. In that case, or if one fails here (decision of 30 Dec),
+ * the session does not follow and the pass ends in error: polling or a webhook
+ * tries again.
+ */
+export async function applyGatewayStatuses(
+  checks: { attempt: ReferencedTransaction; status: GatewayStatus }[],
+  { recovered = [], unrecorded = false }: { recovered?: ReferencedTransaction[]; unrecorded?: boolean } = {},
+): Promise<void> {
+  const paid = [...recovered]
+  let missing = unrecorded
+  for (const { attempt, status } of checks) {
+    try {
+      const outcome = await writeGatewayStatus(attempt, status)
+      if (outcome.errorName === SUCCESS_NOT_RECORDED) missing = true
+      if (outcome.decision === 'status_written' && outcome.newStatus === TransactionStatus.succeeded) paid.push(outcome.transaction)
+    } catch (err) {
+      Sentry.captureException(safeError(err), {
+        extra: { transactionId: attempt.id, externalId: attempt.external_id, sessionId: attempt.session_id, gatewayStatus: status.status },
+      })
+    }
+  }
+  if (missing) throw new SuccessNotRecordedError()
+  // One session: it follows once, and every payment is in the report.
+  const last = paid.at(-1)
+  if (last) await syncSession({ transaction: last, newStatus: TransactionStatus.succeeded })
+}
+
+/**
+ * The status write alone: the caller makes the session follow. A success that
+ * could not be written, whatever the reason, is always the error
+ * SUCCESS_NOT_RECORDED, alerted. Nothing is kept in memory: the attempt stays
+ * active, and whoever wants to close it asks the gateway again (31 Dec).
+ */
+async function writeGatewayStatus(tx: ReferencedTransaction, gatewayResult: GatewayStatus): Promise<VerifyOutcome> {
+  if (gatewayResult.status !== 'succeeded') return tryWriteGatewayStatus(tx, gatewayResult)
+  let outcome: VerifyOutcome
+  try {
+    outcome = await tryWriteGatewayStatus(tx, gatewayResult)
+  } catch (err) {
+    Sentry.captureException(safeError(err), { extra: { transactionId: tx.id, externalId: tx.external_id, currentStatus: tx.payment_status } })
+    outcome = { decision: 'error', errorName: SUCCESS_NOT_RECORDED }
+  }
+  if (outcome.decision !== 'error') return outcome
+  await reportUnrecordedSuccess(tx, tx.external_id)
+  return { decision: 'error', errorName: SUCCESS_NOT_RECORDED }
+}
+
+/**
+ * Alerts, then makes the attempt due for the next polling run. That write also
+ * changes its version: a check in flight elsewhere, on an older "pending"
+ * answer, can no longer expire it.
+ */
+export async function reportUnrecordedSuccess(tx: TransactionRow, externalId: string): Promise<void> {
+  Sentry.captureMessage('Payment proven by the gateway but not recorded: to be tried again', {
+    level: 'error',
+    extra: { transactionId: tx.id, externalId, sessionId: tx.session_id },
+  })
+  try {
+    await checkAttemptNow(tx.id)
+  } catch (err) {
+    Sentry.captureException(safeError(err), { extra: { transactionId: tx.id } })
+  }
+}
+
+async function tryWriteGatewayStatus(tx: ReferencedTransaction, gatewayResult: GatewayStatus): Promise<VerifyOutcome> {
   // The reported method is stored whatever the status does, and never
   // influences it: a failure to store it must not block the payment.
   try {
@@ -156,7 +254,11 @@ export async function applyGatewayStatus(tx: TransactionRow, gatewayResult: Gate
   // CAS missed — retry once on concurrent conflict.
   if (next === null) {
     const refreshed = await findTransactionByExternalId(tx.external_id, scope)
-    if (!refreshed || TERMINAL.has(refreshed.payment_status as TransactionStatus)) return UNCHANGED
+    if (!refreshed) return UNCHANGED
+    if (TERMINAL.has(refreshed.payment_status as TransactionStatus)) {
+      if (refreshed.payment_status === TransactionStatus.failed && gatewayResult.status === 'succeeded') reportPaymentOnFailedAttempt(refreshed)
+      return UNCHANGED
+    }
 
     // The concurrent writer may have moved the row (e.g. to expired):
     // re-derive the event from the refreshed status.
@@ -165,18 +267,23 @@ export async function applyGatewayStatus(tx: TransactionRow, gatewayResult: Gate
 
     try {
       next = await writeTransactionStatus(refreshed.id, refreshed.payment_status as TransactionStatus, retryEvent, writeOptions)
-    } catch {
+    } catch (err) {
+      Sentry.captureException(safeError(err), { extra: { externalId: tx.external_id, currentStatus: refreshed.payment_status } })
       return { decision: 'error', errorName: 'InvalidTransition' }
     }
-    if (next === null) return UNCHANGED
+    // Moved twice under us: a success must not be taken for written.
+    if (next === null) return gatewayResult.status === 'succeeded' ? { decision: 'error', errorName: SUCCESS_NOT_RECORDED } : UNCHANGED
 
     if (retryEvent === 'late_webhook_succeeded') reportPaymentOnClosedAttempt(refreshed, next)
-    return written(await syncSession({ transaction: refreshed, newStatus: next }))
+    return written({ transaction: refreshed, newStatus: next })
   }
 
   if (event === 'late_webhook_succeeded') reportPaymentOnClosedAttempt(tx, next)
-  return written(await syncSession({ transaction: tx, newStatus: next }))
+  return written({ transaction: tx, newStatus: next })
 }
+
+/** Double payments already reported by this instance, by their attempts. */
+const reportedDoublePayments = new Set<string>()
 
 /**
  * Several attempts of one session succeeded: every payment is already
@@ -184,13 +291,22 @@ export async function applyGatewayStatus(tx: TransactionRow, gatewayResult: Gate
  * session went to reussie once. The buyer may have paid twice — reported with
  * every id needed to reconcile, never the gateway payloads.
  */
-async function reportDoublePayment(tx: TransactionRow): Promise<void> {
+async function reportDoublePayment(tx: ReferencedTransaction, sessionWasPaid: boolean): Promise<void> {
   let attempts: { id: string; external_id: string }[]
   try {
     attempts = await listSucceededAttempts(tx.session_id)
-  } catch {
+  } catch (err) {
+    // Without the list a double payment could go unseen: alerted either way.
+    Sentry.captureException(safeError(err), { extra: { transactionId: tx.id, sessionId: tx.session_id } })
     attempts = [{ id: tx.id, external_id: tx.external_id }]
   }
+  // The session may only follow now although another attempt was recorded paid
+  // in an earlier pass (30 Dec): counted from the attempts, not the session.
+  if (!sessionWasPaid && attempts.length < 2) return
+  // Two passes at the same time both see it: the same payments are reported once per instance.
+  const payments = attempts.map((a) => a.id).join()
+  if (attempts.length > 1 && reportedDoublePayments.has(payments)) return
+  reportedDoublePayments.add(payments)
   const fields = {
     sessionId: tx.session_id,
     transactionIds: attempts.map((a) => a.id),
@@ -206,57 +322,66 @@ async function reportDoublePayment(tx: TransactionRow): Promise<void> {
  * attempt, so a human must be able to spot a possible double charge. Ids and
  * status only, never the gateway payload.
  */
-function reportPaymentOnClosedAttempt(tx: TransactionRow, status: TransactionStatus): void {
+function reportPaymentOnClosedAttempt(tx: ReferencedTransaction, status: TransactionStatus): void {
   const fields = { transactionId: tx.id, externalId: tx.external_id, status }
   console.warn(JSON.stringify({ event: 'payment_on_closed_attempt', ...fields }))
   Sentry.captureMessage('Payment received on an already closed attempt', { level: 'warning', extra: fields })
 }
 
 /**
+ * An attempt failed without a reference turned out to have a payment, and just
+ * left `failed` (recoverFailedAttempt, decisions of 30 Dec). Always alerted.
+ * Paid: the session follows as for any success — already paid means a double
+ * payment, reported as usual. Pending: nothing else, the attempt is active again.
+ */
+export async function settleRecoveredAttempt(tx: ReferencedTransaction, status: RecoveredStatus, options: { syncSession: boolean; unknownStatus?: boolean }): Promise<void> {
+  const fields = { transactionId: tx.id, externalId: tx.external_id, sessionId: tx.session_id, status }
+  console.warn(JSON.stringify({ event: 'payment_recovered_on_failed_attempt', ...fields }))
+  Sentry.captureMessage(
+    status === 'succeeded'
+      ? 'Payment found on an attempt failed without a reference: recorded as succeeded'
+      : options.unknownStatus
+        ? 'Payment of unknown status found on an attempt failed without a reference: active again'
+        : 'Pending payment found on an attempt failed without a reference: active again',
+    { level: 'error', extra: fields },
+  )
+  if (options.syncSession) await syncSession({ transaction: tx, newStatus: status })
+}
+
+/** An attempt failed WITH its reference is final: the payment cannot be recorded, so a human must know. Ids only. */
+function reportPaymentOnFailedAttempt(tx: ReferencedTransaction): void {
+  const fields = { transactionId: tx.id, externalId: tx.external_id, sessionId: tx.session_id }
+  console.warn(JSON.stringify({ event: 'payment_on_failed_attempt', ...fields }))
+  Sentry.captureMessage('Payment succeeded on an attempt already failed: not recorded', { level: 'error', extra: fields })
+}
+
+/**
  * A successful attempt closes its checkout session (reussie). A failed one
  * leaves it untouched — still `ouverte`, so the buyer can retry.
  *
- * Then (decision of 21 Dec) the other active attempts of the paid session are
- * expired — also when the session was already reussie. Only once the session
- * is reussie: the expiry follows the session.
+ * Then the other active attempts of the paid session are checked at the next
+ * polling run, each expired only after a GET (decision of 31 Dec) — also when
+ * the session was already reussie.
  */
-async function syncSession(result: VerifyResult): Promise<VerifyResult> {
-  if (result.newStatus !== TransactionStatus.succeeded) return result
+async function syncSession(result: VerifyResult): Promise<void> {
+  if (result.newStatus !== TransactionStatus.succeeded) return
 
   try {
     const session = await markSessionSucceeded(result.transaction.session_id)
-    if (session.alreadySucceeded) await reportDoublePayment(result.transaction)
+    await reportDoublePayment(result.transaction, session.alreadySucceeded)
   } catch (err) {
     // The transaction is already succeeded — never undo it; alert instead.
     Sentry.captureException(safeError(err), {
       extra: { transactionId: result.transaction.id, sessionId: result.transaction.session_id },
     })
-    return result
+    return
   }
 
-  await expireSiblings(result.transaction)
-  return result
-}
-
-/**
- * Expires the other active attempts of a paid session. A failure never undoes
- * the success: Sentry alert with ids only — the polling expires them later
- * (an active attempt of a reussie session is expired without a GET).
- */
-async function expireSiblings(tx: TransactionRow): Promise<void> {
+  // A failure never undoes the success: the siblings keep their own schedule.
+  const { id, session_id } = result.transaction
   try {
-    const expired = await expireSiblingAttempts(tx.session_id, tx.id)
-    if (expired.length === 0) return
-    console.warn(
-      JSON.stringify({
-        event: 'sibling_attempts_expired',
-        sessionId: tx.session_id,
-        succeededTransactionId: tx.id,
-        transactionIds: expired.map((a) => a.id),
-        externalIds: expired.map((a) => a.external_id),
-      }),
-    )
+    await checkSiblingsNow(session_id, id)
   } catch (err) {
-    Sentry.captureException(safeError(err), { extra: { sessionId: tx.session_id, succeededTransactionId: tx.id } })
+    Sentry.captureException(safeError(err), { extra: { sessionId: session_id, succeededTransactionId: id } })
   }
 }

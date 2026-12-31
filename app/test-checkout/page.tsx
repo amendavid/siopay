@@ -2,11 +2,12 @@ import type { Metadata } from 'next'
 import { notFound } from 'next/navigation'
 import { IdentityForm } from '@/components/test-checkout/IdentityForm'
 import { PaymentStep } from '@/components/test-checkout/PaymentStep'
+import { FeexPayKeysForm } from '@/components/test-checkout/FeexPayKeysForm'
 import { GatewayKeysForm } from '@/components/test-checkout/GatewayKeysForm'
 import { isTestCheckoutEnabled, listCountries, loadTestCheckout } from '@/lib/checkout/test-checkout'
 import { loadTestGatewayKeysStatus } from '@/lib/checkout/test-gateway-keys'
 import { timed } from '@/lib/checkout/timing'
-import { saveTestKeys, startTestSession, updateTestContact } from './actions'
+import { saveTestFeexPay, saveTestKeys, startTestSession, updateTestContact } from './actions'
 
 // S4 test page, removed in S7. Off unless ENABLE_TEST_CHECKOUT=1, never on the
 // production deployment.
@@ -36,18 +37,27 @@ export default async function TestCheckoutPage({
           action={updateTestContact}
         />
       ) : view.status === 'ouverte' || view.status === 'reussie' ? (
-        <PaymentStep sessionId={session} title={view.title} price={view.price} directChoices={view.directChoices} phone={view.phone} />
+        <PaymentStep sessionId={session} title={view.title} price={view.price} directChoices={view.directChoices} widgetAvailable={view.widgetAvailable} phone={view.phone} />
       ) : (
         <p className="text-ink-700">Cette session de paiement est close.</p>
       )
   } else if (typeof link === 'string' && UUID.test(link)) {
     const [countries, keys] = await Promise.all([listCountries(), loadTestGatewayKeysStatus(link)])
+    const fedapay = keys?.gateway === 'fedapay' ? keys : null
+    const feexpay = keys?.gateway === 'feexpay' ? keys : null
     content = (
       <>
+        <p className="text-sm text-ink-700">
+          Passerelle utilisée : {feexpay ? 'FeexPay' : fedapay ? 'FedaPay' : 'aucune'}. Enregistrer les clés d&apos;une passerelle la rend active.
+        </p>
         <IdentityForm paymentLinkId={link} countries={countries} action={startTestSession} />
         <section className="flex flex-col gap-4 border-t border-ink-300 pt-6">
           <h2 className="text-sm font-semibold text-ink-900">Clés FedaPay du vendeur de test</h2>
-          <GatewayKeysForm paymentLinkId={link} savedAt={keys?.savedAt ?? null} publicKey={keys?.publicKey ?? null} action={saveTestKeys} />
+          <GatewayKeysForm paymentLinkId={link} savedAt={fedapay?.savedAt ?? null} publicKey={fedapay?.publicKey ?? null} action={saveTestKeys} />
+        </section>
+        <section className="flex flex-col gap-4 border-t border-ink-300 pt-6">
+          <h2 className="text-sm font-semibold text-ink-900">Clés FeexPay du vendeur de test</h2>
+          <FeexPayKeysForm paymentLinkId={link} savedAt={feexpay?.savedAt ?? null} action={saveTestFeexPay} />
         </section>
       </>
     )

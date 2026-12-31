@@ -51,6 +51,12 @@ describe.skipIf(SKIP)('upsertTransaction — concurrent integration (real DB)', 
       .from('gateways')
       .insert({ code: gatewayCode, name: 'Integration Test Gateway' })
     if (gwErr) throw gwErr
+    // What the gateway can do (0040): required before any method strategy.
+    const { error: gsErr } = await db.from('gateway_strategies').insert([
+      { gateway_code: gatewayCode, strategy: 'direct', initiation_mode: 'create_then_capture' },
+      { gateway_code: gatewayCode, strategy: 'widget', initiation_mode: 'create_then_capture' },
+    ])
+    if (gsErr) throw gsErr
 
     // 2. Auth user → account → space → offer → payment_link → customer → session
     const { data: authData, error: authErr } = await db.auth.admin.createUser({

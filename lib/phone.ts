@@ -52,9 +52,18 @@ export function normalizePhoneNumber(raw: string, rules: CountryPhoneRules): Nor
 /**
  * The number as one gateway accepts it in direct collection, computed just
  * before the request: a gateway that does not take the national prefix gets
- * the number without it.
+ * the number without it, one that expects the dialing code gets it first.
  */
-export function phoneForGateway(national: string, rules: CountryPhoneRules, gateway: { keepsNationalPrefix: boolean }): string {
+export function phoneForGateway(
+  national: string,
+  rules: CountryPhoneRules,
+  gateway: { keepsNationalPrefix: boolean; includesDialCode?: boolean },
+): string {
+  const local = localNumber(national, rules, gateway)
+  return gateway.includesDialCode && rules.dialCode !== null ? rules.dialCode + local : local
+}
+
+function localNumber(national: string, rules: CountryPhoneRules, gateway: { keepsNationalPrefix: boolean }): string {
   if (gateway.keepsNationalPrefix || rules.legacyPrefix === null || rules.numberLength === null) return national
   return national.length === rules.numberLength && national.startsWith(rules.legacyPrefix)
     ? national.slice(rules.legacyPrefix.length)

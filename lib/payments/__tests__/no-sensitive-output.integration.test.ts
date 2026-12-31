@@ -65,8 +65,7 @@ describe.skipIf(SKIP)('no sensitive data in any output — complete journey (aud
         throw new FedaPayApiError('FedaPay POST /mtn_open failed: HTTP 422', 422, ['phone_number'], {
           httpStatus: 422,
           code: null,
-          message: `Numéro ${PHONE} refusé pour ${EMAIL}`,
-          fields: [{ name: 'phone_number', messages: [`${PHONE} invalide`] }],
+          fields: ['phone_number'],
         })
       }
     },
@@ -85,6 +84,12 @@ describe.skipIf(SKIP)('no sensitive data in any output — complete journey (aud
     const ts = Date.now()
     gatewayCode = `test_gw_pii_${ts}`
     if ((await db.from('gateways').insert({ code: gatewayCode, name: 'Integration Test Gateway (pii)' })).error) throw new Error('gateway')
+    // What the gateway can do (0040): required before any method strategy.
+    const { error: gsErr } = await db.from('gateway_strategies').insert([
+      { gateway_code: gatewayCode, strategy: 'direct', initiation_mode: 'create_then_capture' },
+      { gateway_code: gatewayCode, strategy: 'widget', initiation_mode: 'create_then_capture' },
+    ])
+    if (gsErr) throw gsErr
     registerWebhookSchema(gatewayCode, fedapayWebhookSchema)
     const { data: pm } = await db.from('payment_methods').insert({ name: `Test method pii ${ts}`, country_code: 'BJ' }).select('id').single()
     methodId = pm.id

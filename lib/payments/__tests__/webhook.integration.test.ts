@@ -70,6 +70,12 @@ describe.skipIf(SKIP)('handleGatewayWebhook — real DB, simulated gateway', () 
 
     const { error: gwErr } = await db.from('gateways').insert({ code: gatewayCode, name: 'Integration Test Gateway (webhook)' })
     if (gwErr) throw gwErr
+    // What the gateway can do (0040): required before any method strategy.
+    const { error: gsErr } = await db.from('gateway_strategies').insert([
+      { gateway_code: gatewayCode, strategy: 'direct', initiation_mode: 'create_then_capture' },
+      { gateway_code: gatewayCode, strategy: 'widget', initiation_mode: 'create_then_capture' },
+    ])
+    if (gsErr) throw gsErr
     const { data: authData, error: authErr } = await db.auth.admin.createUser({
       email: `test-wh-${ts}@siopay-integration.test`,
       password: 'unused-test-password',
@@ -304,13 +310,14 @@ describe.skipIf(SKIP)('handleGatewayWebhook — real DB, simulated gateway', () 
       const { row: sibling } = await upsertTransaction({ session_id: w.session_id, space_id: spaceId, external_id: String(900_000_000 + Math.floor(Math.random() * 99_999_999)), gateway_credential_id: credentialId, amount: 100, currency: 'XOF' })
       reported = { status: 'succeeded', money: MONEY }
       await handleGatewayWebhook(gatewayCode, event('transaction.approved', winner.externalId), deferDeps())
-      expect((await db.from('transactions').select('payment_status').eq('id', sibling.id).single()).data.payment_status).toBe('expired')
+      // Expired by polling after its own GET (31 Dec): written here directly.
+      await writeTransactionStatus(sibling.id, TransactionStatus.pending, 'expire')
 
       reported = { status: 'processing', money: MONEY }
-      await handleGatewayWebhook(gatewayCode, event('transaction.updated', sibling.external_id), deferDeps())
+      await handleGatewayWebhook(gatewayCode, event('transaction.updated', String(sibling.external_id)), deferDeps())
       reported = { status: 'succeeded', money: MONEY }
       vi.mocked(Sentry.captureMessage).mockClear()
-      expect((await handleGatewayWebhook(gatewayCode, event('transaction.approved', sibling.external_id), deferDeps())).decision).toBe('throttled_deferred')
+      expect((await handleGatewayWebhook(gatewayCode, event('transaction.approved', String(sibling.external_id)), deferDeps())).decision).toBe('throttled_deferred')
       await settle()
 
       expect((await db.from('transactions').select('payment_status').eq('id', sibling.id).single()).data.payment_status).toBe('succeeded')

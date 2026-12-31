@@ -2,8 +2,11 @@ import { createServerClient } from '@/lib/db/client'
 
 export type CaptureStrategy = 'direct' | 'widget' | 'redirect'
 
+export type InitiationMode = 'create_then_capture' | 'single_call'
+
 export interface ResolvedCapture {
-  strategy: CaptureStrategy
+  /** Null: the method is known but cannot be offered (disabled, and no widget to fall back on). */
+  strategy: CaptureStrategy | null
   /** The method's identifier at the gateway (capabilities); null if the gateway has no capability for it. */
   gatewayMethodCode: string | null
 }
@@ -36,19 +39,20 @@ const asArray = <T>(value: T | T[] | null | undefined): T[] => (value == null ? 
  * 9 Dec): vendor preference if the admin allows it → admin policy → widget if
  * possible. Driven by data only (capabilities, policy, preference): no country
  * or operator name here. The database already refuses any strategy outside
- * the capabilities; a disabled method only loses direct capture — the widget
- * is never restricted.
+ * the capabilities. A disabled method loses direct capture and redirection;
+ * the widget is never restricted. Null when nothing is left (decision of 24
+ * Dec: a disabled method never falls back on a widget that does not exist).
  */
-export function decideCaptureStrategy(possible: ReadonlySet<CaptureStrategy>, policy: Policy | null, preference: string | null): CaptureStrategy {
+export function decideCaptureStrategy(possible: ReadonlySet<CaptureStrategy>, policy: Policy | null, preference: string | null): CaptureStrategy | null {
   let chosen: CaptureStrategy | null = null
   if (policy) {
     if (policy.allow_vendor_preference) chosen = (preference as CaptureStrategy | null) ?? null
     chosen ??= policy.strategy as CaptureStrategy
-    // Disabling a method blocks direct capture only.
-    if (chosen === 'direct' && !policy.is_enabled) chosen = null
+    if (chosen !== 'widget' && !policy.is_enabled) chosen = null
   }
   if (chosen && possible.has(chosen)) return chosen
-  return possible.has('widget') || !possible.has('redirect') ? 'widget' : 'redirect'
+  if (possible.has('widget')) return 'widget'
+  return !policy && possible.has('redirect') ? 'redirect' : null
 }
 
 /**
@@ -89,4 +93,15 @@ export async function resolveCaptureStrategy(gatewayCode: string, paymentMethodI
   const [resolved] = await resolveCaptureStrategies(gatewayCode, spaceId, { paymentMethodIds: [paymentMethodId] })
   if (!resolved) return { strategy: 'widget', gatewayMethodCode: null }
   return { strategy: resolved.strategy, gatewayMethodCode: resolved.gatewayMethodCode }
+}
+
+/**
+ * What the gateway itself can do, and how each strategy starts a payment
+ * (gateway_strategies, 0040). No `widget` entry: the gateway has no widget.
+ */
+export async function loadGatewayStrategies(gatewayCode: string): Promise<ReadonlyMap<CaptureStrategy, InitiationMode>> {
+  const db = createServerClient()
+  const { data, error } = await db.from('gateway_strategies').select('strategy, initiation_mode').eq('gateway_code', gatewayCode)
+  if (error) throw error
+  return new Map(data.map((row) => [row.strategy as CaptureStrategy, row.initiation_mode as InitiationMode]))
 }

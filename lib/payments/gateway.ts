@@ -1,8 +1,12 @@
+import { maskPersonalData } from '@/lib/observability/safe-error'
 import type { FailureReason, Money } from './types'
 
 // Contract every payment gateway implements (PRD §4 "Abstraction des
 // passerelles"). Business code receives a PaymentGateway, never imports an
-// implementation directly — adding a gateway in S5 must not touch this file.
+// implementation directly. Two ways to start a payment (decision of 24 Dec),
+// declared as DATA per gateway and strategy (gateway_strategies, 0040):
+//   create_then_capture: initiatePayment, then the widget or captureDirect;
+//   single_call: one request does everything (`singleCall`).
 //
 // No verifyWebhookSignature / parseWebhookPayload here, unlike the first draft
 // in PLAN.md S4: since S3 the webhook is only a trigger, never a source of
@@ -53,17 +57,32 @@ export interface DirectCaptureParams {
 }
 
 /**
- * What a gateway said when it refused a request (4xx), secrets masked.
- * Shown on the TEST PAGE only (decision of 21 Dec) — never in the real
- * checkout, never logged: its messages may quote buyer data. Logs keep the
- * status, the code and the field NAMES.
+ * What is kept of a gateway's refusal (4xx). Never its free text (decision of
+ * 29 Dec): a sentence can quote the buyer in any form, and no mask catches
+ * them all (an 8-digit number, a name, our own transaction id).
  */
 export interface GatewayRefusal {
   httpStatus: number
   /** The gateway's own error code, when it sends one. */
   code: string | null
-  message: string | null
-  fields: { name: string; messages: string[] }[]
+  /** NAMES of the refused fields, for the journal. */
+  fields: string[]
+}
+
+/** The only two facts of a refusal the TEST PAGE receives (decision of 29 Dec) — never the real checkout. */
+export type TestDiagnostic = Pick<GatewayRefusal, 'httpStatus' | 'code'>
+
+export function testDiagnosticOf(err: unknown): TestDiagnostic | null {
+  const refusal = gatewayRefusalOf(err)
+  return refusal && { httpStatus: refusal.httpStatus, code: refusal.code }
+}
+
+const ERROR_CODE = /^[A-Za-z]+(?:_[A-Za-z0-9]+)*$/
+
+/** An error code sent by a gateway, or null if it is not shaped like one (sentence, number, key, UUID). */
+export function errorCode(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > 100 || !ERROR_CODE.test(value)) return null
+  return /\d{4}/.test(value) || maskPersonalData(value) !== value ? null : value
 }
 
 /** The refusal a gateway error carries, if any (gateway errors expose it as `refusal`). */
@@ -71,6 +90,33 @@ export function gatewayRefusalOf(err: unknown): GatewayRefusal | null {
   if (!err || typeof err !== 'object' || !('refusal' in err)) return null
   const refusal = err.refusal
   return refusal && typeof refusal === 'object' && 'httpStatus' in refusal ? (refusal as GatewayRefusal) : null
+}
+
+/** One request that creates the payment AND rings the buyer's phone. */
+export interface SingleCallParams {
+  /** Our transactions.id: sent along, the only way back to a payment whose reference was lost. */
+  transactionId: string
+  money: Money
+  description: string
+  /** The method's identifier at the gateway (gateway_methods.gateway_method_code). */
+  gatewayMethodCode: string
+  phone: { number: string; country: string }
+}
+
+/**
+ * - `found`: a payment carries our id and matches the attempt in every respect
+ *   (our id, amount, currency, vendor account); `status` is what the SAME
+ *   authenticated answer says of it, null when it is not a known status;
+ * - `none`: the gateway states that no payment carries our id;
+ * - `mismatch`: one carries our id but differs (already alerted): never attached.
+ */
+export type ReferenceSearch = { result: 'found'; externalId: string; status: NormalizedStatus['status'] | null } | { result: 'none' } | { result: 'mismatch' }
+
+export interface SingleCallPayments {
+  /** Rings a real phone — called once per attempt, never resent, whatever the outcome. */
+  requestPayment(params: SingleCallParams): Promise<{ externalId: string }>
+  /** Authenticated search by our id. Throws when the gateway gives no clear answer. */
+  findReference(params: { transactionId: string; money: Money }): Promise<ReferenceSearch>
 }
 
 export interface PaymentGateway {
@@ -84,6 +130,8 @@ export interface PaymentGateway {
    * real prompt — called once per attempt, never retried, never on reopen.
    */
   captureDirect(params: DirectCaptureParams): Promise<void>
+  /** Only for a gateway declared `single_call` for at least one strategy. */
+  readonly singleCall?: SingleCallPayments
   /**
    * Authenticated status lookup — the same call serves webhook and polling.
    * Returns null when no trustworthy status can be produced (unknown reference,

@@ -40,7 +40,7 @@ function loadFedaPay(): Promise<FedaPayGlobal> {
  * it is never read beyond its reason, compared to FedaPay's own constants.
  */
 export async function openFedaPayWidget(params: {
-  transactionId: string
+  gatewayTransactionId: string
   publicKey: string
   onClosed: (completed: boolean) => void
 }): Promise<void> {
@@ -49,7 +49,7 @@ export async function openFedaPayWidget(params: {
     public_key: params.publicKey,
     // Always live (decision of 21 Dec): no test mode is ever opened.
     environment: 'live',
-    transaction: { id: Number(params.transactionId) },
+    transaction: { id: Number(params.gatewayTransactionId) },
     onComplete: (response) => {
       const reason = (response as { reason?: unknown } | null)?.reason
       params.onClosed(reason === FedaPay.CHECKOUT_COMPLETED)

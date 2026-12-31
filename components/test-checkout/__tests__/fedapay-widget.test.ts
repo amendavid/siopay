@@ -13,7 +13,7 @@ afterEach(() => {
   delete window.FedaPay
 })
 
-const params = { transactionId: '114700955', publicKey: 'pk_live_vendor' }
+const params = { gatewayTransactionId: '114700955', publicKey: 'pk_live_vendor' }
 
 describe('openFedaPayWidget', () => {
   it('opens the widget with the transaction id ALONE, the public key and environment live — never an amount, a description or a sandbox', async () => {
