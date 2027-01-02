@@ -63,7 +63,7 @@ export default async function TestCheckoutPage({
         </section>
         <section className="flex flex-col gap-4 border-t border-ink-300 pt-6">
           <h2 className="text-sm font-semibold text-ink-900">Clés PayDunya du vendeur de test</h2>
-          <PayDunyaKeysForm paymentLinkId={link} savedAt={paydunya?.savedAt ?? null} action={saveTestPayDunya} />
+          <PayDunyaKeysForm paymentLinkId={link} savedAt={paydunya?.savedAt ?? null} wellFormed={paydunya?.wellFormed ?? null} action={saveTestPayDunya} />
         </section>
       </>
     )

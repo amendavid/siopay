@@ -4,6 +4,8 @@ import type { NormalizedStatus } from '@/lib/payments/gateway'
 // test_private_... keys, both unknown here.
 export const PAYDUNYA_API_BASE_URL = 'https://app.paydunya.com/api/v1'
 export const PAYDUNYA_LIVE_PRIVATE_KEY_PREFIX = 'live_private_'
+/** Characters of the three keys: they travel in HTTP headers. */
+export const PAYDUNYA_KEY = /^[A-Za-z0-9_-]{1,200}$/
 
 // V1: XOF only, checked BEFORE the call: PayDunya never names a currency,
 // neither in the request nor in the status answer (proven 31 Dec).

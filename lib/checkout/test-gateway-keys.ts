@@ -2,7 +2,7 @@ import { createServerClient } from '@/lib/db/client'
 import { decryptJson, encryptJson, fromBytea, toBytea } from '@/lib/crypto/encrypt'
 import { FEDAPAY_LIVE_KEY_PREFIXES, FEDAPAY_SANDBOX_KEY_PREFIXES } from '@/lib/payments/gateways/fedapay/config'
 import { FEEXPAY_LIVE_KEY_PREFIX } from '@/lib/payments/gateways/feexpay/config'
-import { PAYDUNYA_LIVE_PRIVATE_KEY_PREFIX } from '@/lib/payments/gateways/paydunya/config'
+import { PAYDUNYA_KEY, PAYDUNYA_LIVE_PRIVATE_KEY_PREFIX } from '@/lib/payments/gateways/paydunya/config'
 import { TestCheckoutError } from './test-checkout'
 
 /**
@@ -65,16 +65,14 @@ export interface PayDunyaKeys {
   token: string
 }
 
-const PLAIN_KEY = /^[A-Za-z0-9_-]{1,200}$/
-
 /** Live private key only (live_private_): the sandbox one (test_private_…) is refused. */
 export function parsePayDunyaKeys(raw: { masterKey?: string; privateKey?: string; token?: string }): { ok: true; keys: PayDunyaKeys } | { ok: false; field: keyof PayDunyaKeys } {
   const masterKey = cleaned(raw.masterKey)
   const privateKey = cleaned(raw.privateKey)
   const token = cleaned(raw.token)
-  if (!PLAIN_KEY.test(masterKey)) return { ok: false, field: 'masterKey' }
+  if (!PAYDUNYA_KEY.test(masterKey)) return { ok: false, field: 'masterKey' }
   if (!isLiveKey(privateKey, PAYDUNYA_LIVE_PRIVATE_KEY_PREFIX)) return { ok: false, field: 'privateKey' }
-  if (!PLAIN_KEY.test(token)) return { ok: false, field: 'token' }
+  if (!PAYDUNYA_KEY.test(token)) return { ok: false, field: 'token' }
   return { ok: true, keys: { masterKey, privateKey, token } }
 }
 
@@ -163,12 +161,24 @@ export interface TestGatewayKeysStatus {
   savedAt: string
   /** FedaPay: prefix and length of the stored public key; null for the others (no public key), or when this deployment cannot decrypt it. Never the key. */
   publicKey: { prefix: string; length: number } | null
+  /** PayDunya only: every stored key has the expected characters; null when this deployment cannot decrypt them. Never a key. */
+  wellFormed?: boolean | null
 }
 
 /** The public key's documented prefix (or its first characters) and its length. */
 function shapeOf(key: string): { prefix: string; length: number } {
   const prefix = key.startsWith(FEDAPAY_LIVE_KEY_PREFIXES.publicKey) ? FEDAPAY_LIVE_KEY_PREFIXES.publicKey : key.slice(0, 3)
   return { prefix, length: key.length }
+}
+
+async function payDunyaKeysWellFormed(encrypted: string): Promise<boolean | null> {
+  try {
+    const stored = await decryptJson<Record<string, unknown>>(fromBytea(encrypted))
+    const keys = [stored.master_key, stored.private_key, stored.token]
+    return keys.every((key) => typeof key === 'string' && PAYDUNYA_KEY.test(key)) && String(stored.private_key).startsWith(PAYDUNYA_LIVE_PRIVATE_KEY_PREFIX)
+  } catch {
+    return null
+  }
 }
 
 /** "Saved on …" and the public key's shape, decrypted here with this deployment's ENCRYPTION_KEY. */
@@ -186,7 +196,10 @@ export async function loadTestGatewayKeysStatus(paymentLinkId: string): Promise<
     .maybeSingle()
   if (error) throw dbError('credential lookup', error)
   if (!credential) return null
-  if (credential.gateway === 'feexpay' || credential.gateway === 'paydunya') return { gateway: credential.gateway, savedAt: credential.updated_at, publicKey: null }
+  if (credential.gateway === 'feexpay') return { gateway: 'feexpay', savedAt: credential.updated_at, publicKey: null }
+  if (credential.gateway === 'paydunya') {
+    return { gateway: 'paydunya', savedAt: credential.updated_at, publicKey: null, wellFormed: await payDunyaKeysWellFormed(credential.credentials_encrypted) }
+  }
   if (credential.gateway !== 'fedapay') return null
 
   let publicKey: TestGatewayKeysStatus['publicKey'] = null

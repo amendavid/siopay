@@ -7,6 +7,8 @@ import { fieldClass, SAVED_AT_FORMAT, type GatewayKeysFormState } from './Gatewa
 interface PayDunyaKeysFormProps {
   paymentLinkId: string
   savedAt: string | null
+  /** Characters of the stored keys; null when they cannot be read here. */
+  wellFormed: boolean | null
   action: (state: GatewayKeysFormState, formData: FormData) => Promise<GatewayKeysFormState>
 }
 
@@ -17,7 +19,7 @@ const FIELDS = [
 ] as const
 
 /** The three PayDunya LIVE keys of the test vendor. Write-only: the fields are never prefilled. */
-export function PayDunyaKeysForm({ paymentLinkId, savedAt, action }: PayDunyaKeysFormProps) {
+export function PayDunyaKeysForm({ paymentLinkId, savedAt, wellFormed, action }: PayDunyaKeysFormProps) {
   const [state, formAction, pending] = useActionState(action, { error: null, savedAt: null })
   const lastSaved = state.savedAt ?? savedAt
 
@@ -26,6 +28,11 @@ export function PayDunyaKeysForm({ paymentLinkId, savedAt, action }: PayDunyaKey
       <input type="hidden" name="link" value={paymentLinkId} />
 
       {lastSaved && <p className="text-sm text-ink-700">{`Clés PayDunya enregistrées le ${SAVED_AT_FORMAT.format(new Date(lastSaved))} (UTC).`}</p>}
+      {savedAt && !state.savedAt && (
+        <p className="text-sm text-ink-700">
+          Format des clés enregistrées : {wellFormed === null ? 'illisible sur ce déploiement' : wellFormed ? 'conforme' : 'non conforme'}.
+        </p>
+      )}
 
       {FIELDS.map(({ name, label }) => (
         <label key={name} className="flex flex-col gap-1 text-sm text-ink-700">
