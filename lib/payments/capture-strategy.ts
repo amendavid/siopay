@@ -105,3 +105,15 @@ export async function loadGatewayStrategies(gatewayCode: string): Promise<Readon
   if (error) throw error
   return new Map(data.map((row) => [row.strategy as CaptureStrategy, row.initiation_mode as InitiationMode]))
 }
+
+/**
+ * Domain of the page where the gateway lists the payment methods itself: it
+ * serves "Autre moyen de paiement" when the gateway has no widget (decision of
+ * 31 Dec). Null: no such page, that choice is hidden and refused (FeexPay).
+ */
+export async function loadHostedPageDomain(gatewayCode: string): Promise<string | null> {
+  const db = createServerClient()
+  const { data, error } = await db.from('gateway_strategies').select('hosted_page_domain').eq('gateway_code', gatewayCode).eq('strategy', 'redirect').maybeSingle()
+  if (error) throw error
+  return data?.hosted_page_domain ?? null
+}

@@ -17,6 +17,8 @@ export type GatewayAnomaly =
   | 'unknown_failure_code'
   | 'unknown_reported_method'
   | 'unexpected_payment_url' // a direct payment answered with a link to open
+  | 'payment_link_blocked' // no usable link to redirect to: missing, malformed or not HTTPS
+  | 'unknown_payment_domain' // redirected all the same, the list of domains is to be updated
 
 export interface GatewayAnomalyLine {
   gateway: string
@@ -27,6 +29,8 @@ export interface GatewayAnomalyLine {
   gatewayErrorCode: string | null
   /** What differs or was contested: field NAMES only. */
   fields?: string[]
+  /** Host of a payment link, never the link. */
+  domain?: string
   transactionId: string | null
   externalId: string | null
   sessionId?: string

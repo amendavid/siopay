@@ -3,11 +3,12 @@ import { notFound } from 'next/navigation'
 import { IdentityForm } from '@/components/test-checkout/IdentityForm'
 import { PaymentStep } from '@/components/test-checkout/PaymentStep'
 import { FeexPayKeysForm } from '@/components/test-checkout/FeexPayKeysForm'
+import { PayDunyaKeysForm } from '@/components/test-checkout/PayDunyaKeysForm'
 import { GatewayKeysForm } from '@/components/test-checkout/GatewayKeysForm'
 import { isTestCheckoutEnabled, listCountries, loadTestCheckout } from '@/lib/checkout/test-checkout'
 import { loadTestGatewayKeysStatus } from '@/lib/checkout/test-gateway-keys'
 import { timed } from '@/lib/checkout/timing'
-import { saveTestFeexPay, saveTestKeys, startTestSession, updateTestContact } from './actions'
+import { saveTestFeexPay, saveTestKeys, saveTestPayDunya, startTestSession, updateTestContact } from './actions'
 
 // S4 test page, removed in S7. Off unless ENABLE_TEST_CHECKOUT=1, never on the
 // production deployment.
@@ -37,7 +38,7 @@ export default async function TestCheckoutPage({
           action={updateTestContact}
         />
       ) : view.status === 'ouverte' || view.status === 'reussie' ? (
-        <PaymentStep sessionId={session} title={view.title} price={view.price} directChoices={view.directChoices} widgetAvailable={view.widgetAvailable} phone={view.phone} />
+        <PaymentStep sessionId={session} title={view.title} price={view.price} choices={view.choices} otherMeans={view.otherMeans} nameRequired={view.nameRequired} redirectPending={view.redirectPending} phone={view.phone} />
       ) : (
         <p className="text-ink-700">Cette session de paiement est close.</p>
       )
@@ -45,10 +46,11 @@ export default async function TestCheckoutPage({
     const [countries, keys] = await Promise.all([listCountries(), loadTestGatewayKeysStatus(link)])
     const fedapay = keys?.gateway === 'fedapay' ? keys : null
     const feexpay = keys?.gateway === 'feexpay' ? keys : null
+    const paydunya = keys?.gateway === 'paydunya' ? keys : null
     content = (
       <>
         <p className="text-sm text-ink-700">
-          Passerelle utilisée : {feexpay ? 'FeexPay' : fedapay ? 'FedaPay' : 'aucune'}. Enregistrer les clés d&apos;une passerelle la rend active.
+          Passerelle utilisée : {paydunya ? 'PayDunya' : feexpay ? 'FeexPay' : fedapay ? 'FedaPay' : 'aucune'}. Enregistrer les clés d&apos;une passerelle la rend active.
         </p>
         <IdentityForm paymentLinkId={link} countries={countries} action={startTestSession} />
         <section className="flex flex-col gap-4 border-t border-ink-300 pt-6">
@@ -58,6 +60,10 @@ export default async function TestCheckoutPage({
         <section className="flex flex-col gap-4 border-t border-ink-300 pt-6">
           <h2 className="text-sm font-semibold text-ink-900">Clés FeexPay du vendeur de test</h2>
           <FeexPayKeysForm paymentLinkId={link} savedAt={feexpay?.savedAt ?? null} action={saveTestFeexPay} />
+        </section>
+        <section className="flex flex-col gap-4 border-t border-ink-300 pt-6">
+          <h2 className="text-sm font-semibold text-ink-900">Clés PayDunya du vendeur de test</h2>
+          <PayDunyaKeysForm paymentLinkId={link} savedAt={paydunya?.savedAt ?? null} wellFormed={paydunya?.wellFormed ?? null} action={saveTestPayDunya} />
         </section>
       </>
     )

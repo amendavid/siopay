@@ -15,6 +15,7 @@ export type CaptureOutcome = 'rejected' | 'uncertain'
 export function classifyCaptureError(err: unknown): CaptureOutcome {
   // Refused locally, before any request: nothing can have reached the phone.
   if ((err as { notSent?: unknown } | null)?.notSent === true) return 'rejected'
+  if (isKeyRefusal(err)) return 'rejected'
   const status = (err as { status?: unknown } | null)?.status
   if (typeof status !== 'number') return 'uncertain'
   // 408: the gateway gave up waiting for us — it may still have acted.
@@ -27,7 +28,11 @@ export function classifyCaptureError(err: unknown): CaptureOutcome {
  * not even authenticated, so nothing can have been created. HTTP 401 only —
  * proven live for FeexPay (INVALID_API_KEY, API_KEY_BLOCKED). A 403 stays an
  * ordinary refusal: never seen for a refused key.
+ *
+ * A gateway that says it another way (PayDunya: HTTP 200 and its own code)
+ * marks its error `keysRefused` (decision of 31 Dec).
  */
 export function isKeyRefusal(err: unknown): boolean {
-  return (err as { status?: unknown } | null)?.status === 401
+  const e = err as { status?: unknown; keysRefused?: unknown } | null
+  return e?.status === 401 || e?.keysRefused === true
 }

@@ -18,7 +18,7 @@ const VENDOR = {
   spaceName: 'Vendeur de test S4',
   spaceSlug: 'vendeur-test-s4',
   offerTitle: 'Offre de test S4',
-  price: 100,
+  price: 200, // PayDunya's minimum
   linkTitle: 'Paiement de test S4',
   linkSlug: 'paiement-test-s4',
 }

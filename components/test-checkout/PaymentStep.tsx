@@ -5,23 +5,27 @@ import { Button } from '@/components/ui/button'
 import { FEE_DISCLAIMER } from '@/lib/checkout/fee-disclaimer'
 import { openFedaPayWidget } from './fedapay-widget'
 
-type Phase = 'choose' | 'awaiting' | 'verifying' | 'paid'
+type Phase = 'choose' | 'awaiting' | 'redirected' | 'verifying' | 'paid'
 
 interface PaymentStepProps {
   sessionId: string
   title: string
   price: { amount: number; currency: string }
-  /** Methods the server resolved to direct capture; the widget covers the rest. */
-  directChoices: { paymentMethodId: string; name: string }[]
-  /** False: the gateway has no widget, "Autre moyen de paiement" is hidden (and refused by the server). */
-  widgetAvailable: boolean
+  /** Methods the server offers; `redirects`: a page or an application opens. */
+  choices: { paymentMethodId: string; name: string; redirects: boolean }[]
+  /** What "Autre moyen de paiement" opens; null: hidden (and refused by the server). */
+  otherMeans: 'widget' | 'page' | null
+  /** The gateway asks for the buyer's name: sent with the attempt, kept nowhere. */
+  nameRequired: boolean
+  /** The last attempt is a redirection still undecided (page reloaded). */
+  redirectPending: boolean
   phone: { number: string; country: string } | null
 }
 
 const POLL_MS = 5_000
 
 const ERRORS: Record<string, string> = {
-  capture_rejected: "La demande a été refusée par l'opérateur ou la passerelle. Vous pouvez réessayer.",
+  capture_rejected: "La demande a été refusée par l'opérateur ou la passerelle. Choisissez un autre moyen ou réessayez.",
   initiation_rejected: 'La passerelle a refusé de créer le paiement. Vous pouvez réessayer.',
   invalid_phone: 'Numéro de téléphone ou pays invalide pour ce moyen de paiement.',
   new_attempt_required: "La demande précédente n'a pas abouti. Vous pouvez faire une nouvelle tentative.",
@@ -50,6 +54,30 @@ function gatewayErrorFrom(body: Record<string, unknown>): GatewayError | null {
   return { httpStatus: e.httpStatus, code: typeof e.code === 'string' ? e.code : null }
 }
 
+interface Links {
+  url: string
+  mobileUrl: string | null
+}
+
+function linksFrom(body: Record<string, unknown>): Links | null {
+  const r = body.redirect as Partial<Links> | undefined
+  return typeof r?.url === 'string' ? { url: r.url, mobileUrl: typeof r.mobileUrl === 'string' ? r.mobileUrl : null } : null
+}
+
+const isPhone = () => /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
+
+/** The application on a phone, the page (or its QR code) on a computer. */
+const linkForDevice = (links: Links) => (links.mobileUrl && isPhone() ? links.mobileUrl : links.url)
+
+/** Opened during the click, or the browser blocks it; it gets its address once the server answered. Null if blocked: the link stays on the page. */
+function openTab(): Window | null {
+  const tab = window.open('', '_blank')
+  if (!tab) return null
+  tab.opener = null
+  tab.document.title = 'Ouverture du paiement…'
+  return tab
+}
+
 async function readJson(res: Response): Promise<Record<string, unknown>> {
   if (res.status === 204) return {}
   return res.json().catch(() => ({}))
@@ -61,8 +89,10 @@ async function readJson(res: Response): Promise<Record<string, unknown>> {
  * no delay, the server never blocks). Amount, strategy and status are all
  * decided server-side; nothing from the widget's onComplete is sent.
  */
-export function PaymentStep({ sessionId, title, price, directChoices, widgetAvailable, phone }: PaymentStepProps) {
-  const [phase, setPhase] = useState<Phase>('choose')
+export function PaymentStep({ sessionId, title, price, choices, otherMeans, nameRequired, redirectPending, phone }: PaymentStepProps) {
+  const [phase, setPhase] = useState<Phase>(redirectPending ? 'redirected' : 'choose')
+  const [links, setLinks] = useState<Links | null>(null)
+  const [customerName, setCustomerName] = useState('')
   const [notice, setNotice] = useState<string | null>(null)
   const [gatewayError, setGatewayError] = useState<GatewayError | null>(null)
   const [busy, setBusy] = useState(false)
@@ -74,20 +104,26 @@ export function PaymentStep({ sessionId, title, price, directChoices, widgetAvai
     if (res.ok && body.alreadyPaid) {
       setPhase('paid')
       setNotice(null)
+    } else if (res.ok && linksFrom(body)) {
+      setLinks(linksFrom(body))
     } else if (!res.ok && typeof body.error === 'string' && body.error !== 'payment_unavailable') {
       setNotice(noticeFor(body))
       setPhase('choose')
     }
   }, [base])
 
-  // While a phone confirmation is pending, ask the server for the status.
+  // While the payment is undecided, ask the server for the status.
   useEffect(() => {
-    if (phase !== 'awaiting') return
+    if (phase !== 'awaiting' && phase !== 'redirected') return
     const timer = setInterval(() => void checkStatus(), POLL_MS)
     return () => clearInterval(timer)
   }, [phase, checkStatus])
 
-  async function startAttempt(choice: { paymentMethodId: string } | null) {
+  async function startAttempt(choice: PaymentStepProps['choices'][number] | null) {
+    const name = customerName.trim()
+    if (choice && nameRequired && name.length < 2) return setNotice('Indiquez votre nom complet.')
+    const tab = choice?.redirects || (!choice && otherMeans === 'page') ? openTab() : null
+    let opened = false
     setBusy(true)
     setNotice(null)
     setGatewayError(null)
@@ -97,7 +133,9 @@ export function PaymentStep({ sessionId, title, price, directChoices, widgetAvai
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           attemptKey: crypto.randomUUID(),
-          ...(choice ? { paymentMethodId: choice.paymentMethodId, ...(phone ? { phone } : {}) } : {}),
+          ...(choice ? { paymentMethodId: choice.paymentMethodId } : {}),
+          ...(phone && (choice || otherMeans === 'page') ? { phone } : {}),
+          ...(choice && nameRequired ? { customerName: name } : {}),
         }),
       })
       const body = await readJson(res)
@@ -105,6 +143,16 @@ export function PaymentStep({ sessionId, title, price, directChoices, widgetAvai
       if (res.ok && body.alreadyPaid) return setPhase('paid')
       if (res.ok && body.verificationInProgress) return setPhase('verifying')
       if (res.ok && body.awaitingConfirmation) return setPhase('awaiting')
+      const received = res.ok ? linksFrom(body) : null
+      if (received) {
+        setLinks(received)
+        setPhase('redirected')
+        if (tab) {
+          opened = true
+          tab.location.replace(linkForDevice(received))
+        }
+        return
+      }
       if (res.ok && typeof body.gatewayTransactionId === 'string' && typeof body.publicKey === 'string') {
         setPhase('choose')
         await openFedaPayWidget({
@@ -124,6 +172,7 @@ export function PaymentStep({ sessionId, title, price, directChoices, widgetAvai
     } catch {
       setNotice(GENERIC_ERROR)
     } finally {
+      if (!opened) tab?.close()
       setBusy(false)
     }
   }
@@ -153,6 +202,28 @@ export function PaymentStep({ sessionId, title, price, directChoices, widgetAvai
               </p>
             </div>
           )}
+          {phase === 'redirected' && (
+            <div role="status" className="flex flex-col gap-2 rounded-md border border-ink-300 p-3 text-ink-900">
+              <p>Vérification en cours.</p>
+              <p className="text-sm text-ink-700">
+                Terminez le paiement dans la page ou l&apos;application qui s&apos;est ouverte. Si vous avez déjà payé, patientez : la
+                confirmation peut prendre quelques minutes et cette page se met à jour toute seule.
+              </p>
+              {links && (
+                <a href={linkForDevice(links)} target="_blank" rel="noopener noreferrer" className="text-sm text-brand-600 underline">
+                  Ouvrir la page de paiement
+                </a>
+              )}
+              {links?.mobileUrl && linkForDevice(links) !== links.url && (
+                <a href={links.url} target="_blank" rel="noopener noreferrer" className="text-sm text-brand-600 underline">
+                  Payer avec le QR code
+                </a>
+              )}
+              <Button variant="outline" onClick={() => setPhase('choose')}>
+                Choisir un autre moyen
+              </Button>
+            </div>
+          )}
           {phase === 'verifying' && (
             <div role="status" className="rounded-md border border-ink-300 p-3 text-ink-900">
               <p>Vérification en cours.</p>
@@ -176,8 +247,20 @@ export function PaymentStep({ sessionId, title, price, directChoices, widgetAvai
             </div>
           )}
 
-          <div className="flex flex-col gap-2">
-            {directChoices.map((choice) => (
+          {phase !== 'redirected' && nameRequired && (
+            <label className="flex flex-col gap-1 text-sm text-ink-700">
+              Nom complet
+              <input
+                value={customerName}
+                onChange={(e) => setCustomerName(e.target.value)}
+                autoComplete="name"
+                maxLength={100}
+                className="w-full rounded-md border border-ink-300 bg-white px-3 py-2 text-ink-900 focus:border-brand-500 focus:outline-none"
+              />
+            </label>
+          )}
+          {phase !== 'redirected' && <div className="flex flex-col gap-2">
+            {choices.map((choice) => (
               <Button
                 key={choice.paymentMethodId}
                 disabled={busy}
@@ -187,15 +270,15 @@ export function PaymentStep({ sessionId, title, price, directChoices, widgetAvai
                 {choice.name}
               </Button>
             ))}
-            {widgetAvailable && (
+            {otherMeans && (
               <Button variant="outline" disabled={busy} onClick={() => void startAttempt(null)}>
                 Autre moyen de paiement
               </Button>
             )}
-            {!widgetAvailable && directChoices.length === 0 && (
+            {!otherMeans && choices.length === 0 && (
               <p className="text-sm text-ink-700">Aucun moyen de paiement disponible pour ce pays.</p>
             )}
-          </div>
+          </div>}
           {/* Back to step 1 for this SAME session: new phone or country, new attempts (decision of 21 Dec). */}
           <a href={`/test-checkout?session=${sessionId}&edit=1`} className="text-sm text-brand-600 underline">
             Modifier mes informations

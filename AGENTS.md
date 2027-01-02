@@ -223,6 +223,8 @@ Quand Supabase sera installé :
 | `SUPABASE_ACCESS_TOKEN` | Token d'accès personnel Supabase, authentifie la CLI sans `supabase login` interactif | Oui — serveur/CLI uniquement |
 | `ENCRYPTION_KEY` | Chiffrement applicatif de toute colonne `credentials_encrypted` (`gateway_credentials`, `integrations`, et toute table future du même type — voir « Base de données (Supabase) ») via `libsodium-wrappers`, `lib/crypto/encrypt.ts`. Une sous-clé dédiée en est dérivée par HKDF pour l'empreinte des références de webhook inconnues (`lib/observability/reference-fingerprint.ts`, décision du 30 déc.) : changer la clé change ces empreintes, sans autre effet | Oui — variable d'environnement serveur uniquement, jamais en base, jamais commitée, jamais dans un fichier `.env*` versionné |
 | `CRON_SECRET` | Secret Bearer de `POST /api/cron/poll-payments` (polling autonome), comparé en temps constant. Même valeur que le secret Vault nommé lu par pg_cron + pg_net côté Supabase — valeur créée par le propriétaire dans Supabase et Vercel, jamais dans une migration ni dans le dépôt | Oui — serveur uniquement |
+| `VERCEL_PROJECT_PRODUCTION_URL`, `VERCEL_BRANCH_URL` | Fournies par Vercel. Adresse publique du déploiement (`lib/app-url.ts`) : webhook et page de retour envoyés avec chaque paiement (PayDunya) | Non |
+| `VERCEL_AUTOMATION_BYPASS_SECRET` | Fournie par Vercel quand un secret de contournement existe. Ajoutée à l'adresse du webhook **en préversion seulement** ; cette adresse n'est jamais journalisée | Oui |
 | `SUPABASE_PRODUCTION_REF` | Référence du projet Supabase de production. Lue par le garde-fou des tests d'intégration (`test/integration-target.ts`), qui refuse de démarrer si l'URL testée est celle de la production. Dans `.env.test.local` en local, variable de dépôt GitHub `SUPABASE_PRODUCTION_REF` en CI | Non (identifiant de projet) |
 
 **`.env.sentry-build-plugin` ne doit pas être commité.** Il contient le token d'auth Sentry. S'assurer qu'il est dans `.gitignore`.
@@ -269,7 +271,7 @@ Règles applicables à chaque contribution :
 |---|---|
 | FedaPay | https://docs.fedapay.com/fr/api-reference/introduction |
 | FeexPay | https://docs.feexpay.me/ (API v2) |
-| PayDunya | à ajouter à son arrivée (repli S5) |
+| PayDunya | https://developers.paydunya.com/doc/FR/http_json (facture, statut, webhook) et https://developers.paydunya.com/doc/FR/softpay (paiement direct ; ses exemples contiennent des coquilles : vérifier chaque nom de champ) |
 
 **FedaPay — widget (Checkout.js)** : la page officielle Checkout.js demande d'autoriser le domaine du site dans le compte FedaPay ; **prouvé en réel le 21 déc. : le widget fonctionne sur un domaine jamais déclaré** (préversion Vercel). Ne pas ajouter cette exigence. À l'ouverture, `checkout.js` soumet un formulaire POST (`site_domain`, `public_key`, `environment`, `transaction[id]`…) à `https://checkout.fedapay.com` dans une iframe ; « Modèle V1::Account non trouvé » = clé publique non reconnue (voir les faits prouvés).
 
@@ -302,11 +304,11 @@ Règles applicables à chaque contribution :
 - **Anciens numéros ivoiriens à 8 chiffres** : refusés en Direct, accepté par Amen le 28 déc. (10 chiffres depuis 2021).
 - **XOF uniquement** en V1 pour FeexPay, contrôlé par nous **avant** l'appel. La devise est **obligatoire** dans le GET : absente → vérification refusée, avec alerte.
 - **Notre id de transaction n'est jamais exposé au navigateur ni à l'acheteur** (au vendeur seulement), toutes passerelles confondues, avec un test de non-fuite. Dans la réponse du widget, l'id de la passerelle s'appelle `gatewayTransactionId`.
-- **« Autre moyen de paiement » est masqué** pour une passerelle sans widget (FeexPay), et refusé côté serveur.
+- **« Autre moyen de paiement »** s'affiche si la passerelle a un widget **ou une page hébergée** (PayDunya, décision du 31 déc.) ; il reste masqué pour FeexPay, et refusé côté serveur.
 - **Méthode désactivée** : jamais proposée chez une passerelle qui n'a pas de widget.
 - **Méthodes directes** (décision du 28 déc., remplace la décision 26) : MTN, Moov et Celtiis Bénin, TMoney et Moov Togo, MTN Côte d'Ivoire, soit 6 méthodes. **Toute méthode inscrite est ACTIVE par défaut, testée ou non** (règle du 9 déc. confirmée) : les paiements réels sur quelques méthodes prouvent l'architecture, le webhook ou le polling tranchent quelle que soit la méthode.
 - **Méthodes à OTP** (Coris, BMO, Orange Burkina) : non inscrites, faute de mode utilisable (code saisi chez nous, sans redirection possible chez FeexPay). Coris et BMO restent accessibles par le widget FedaPay. **Le Burkina n'est pas dans la V1.**
-- **Redirection de méthode** (Wave, Orange…) : dans S5, **en seconde tranche**, après le Direct. Brique générique : même chemin que la méthode 2, plus l'URL renvoyée au navigateur, la page de retour (elle ne croit rien, elle revérifie par GET) et la réouverture de la **même** URL. Méthodes (décision du 28 déc.) : Wave et Orange (Sénégal et Côte d'Ivoire), **Moov Côte d'Ivoire (`moov_ci`) et Yas Sénégal (`free_sn`)**, toutes actives par défaut ; les règles de numéro du Sénégal (+221) arrivent avec elles. Chaque essai est décrit à Amen et autorisé avant d'être lancé.
+- **Redirection de méthode** (Wave, Orange…) : dans S5, **en seconde tranche**, après le Direct. Brique générique, construite avec PayDunya le 31 déc. : le lien peut venir de la création, de la capture ou (à coder avec FeexPay) d'un appel unique ; l'URL est renvoyée au navigateur, avec la page de retour (elle ne croit rien, elle revérifie par GET) et la réouverture de la **même** URL. Méthodes (décision du 28 déc.) : Wave et Orange (Sénégal et Côte d'Ivoire), **Moov Côte d'Ivoire (`moov_ci`) et Yas Sénégal (`free_sn`)**, toutes actives par défaut ; les règles de numéro du Sénégal (+221) arrivent avec elles. Chaque essai est décrit à Amen et autorisé avant d'être lancé.
 - **URL de paiement d'une redirection** (décision du 28 déc.) : bloquée si elle est absente, mal formée ou non HTTPS. Domaine absent de la liste des domaines connus (en données, par méthode) : **redirection quand même**, avec une alerte dans le journal par méthode (passerelle, méthode, domaine), pour mettre la liste à jour.
 - **URL de paiement dans une réponse Direct** (décision du 28 déc.) : jamais suivie, journalisée comme réponse inattendue (passerelle, méthode, code HTTP, sans donnée personnelle).
 - **Journal par méthode** (décision du 28 déc.), toutes passerelles : toute erreur ou réponse inattendue (refus, résultat incertain, GET en échec, statut illisible, code d'échec inconnu, méthode rapportée inconnue) écrit une ligne `gateway_anomaly` (`lib/payments/gateway-journal.ts`) avec la passerelle, le code de méthode, le code HTTP et le code d'erreur de la passerelle, sans aucune donnée personnelle. But : diagnostiquer une méthode précise avec le vendeur ou l'acheteur du pays concerné.
@@ -333,6 +335,51 @@ Règles applicables à chaque contribution :
 | `PAYER_NOT_FOUND` | observé en réel le 24 déc. (MTN Bénin, numéro sans indicatif) | `invalid_number` |
 | `LOW_BALANCE_OR_PAYEE_LIMIT_REACHED_OR_NOT_ALLOWED` | observé en réel le 29 déc. (MTN Bénin, 500 000 F, solde insuffisant : aucune demande sur le téléphone, échec connu 12 s après l'appel) | `insufficient_balance` (décision d'Amen du 29 déc.) ; le code couvre aussi un plafond atteint, le message du checkout (S7) dira « solde insuffisant ou plafond atteint » |
 | `COULD_NOT_PERFORM_TRANSACTION` | observé en réel le 29 déc. (MTN Bénin, demande refusée sur le téléphone, connue 4 min 13 après) | `unknown`, code connu donc sans alerte : trop vague pour `user_cancelled` (décision d'Amen du 29 déc.) |
+
+## PayDunya : décisions et faits prouvés (31 déc. 2026)
+
+### Décisions d'Amen (31 déc.)
+
+- **PayDunya intègre la V1** : XOF seulement, live seulement (clé privée `live_private_…`, une clé `test_` est refusée), Bénin, Togo, Côte d'Ivoire, Sénégal. Burkina et Mali hors V1. S5, tranche 1 = PayDunya complet ; tranche 2 = redirections de FeexPay, sur la même brique.
+- **Méthode 1**, comme FedaPay : la facture est créée, son token est notre `external_id`, puis on capture. Aucune ligne sans référence.
+- **Trois parcours** : **Direct** (SoftPay fait sonner le téléphone, ou USSD) ; **lien renvoyé par la capture** SoftPay (Wave, Djamo, Orange Sénégal) ; **page de la facture** (méthodes à OTP, et « Autre moyen de paiement »). SioPay ne saisit **jamais** un OTP, un code PIN ni une carte. En Direct, le lien de la facture n'est jamais donné à l'acheteur.
+- **`cancelled`** (abandon ou expiration de la facture) est traité comme « en attente », sans alerte, **jamais `failed`** : la tentative expire à notre dernier contrôle, et un webhook tardif « completed » est toujours enregistré.
+- **Montant** : `total_amount_without_fees` comparé à notre montant, en valeur numérique (200 = "200.00"). Absent, illisible ou différent → statut invérifiable, avec alerte. La réponse ne contient pas la devise : XOF est contrôlé sur notre ligne et avant l'appel.
+- **Identifiants** : `gateway_method_code` = la valeur de `channels`. Pas de colonne de plus : l'adaptateur remplace « _ » par « - » dans la méthode rapportée. Méthode non reconnue → une ligne de journal, sans alerte Sentry ni effet sur le paiement. `payment_method` est `null` tant que l'acheteur n'a pas choisi : normal.
+- **`channels` est toujours envoyé** : le seul canal de la méthode choisie chez nous ; pour « Autre moyen de paiement », les moyens actifs du pays de l'acheteur, jamais une méthode désactivée ni un pays hors V1. SioPay ne dépend jamais de ce que le vendeur a coché.
+- **Orange Sénégal** : `url` (QR code) sur ordinateur, lien d'application sur mobile, le QR code restant accessible en secours. L'ancien appel SoftPay `orange-money-senegal` (OTP) n'est **jamais** utilisé.
+- **Capture en échec** : HTTP 403 ou 422 = refus, l'acheteur est prévenu aussitôt, la tentative **reste active**, ligne `gateway_anomaly`. `success: false` en HTTP 200 = incertain : le GET décide, jamais de renvoi. En redirection, sans lien utilisable l'acheteur est aussi prévenu aussitôt : il n'a rien à ouvrir.
+- **Clés refusées** (code `1001`, en HTTP 200) : traité comme le 401 (alerte vendeur ; à la capture, tentative `failed` tout de suite).
+- **Liens de paiement** : conservés dans `transaction_payment_links`, réservée au serveur. Réouverture : un GET d'abord, puis le **même** lien, jamais une nouvelle demande.
+- **Page de retour** (`/checkout/{session}/return`) : elle ignore les paramètres de l'URL et fait revérifier par GET. La page de départ reste sur « vérification en cours », sans inciter à repayer ; « Choisir un autre moyen » reste possible.
+- **Webhook** : `callback_url` envoyée avec chaque facture (rien à configurer chez le vendeur). Corps `application/x-www-form-urlencoded`, 64 Ko au plus ; seul `data[invoice][token]` est lu.
+- **Jamais journalisés, stockés ni envoyés à Sentry** : `hash` (dérivé de la clé principale), `customer`, `receipt_url`, messages libres, liens de paiement. Le nom de l'acheteur, exigé par SoftPay, est transmis et jamais conservé.
+- **MTN Bénin** : inscrite mais **désactivée** (« indisponible chez PayDunya, constaté le 31 déc. »). Toutes les autres méthodes inscrites sont actives. Exclus : paiement par compte PayDunya, carte par SoftPay, `OTPCODE`.
+
+### Méthodes inscrites (migration 0044)
+
+| Parcours | Méthodes (`channels`) |
+|---|---|
+| Direct | `mtn-benin` (désactivée), `moov-benin`, `celtiis-cash`, `t-money-togo`, `moov-togo`, `mtn-ci`, `moov-ci`, `free-money-senegal` (Yas), `expresso-sn` |
+| Lien de la capture | `wave-senegal`, `wave-ci`, `orange-money-senegal`, `djamo-sn`, `djamo-ci` |
+| Page de la facture | `orange-money-ci`, `wizall-senegal` |
+
+L'appel SoftPay et les noms de champs de chaque méthode sont une liste fermée dans `lib/payments/gateways/paydunya/config.ts` : aucune donnée ne peut mener à un autre appel.
+
+### Faits prouvés en réel (31 déc., trois paiements de 200 F)
+
+- **Wave Sénégal** (lien SoftPay) : `completed`, retour automatique chez nous. **Orange Sénégal** par la page de la facture (QR code, sans OTP) : `completed`. **Orange Sénégal** par le lien d'application ouvert sur le téléphone : `completed` 1 min 09 après la création, retour automatique.
+- 200 F débités à chaque paiement : les frais sont prélevés **au marchand** sur ce compte.
+- Création en 0,35 à 0,57 s : `response_code: "00"`, `response_text` = `https://payment.paydunya.com/payment/<token>`. GET : `total_amount` 200 (nombre), `total_amount_without_fees` "200.00" (texte), `custom_data` renvoyé, `mode: "live"`, **aucune devise**.
+- Toute erreur de facture arrive en **HTTP 200** : clés fausses `1001`, montant inférieur à **200 F** `4003`, token inconnu `4004`.
+- SoftPay : numéro invalide HTTP 403 ; MTN Bénin « momentanément indisponible » HTTP 422 ; la facture reste `pending`.
+- Une facture expire à **30 min** ; elle passe `cancelled` quelques minutes plus tard.
+- Appels acceptés depuis une IP dynamique, sans liste blanche.
+- Orange Sénégal : `url` est présente dans les trois réponses ; `om_url` et `maxit_url` identiques.
+
+### Reste à prouver
+
+Direct (téléphone qui sonne) sur toute méthode ; Côte d'Ivoire et Togo ; Djamo, Wizall, Expresso ; webhook réel ; appels depuis Vercel ; effet d'une méthode non cochée par le vendeur ; adresse envoyée à Moov Togo (« Togo », nous n'en avons pas d'autre) ; lien Maxit à usage unique (soupçonné) ; montants quand **les frais sont à la charge de l'acheteur**.
 
 ## Paiements : règles prouvées (8 déc. 2026)
 
@@ -453,24 +500,25 @@ Le webhook n'est qu'un signal qui peut ne jamais arriver : chaque tentative acti
 - **Téléphone et pays obligatoires en capture directe** (décision d'Amen du 9 déc.) : numéro au format validé et pays présent dans `countries`, vérifiés côté serveur ; sinon refus (`invalid_phone`) **avant toute création chez la passerelle**. Aucun pays déduit de l'indicatif en dur. Le widget n'exige ni téléphone ni pays.
 - **Normalisation des numéros côté serveur, avant tout appel à une passerelle** (décision d'Amen du 21 déc.) : `lib/phone.ts`, règles en **données** (migration 0038), jamais en code. Côté pays (`countries`) : indicatif retiré s'il est saisi, longueur attendue, ancien format et préfixe à lui ajouter en arrière-plan (Bénin : 10 chiffres, un ancien numéro à 8 chiffres reçoit `01`). Côté passerelle (`gateways.direct_phone_keeps_national_prefix`) : si une passerelle ne supporte pas le préfixe en collecte directe, on le note pour elle et le préfixe est retiré juste avant la requête (FedaPay : préfixe accepté — hypothèse à confirmer par l'erreur réelle au prochain essai). Un numéro qui ne respecte pas les règles du pays → `invalid_phone`, avant toute création chez la passerelle.
 - **Future interface admin de la politique** : renseigner `changed_by` (qui) et `change_reason` (motif facultatif) **dans le même UPDATE** que le changement ; le trigger les recopie dans `gateway_method_policy_changes` puis les remet à null (sans `changed_by`, le journal retient le rôle Postgres). **Jamais d'upsert** sur `gateway_method_policies` : son INSERT spéculatif déclencherait le trigger et journaliserait une fausse « insertion » ; faire un UPDATE, puis un INSERT seulement si aucune ligne n'existe.
-- **Méthode rapportée par la passerelle**, sur chaque transaction : texte brut facultatif tel que renvoyé, jamais modifié (`reported_payment_method_raw`) ; correspondance facultative vers notre méthode (`reported_payment_method_id`), résolue via l'identifiant de la table des capacités (même donnée qu'à l'envoi). Affichage : méthode reconnue → notre méthode (logo, stats) ; sinon texte brut ; sinon rien. Cette information ne sert **jamais** à valider un paiement ; un identifiant inconnu → avertissement Sentry (passerelle, identifiant ou son empreinte s'il n'a pas la forme d'un code, notre id), jamais une erreur. La méthode initiée (`payment_method_id`) reste distincte et inchangée.
+- **Méthode rapportée par la passerelle**, sur chaque transaction : texte brut facultatif tel que renvoyé, jamais modifié (`reported_payment_method_raw`) ; correspondance facultative vers notre méthode (`reported_payment_method_id`), résolue via l'identifiant de la table des capacités (même donnée qu'à l'envoi). Affichage : méthode reconnue → notre méthode (logo, stats) ; sinon texte brut ; sinon rien. Cette information ne sert **jamais** à valider un paiement ; un identifiant inconnu → avertissement Sentry (sauf PayDunya : une ligne de journal seulement, décision du 31 déc. ; passerelle, identifiant ou son empreinte s'il n'a pas la forme d'un code, notre id), jamais une erreur. La méthode initiée (`payment_method_id`) reste distincte et inchangée.
 
 - **Règles de capture générales** (décision d'Amen du 19 déc.), selon le parcours de la méthode chez la passerelle :
   - **Direct** : on capture (2e appel), la demande arrive sur le téléphone de l'acheteur.
   - **Checkout** : le 2e appel renvoie un lien, vers lequel on redirige l'acheteur.
   - **OTP** : on s'arrête au 1er lien et on redirige l'acheteur.
-  - Checkout et OTP passent par le **widget** quand la passerelle en a un (FedaPay), sinon par **redirection** (FeexPay, aux dernières nouvelles).
+  - Checkout et OTP passent par le **widget** quand la passerelle en a un (FedaPay), sinon par **redirection** (PayDunya depuis le 31 déc. ; FeexPay en tranche 2).
   - **Carte bancaire** : toujours en redirection, proposée seulement si le vendeur déclare qu'elle est active sur son compte de passerelle. Pas pour S4/S5.
 - **Notre identifiant chez la passerelle** (décision d'Amen du 19 déc.) : il passe par le paramètre dédié de la passerelle (ex. FedaPay `merchant_reference`) ou, à défaut, en custom data. La donnée sûre reste la référence de la passerelle (`external_id`), seule garantie dans le webhook.
 
-- **Méthodes proposées filtrées par le pays de l'acheteur** (décision d'Amen du 21 déc.) : seules les méthodes du pays choisi par l'acheteur sont proposées, d'après nos données (`payment_methods.country_code`), jamais un nom de pays en dur ; « Autre moyen de paiement » (widget) reste proposé pour toute passerelle qui a un widget ; **masqué** sinon, ex. FeexPay (décision d'Amen du 24 déc.).
+- **Méthodes proposées filtrées par le pays de l'acheteur** (décision d'Amen du 21 déc.) : seules les méthodes du pays choisi par l'acheteur sont proposées, d'après nos données (`payment_methods.country_code`), jamais un nom de pays en dur ; « Autre moyen de paiement » reste proposé pour toute passerelle qui a un widget ou une page hébergée (31 déc.) ; **masqué** sinon, ex. FeexPay (décision d'Amen du 24 déc.).
 
 ### Décisions de principe
 
 - **Live uniquement** (décision d'Amen du 21 déc.) : SioPay ne construit jamais pour l'environnement sandbox des passerelles. Aucun choix d'environnement nulle part — formulaires, identifiants, widget : l'environnement est toujours live. Des clés reconnaissables comme sandbox (préfixes documentés par FedaPay `pk_sandbox_` / `sk_sandbox_`) sont refusées à l'enregistrement et au chargement.
 - **Refus de la passerelle affiché sur la PAGE DE TEST uniquement** (décision d'Amen du 21 déc., restreinte le 29 déc.) : sur une session `is_test` (préversion), **seuls le code HTTP et le code d'erreur** de la passerelle sont renvoyés au navigateur. **Jamais un message libre**, même masqué : aucun masque ne couvre un numéro à 8 chiffres, un numéro avec séparateurs, un nom ou notre id de transaction. Le message n'est d'ailleurs plus conservé nulle part. **Jamais dans le vrai checkout** : côté serveur, seuls le code HTTP, le code d'erreur et les **noms** des champs sont journalisés.
 
-- **2e passerelle : ordre FeexPay → PayDunya → FedaPay + passerelle factice de contrat** (décision d'Amen du 19 déc.). **FeexPay** est prioritaire, à qualifier (API réelle) avant toute ligne de code en S5. PayDunya, écarté le 8 déc. (instabilité, coupure d'API sans préavis, liste blanche d'IP), a levé l'obligation d'IP fixe (réponse de son support) : si FeexPay échoue à la qualification, PayDunya devient le repli, soumis à la **même grille** (dont un vrai appel API depuis Vercel, sans démarche préalable). FedaPay seule + passerelle factice de contrat n'est plus que le **dernier recours**. PayDunya reste une piste d'intégration après la V1.
+- **PayDunya intègre la V1** (décision d'Amen du 31 déc., voir sa section), après FeexPay : trois passerelles réelles. Historique :
+- **2e passerelle : ordre FeexPay → PayDunya → FedaPay + passerelle factice de contrat** (décision d'Amen du 19 déc.). **FeexPay** est prioritaire, à qualifier (API réelle) avant toute ligne de code en S5. PayDunya, écarté le 8 déc. (instabilité, coupure d'API sans préavis, liste blanche d'IP), a levé l'obligation d'IP fixe (réponse de son support) : si FeexPay échoue à la qualification, PayDunya devient le repli, soumis à la **même grille** (dont un vrai appel API depuis Vercel, sans démarche préalable). FedaPay seule + passerelle factice de contrat n'est plus que le **dernier recours**.
 - **Abandon = statut de session, jamais de tentative** (décision d'Amen du 19 déc.) : statut marketing plus que technique — le client, après une ou plusieurs tentatives dans une même session, a fini par renoncer à l'achat (`checkout_sessions.status = abandonnee`). Une tentative expire simplement (`expired`, point de vue de la passerelle). Règle exacte de détection à décider avec Amen au début de S7.
 - **Stratégie de capture par couple (passerelle, méthode)**, trois stratégies : `direct` (paiement initié par le serveur), `widget` (widget de la passerelle sur une transaction créée côté serveur), `redirect` (page hébergée de la passerelle). Détail des trois couches et de la résolution : « Stratégie de capture » ci-dessus.
 

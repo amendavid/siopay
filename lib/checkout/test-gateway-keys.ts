@@ -2,20 +2,21 @@ import { createServerClient } from '@/lib/db/client'
 import { decryptJson, encryptJson, fromBytea, toBytea } from '@/lib/crypto/encrypt'
 import { FEDAPAY_LIVE_KEY_PREFIXES, FEDAPAY_SANDBOX_KEY_PREFIXES } from '@/lib/payments/gateways/fedapay/config'
 import { FEEXPAY_LIVE_KEY_PREFIX } from '@/lib/payments/gateways/feexpay/config'
+import { PAYDUNYA_KEY, PAYDUNYA_LIVE_PRIVATE_KEY_PREFIX } from '@/lib/payments/gateways/paydunya/config'
 import { TestCheckoutError } from './test-checkout'
 
 /**
  * S4 test page (app/test-checkout, removed in S7): the test vendor's gateway
- * keys (FedaPay, or FeexPay since S5), entered once on the deployment and stored like any vendor's keys —
+ * keys (FedaPay, FeexPay or PayDunya), entered once on the deployment and stored like any vendor's keys —
  * one block encrypted by lib/crypto/encrypt.ts (ENCRYPTION_KEY of the
  * deployment) in gateway_credentials.credentials_encrypted. The keys are
  * never returned, logged nor shown again: callers only get the save time and
  * the SHAPE of the public key (prefix, length) to spot a truncated key.
  * The gateway saved last becomes the space's default, i.e. the one the test
- * page pays with; the other one's credential is kept, no longer default.
+ * page pays with; the others' credentials are kept, no longer default.
  */
 
-export type TestGateway = 'fedapay' | 'feexpay'
+export type TestGateway = 'fedapay' | 'feexpay' | 'paydunya'
 const MAX_KEY_LENGTH = 200
 const WHITESPACE = /\s+/g
 
@@ -58,6 +59,23 @@ export function parseFeexPayKeys(raw: { apiKey?: string; shopId?: string }): { o
   return { ok: true, keys: { apiKey, shopId } }
 }
 
+export interface PayDunyaKeys {
+  masterKey: string
+  privateKey: string
+  token: string
+}
+
+/** Live private key only (live_private_): the sandbox one (test_private_…) is refused. */
+export function parsePayDunyaKeys(raw: { masterKey?: string; privateKey?: string; token?: string }): { ok: true; keys: PayDunyaKeys } | { ok: false; field: keyof PayDunyaKeys } {
+  const masterKey = cleaned(raw.masterKey)
+  const privateKey = cleaned(raw.privateKey)
+  const token = cleaned(raw.token)
+  if (!PAYDUNYA_KEY.test(masterKey)) return { ok: false, field: 'masterKey' }
+  if (!isLiveKey(privateKey, PAYDUNYA_LIVE_PRIVATE_KEY_PREFIX)) return { ok: false, field: 'privateKey' }
+  if (!PAYDUNYA_KEY.test(token)) return { ok: false, field: 'token' }
+  return { ok: true, keys: { masterKey, privateKey, token } }
+}
+
 /** A database error without its details (which could echo the written row). */
 function dbError(step: string, error: { code?: string }): Error {
   return new Error(`saveTestGatewayKeys: ${step} failed${error.code ? ` (${error.code})` : ''}`)
@@ -69,6 +87,10 @@ export function saveTestGatewayKeys(paymentLinkId: string, keys: GatewayKeys): P
 
 export function saveTestFeexPayKeys(paymentLinkId: string, keys: FeexPayKeys): Promise<{ savedAt: string }> {
   return saveDefaultCredential(paymentLinkId, 'feexpay', { api_key: keys.apiKey, shop_id: keys.shopId })
+}
+
+export function saveTestPayDunyaKeys(paymentLinkId: string, keys: PayDunyaKeys): Promise<{ savedAt: string }> {
+  return saveDefaultCredential(paymentLinkId, 'paydunya', { master_key: keys.masterKey, private_key: keys.privateKey, token: keys.token })
 }
 
 /**
@@ -98,7 +120,7 @@ async function saveDefaultCredential(paymentLinkId: string, gateway: TestGateway
     .maybeSingle()
   if (currentError) throw dbError('credential lookup', currentError)
 
-  // At most one default per space (0011): the other gateway steps down first.
+  // At most one default per space (0011): the other gateways step down first.
   const { error: demoteError } = await db
     .from('gateway_credentials')
     .update({ is_default: false })
@@ -137,14 +159,26 @@ export interface TestGatewayKeysStatus {
   /** The gateway the test page currently pays with. */
   gateway: TestGateway
   savedAt: string
-  /** FedaPay: prefix and length of the stored public key; null for FeexPay (no public key), or when this deployment cannot decrypt it. Never the key. */
+  /** FedaPay: prefix and length of the stored public key; null for the others (no public key), or when this deployment cannot decrypt it. Never the key. */
   publicKey: { prefix: string; length: number } | null
+  /** PayDunya only: every stored key has the expected characters; null when this deployment cannot decrypt them. Never a key. */
+  wellFormed?: boolean | null
 }
 
 /** The public key's documented prefix (or its first characters) and its length. */
 function shapeOf(key: string): { prefix: string; length: number } {
   const prefix = key.startsWith(FEDAPAY_LIVE_KEY_PREFIXES.publicKey) ? FEDAPAY_LIVE_KEY_PREFIXES.publicKey : key.slice(0, 3)
   return { prefix, length: key.length }
+}
+
+async function payDunyaKeysWellFormed(encrypted: string): Promise<boolean | null> {
+  try {
+    const stored = await decryptJson<Record<string, unknown>>(fromBytea(encrypted))
+    const keys = [stored.master_key, stored.private_key, stored.token]
+    return keys.every((key) => typeof key === 'string' && PAYDUNYA_KEY.test(key)) && String(stored.private_key).startsWith(PAYDUNYA_LIVE_PRIVATE_KEY_PREFIX)
+  } catch {
+    return null
+  }
 }
 
 /** "Saved on …" and the public key's shape, decrypted here with this deployment's ENCRYPTION_KEY. */
@@ -163,6 +197,9 @@ export async function loadTestGatewayKeysStatus(paymentLinkId: string): Promise<
   if (error) throw dbError('credential lookup', error)
   if (!credential) return null
   if (credential.gateway === 'feexpay') return { gateway: 'feexpay', savedAt: credential.updated_at, publicKey: null }
+  if (credential.gateway === 'paydunya') {
+    return { gateway: 'paydunya', savedAt: credential.updated_at, publicKey: null, wellFormed: await payDunyaKeysWellFormed(credential.credentials_encrypted) }
+  }
   if (credential.gateway !== 'fedapay') return null
 
   let publicKey: TestGatewayKeysStatus['publicKey'] = null

@@ -18,6 +18,8 @@ const Body = z.object({
       country: z.string().regex(/^[A-Za-z]{2}$/),
     })
     .optional(),
+  /** Asked for by some gateways. Passed on, never stored nor logged. */
+  customerName: z.string().trim().min(2).max(100).optional(),
 })
 
 /**
@@ -37,10 +39,11 @@ export async function POST(request: Request, { params }: { params: Promise<{ ses
     return Response.json({ error: keyInvalid ? 'invalid_attempt_key' : 'invalid_payment_choice' }, { status: 400 })
   }
 
-  const { attemptKey, paymentMethodId, phone } = body.data
+  const { attemptKey, paymentMethodId, phone, customerName } = body.data
   const choice: AttemptChoice = {
     ...(paymentMethodId ? { paymentMethodId } : {}),
     ...(phone ? { phone } : {}),
+    ...(customerName ? { customerName } : {}),
   }
 
   try {

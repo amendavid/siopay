@@ -16,6 +16,27 @@ import { emitPaymentEvent, loggedReference, logWebhookDecision as logDecision } 
 const RATE_LIMIT = { windowMs: 60_000, max: 600 }
 const GATEWAY_CODE = /^[a-z0-9_]{1,32}$/
 
+/** Far above a gateway notification: past it, the body is not read any further. */
+const MAX_FORM_BYTES = 64 * 1024
+
+const isForm = (request: Request) => /^application\/x-www-form-urlencoded\b/i.test(request.headers.get('content-type') ?? '')
+
+/** Form body (PayDunya, 31 Dec), read piece by piece so that its size is bounded whatever it announces. Throws past the limit. */
+async function readForm(request: Request): Promise<Record<string, string>> {
+  const chunks: Uint8Array[] = []
+  let size = 0
+  const reader = request.body?.getReader()
+  for (let part = await reader?.read(); part && !part.done; part = await reader?.read()) {
+    size += part.value.byteLength
+    if (size > MAX_FORM_BYTES) {
+      await reader?.cancel()
+      throw new Error('Form body too large')
+    }
+    chunks.push(part.value)
+  }
+  return Object.fromEntries(new URLSearchParams(Buffer.concat(chunks).toString('utf8')))
+}
+
 /**
  * Incoming gateway webhook — a "you may verify" signal, never a source of
  * truth: no signature check, no status read from the body. The reference is
@@ -31,10 +52,10 @@ export async function POST(
 ) {
   const { gateway } = await params
 
-  // Any JSON parse failure → 200 (noise, not our problem).
+  // Any unreadable body → 200 (noise, not our problem).
   let rawBody: unknown
   try {
-    rawBody = await request.json()
+    rawBody = isForm(request) ? { form: await readForm(request) } : await request.json()
   } catch {
     logDecision(gateway, { decision: 'ignored_unknown', externalId: null, eventName: null })
     return new Response(null, { status: 200 })

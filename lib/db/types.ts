@@ -719,6 +719,7 @@ export type Database = {
           gateway_code: string
           gateway_method_code: string
           id: string
+          payment_link_domains: string[]
           payment_method_id: string
           updated_at: string
         }
@@ -728,6 +729,7 @@ export type Database = {
           gateway_code: string
           gateway_method_code: string
           id?: string
+          payment_link_domains?: string[]
           payment_method_id: string
           updated_at?: string
         }
@@ -736,6 +738,7 @@ export type Database = {
           gateway_code?: string
           gateway_method_code?: string
           id?: string
+          payment_link_domains?: string[]
           payment_method_id?: string
           updated_at?: string
         }
@@ -760,6 +763,7 @@ export type Database = {
         Row: {
           created_at: string
           gateway_code: string
+          hosted_page_domain: string | null
           id: string
           initiation_mode: string
           strategy: string
@@ -769,6 +773,7 @@ export type Database = {
         Insert: {
           created_at?: string
           gateway_code: string
+          hosted_page_domain?: string | null
           id?: string
           initiation_mode: string
           strategy: string
@@ -777,6 +782,7 @@ export type Database = {
         Update: {
           created_at?: string
           gateway_code?: string
+          hosted_page_domain?: string | null
           id?: string
           initiation_mode?: string
           strategy?: string
@@ -798,6 +804,7 @@ export type Database = {
           created_at: string
           direct_phone_includes_dial_code: boolean
           direct_phone_keeps_national_prefix: boolean
+          direct_requires_customer_name: boolean
           is_active: boolean
           logo_url: string | null
           name: string
@@ -809,6 +816,7 @@ export type Database = {
           created_at?: string
           direct_phone_includes_dial_code?: boolean
           direct_phone_keeps_national_prefix?: boolean
+          direct_requires_customer_name?: boolean
           is_active?: boolean
           logo_url?: string | null
           name: string
@@ -819,6 +827,7 @@ export type Database = {
           created_at?: string
           direct_phone_includes_dial_code?: boolean
           direct_phone_keeps_national_prefix?: boolean
+          direct_requires_customer_name?: boolean
           is_active?: boolean
           logo_url?: string | null
           name?: string
@@ -1425,6 +1434,42 @@ export type Database = {
             columns: ["account_id"]
             isOneToOne: false
             referencedRelation: "accounts"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      transaction_payment_links: {
+        Row: {
+          created_at: string
+          id: string
+          mobile_url: string | null
+          transaction_id: string
+          updated_at: string
+          url: string
+        }
+        ComputedFields: never
+        Insert: {
+          created_at?: string
+          id?: string
+          mobile_url?: string | null
+          transaction_id: string
+          updated_at?: string
+          url: string
+        }
+        Update: {
+          created_at?: string
+          id?: string
+          mobile_url?: string | null
+          transaction_id?: string
+          updated_at?: string
+          url?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "transaction_payment_links_transaction_id_fkey"
+            columns: ["transaction_id"]
+            isOneToOne: true
+            referencedRelation: "transactions"
             referencedColumns: ["id"]
           },
         ]

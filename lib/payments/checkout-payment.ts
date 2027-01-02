@@ -3,9 +3,10 @@ import * as Sentry from '@sentry/nextjs'
 import { safeError } from '@/lib/observability/safe-error'
 import { createServerClient } from '@/lib/db/client'
 import { classifyCaptureError, isKeyRefusal } from './capture-outcome'
-import { loadGatewayStrategies, resolveCaptureStrategy, type CaptureStrategy, type ResolvedCapture } from './capture-strategy'
+import { loadGatewayStrategies, loadHostedPageDomain, resolveCaptureStrategies, resolveCaptureStrategy, type CaptureStrategy, type ResolvedCapture } from './capture-strategy'
+import { gatewayWebhookUrl, paymentReturnUrl } from '@/lib/app-url'
 import { normalizePhoneNumber, phoneForGateway, type CountryPhoneRules } from '@/lib/phone'
-import { gatewayRefusalOf, testDiagnosticOf, type PaymentGateway, type TestDiagnostic } from './gateway'
+import { gatewayRefusalOf, testDiagnosticOf, type GatewayLinks, type PaymentGateway, type TestDiagnostic } from './gateway'
 import { anomalyOf, logGatewayAnomaly } from './gateway-journal'
 import { loadGateway as loadRegisteredGateway } from './gateways'
 import {
@@ -24,6 +25,7 @@ import {
   type TransactionRow,
 } from './idempotence'
 import { attachMissingReference } from './missing-reference'
+import { acceptPaymentLinks, loadPaymentLinks, savePaymentLinks, type PaymentLinks } from './payment-links'
 import { FailureReason, SessionStatus, TransactionStatus, type Money } from './types'
 import { validateAmount } from './validation'
 import { applyGatewayStatus, applyGatewayStatuses, SUCCESS_NOT_RECORDED, SuccessNotRecordedError, verifyAndFetchStatus, type GatewayStatus } from './verify-transaction'
@@ -107,10 +109,12 @@ export class InvalidPhoneError extends Error {
 
 const COUNTRY_CODE = /^[A-Za-z]{2}$/
 
-/** What the buyer chose for a new attempt; no method means the gateway widget. */
+/** What the buyer chose for a new attempt; no method means the gateway's widget, or its hosted page. */
 export interface AttemptChoice {
   paymentMethodId?: string
   phone?: { number: string; country: string }
+  /** Required by some gateways: passed on to them, never stored nor logged. */
+  customerName?: string
 }
 
 // What the browser may receive. The widget is opened with the gateway
@@ -123,6 +127,8 @@ export type WidgetResult = { kind: 'widget'; gatewayTransactionId: string; publi
 export type PaymentResult =
   | WidgetResult
   | { kind: 'awaiting_confirmation' }
+  /** The buyer pays on a page or in an application: these links, checked, and nothing else. */
+  | { kind: 'redirect'; links: PaymentLinks }
   | { kind: 'already_paid' }
   /**
    * An earlier payment may exist but cannot be settled right now (31 Dec):
@@ -379,30 +385,42 @@ async function createAttempt(
 
   // Decided once, here — only the method the buyer clicked, re-resolved
   // server-side — then frozen on the attempt (capture_strategy).
-  const [gateway, capture, gatewayStrategies] = await Promise.all([
+  const [gateway, resolvedCapture, gatewayStrategies] = await Promise.all([
     deps.loadGateway(credential),
     choice.paymentMethodId
       ? resolveCaptureStrategy(credential.gateway, choice.paymentMethodId, session.space_id)
       : Promise.resolve<ResolvedCapture>({ strategy: 'widget', gatewayMethodCode: null }),
     loadGatewayStrategies(credential.gateway),
   ])
+  // "Autre moyen de paiement" (31 Dec): the widget, or the hosted page of a
+  // gateway that has one and no widget.
+  const hostedPageDomain = !choice.paymentMethodId && !gatewayStrategies.has('widget') ? await loadHostedPageDomain(credential.gateway) : null
+  const capture: ResolvedCapture = hostedPageDomain ? { strategy: 'redirect', gatewayMethodCode: null } : resolvedCapture
   // Refused here even if a browser asks for it: a disabled method with nothing
   // to fall back on, or the widget of a gateway that has none (24 Dec).
   const initiationMode = capture.strategy && gatewayStrategies.get(capture.strategy)
   if (!capture.strategy || !initiationMode) {
     throw new PaymentMethodUnavailableError('This payment method cannot be offered by the vendor gateway')
   }
-  if (capture.strategy === 'redirect') throw new PaymentUnavailableError('Redirect capture is not available yet')
+  if (capture.strategy === 'redirect' && initiationMode === 'single_call') {
+    throw new PaymentUnavailableError('Single-call redirection is not available yet')
+  }
   if (capture.strategy === 'widget' && !gateway.publicKey) {
     throw new PaymentUnavailableError('The vendor gateway has no public key for the widget')
   }
-  // Direct capture only: phone AND country, checked here before anything is
-  // created at the gateway. The country comes from the buyer and must exist
-  // in our reference data — never deduced from a dialing prefix. The number
-  // is normalized with the country's rules, then shaped for this gateway
-  // just before the calls (decision of 21 Dec; every rule is data, 0038).
-  const prepared = capture.strategy === 'direct' ? await validDirectPhone(db, choice.phone) : await optionalPhone(db, choice.phone)
+  // Direct capture, or a method that redirects: phone AND country, checked here
+  // before anything is created at the gateway. The country comes from the buyer
+  // and must exist in our reference data — never deduced from a dialing prefix.
+  // The number is normalized with the country's rules, then shaped for this
+  // gateway just before the calls (decision of 21 Dec; every rule is data, 0038).
+  const needsPhone = capture.strategy === 'direct' || (capture.strategy === 'redirect' && !hostedPageDomain)
+  const prepared = needsPhone ? await validDirectPhone(db, choice.phone) : await optionalPhone(db, choice.phone)
   const phone = prepared ? await phoneForThisGateway(db, credential.gateway, prepared) : undefined
+  const gatewayMethodCodes = hostedPageDomain
+    ? await hostedPageMethods(credential.gateway, session.space_id, choice.phone?.country)
+    : capture.gatewayMethodCode
+      ? [capture.gatewayMethodCode]
+      : []
 
   // Asked as late as possible, everything else being ready (31 Dec).
   const previous = await settlePreviousAttempts(db, session.id, deps)
@@ -435,6 +453,7 @@ async function createAttempt(
 
   let externalId: string
   let paymentToken: string | null
+  let pageUrl: string | null
   try {
     const init = await gateway.initiatePayment({
       transactionId,
@@ -442,12 +461,17 @@ async function createAttempt(
       description: price.title,
       // Names are not stored on customers, and a phone number cannot be sent
       // without its country — only the e-mail is known for sure here.
-      customer: { email: customer.email, ...(phone ? { phone } : {}) },
+      customer: { email: customer.email, ...(phone ? { phone } : {}), ...(choice.customerName ? { fullName: choice.customerName } : {}) },
+      gatewayMethodCodes,
+      onHostedPage: hostedPageDomain !== null,
+      webhookUrl: gatewayWebhookUrl(credential.gateway),
+      returnUrl: paymentReturnUrl(session.id),
     })
-    // The token lives in this request only (direct capture below); paymentUrl
-    // is dropped. Neither is ever stored, logged or returned.
+    // The token lives in this request only (capture below): never stored,
+    // logged or returned. The page is read for a redirection only.
     externalId = init.externalId
     paymentToken = init.paymentToken
+    pageUrl = capture.strategy === 'redirect' ? init.paymentUrl : null
   } catch (err) {
     // Includes a duplicate merchant_reference: surfaced, never retried with
     // the same reference, and no row is written.
@@ -493,7 +517,9 @@ async function createAttempt(
     throw new AttemptNotRecordedError(transactionId, externalId)
   }
 
-  if (capture.strategy === 'direct') {
+  let links: GatewayLinks | null = pageUrl === null ? null : { url: pageUrl }
+  let captureFailed = false
+  if (capture.strategy === 'direct' || (capture.strategy === 'redirect' && !links)) {
     // The row exists BEFORE the phone is asked, so webhook and polling can
     // always find the payment; a failed insert above never reaches here, so
     // no prompt is sent for an unrecorded attempt. One call, never retried:
@@ -507,8 +533,18 @@ async function createAttempt(
       throw new CaptureRejectedError(transactionId, externalId)
     }
     try {
-      await gateway.captureDirect({ externalId, paymentToken, gatewayMethodCode: capture.gatewayMethodCode, phone })
+      links =
+        (await gateway.captureDirect({
+          externalId,
+          paymentToken,
+          gatewayMethodCode: capture.gatewayMethodCode,
+          phone,
+          ...(choice.customerName ? { customer: { name: choice.customerName, email: customer.email } } : {}),
+        })) ?? null
     } catch (err) {
+      captureFailed = true
+      // Told by the gateway in its own way (31 Dec): nothing was sent.
+      if ((err as { keysRefused?: unknown } | null)?.keysRefused === true) await closeRefusedKeys(transactionId, credential)
       const outcome = classifyCaptureError(err)
       const extra = { ...source, transactionId, externalId, sessionId: session.id, outcome }
       logGatewayAnomaly(`request_${outcome === 'rejected' ? 'refused' : 'uncertain'}`, { ...source, ...anomalyOf(err), transactionId, externalId, sessionId: session.id })
@@ -521,10 +557,38 @@ async function createAttempt(
       // double payment; polling settles this attempt.
       Sentry.captureException(safeError(err), { level: 'warning', extra })
     }
-    return AWAITING_CONFIRMATION
   }
+  if (capture.strategy === 'direct') return AWAITING_CONFIRMATION
+  if (capture.strategy === 'widget') return widget(gateway, externalId)
 
-  return widget(gateway, externalId)
+  // Redirection. Without a link the buyer has nothing to open, hence nothing to
+  // wait for: told at once, like a refusal, and free to choose another method.
+  // The attempt stays active, never captured again.
+  const accepted = captureFailed
+    ? null
+    : await acceptPaymentLinks(links, { ...source, paymentMethodId: choice.paymentMethodId ?? null, hostedPageDomain, transactionId, externalId, sessionId: session.id })
+  if (!accepted) throw new CaptureRejectedError(transactionId, externalId)
+  await savePaymentLinks(transactionId, accepted)
+  return { kind: 'redirect', links: accepted }
+}
+
+/** What the hosted page may show (31 Dec): the ACTIVE methods of the buyer's country, never a disabled one. */
+async function hostedPageMethods(gatewayCode: string, spaceId: string, country: string | undefined): Promise<string[]> {
+  if (!country || !COUNTRY_CODE.test(country)) throw new InvalidPhoneError('A country is required to list the payment methods')
+  const methods = await resolveCaptureStrategies(gatewayCode, spaceId, { countryCode: country.toUpperCase() })
+  const codes = methods.flatMap((m) => (m.strategy && m.gatewayMethodCode ? [m.gatewayMethodCode] : []))
+  if (codes.length === 0) throw new PaymentMethodUnavailableError('No active payment method in this country')
+  return codes
+}
+
+/** Keys refused at capture: the vendor is told and the attempt fails at once, as for a refused single call. Never hides the refusal itself. */
+async function closeRefusedKeys(transactionId: string, credential: { id: string; gateway: string }): Promise<void> {
+  reportRefusedKeys(credential.gateway, credential.id)
+  try {
+    await writeTransactionStatus(transactionId, TransactionStatus.pending, 'payment_failed', { failureReason: FailureReason.unknown })
+  } catch (err) {
+    Sentry.captureException(safeError(err), { extra: { transactionId } })
+  }
 }
 
 /**
@@ -742,16 +806,22 @@ async function resultFor(db: Db, row: TransactionRow, deps: CheckoutPaymentDeps)
   if (row.payment_status === TransactionStatus.succeeded) return ALREADY_PAID
   if (row.payment_status === TransactionStatus.failed) return newAttemptRequired(row.failure_reason)
   if (row.payment_status === TransactionStatus.expired) return NEW_ATTEMPT_REQUIRED
-  if (row.capture_strategy === 'direct') return AWAITING_CONFIRMATION
-  return widget(await gatewayFor(db, row, deps), row.external_id)
+  if (row.capture_strategy === 'widget' || !row.capture_strategy) return widget(await gatewayFor(db, row, deps), row.external_id)
+  return withoutWidget(row)
+}
+
+/** Direct: confirmed on the phone. Redirection: the SAME links again, never a new request (31 Dec). */
+async function withoutWidget(row: TransactionRow): Promise<PaymentResult> {
+  const links = row.capture_strategy === 'redirect' ? await loadPaymentLinks(row.id) : null
+  return links ? { kind: 'redirect', links } : AWAITING_CONFIRMATION
 }
 
 /**
  * A still-payable attempt, answered by its FROZEN strategy — never by the
  * configuration of the moment. A direct attempt is never captured again.
  */
-function stillPayable(gateway: PaymentGateway, row: TransactionRow): PaymentResult {
-  return row.capture_strategy === 'direct' ? AWAITING_CONFIRMATION : widget(gateway, row.external_id)
+async function stillPayable(gateway: PaymentGateway, row: TransactionRow): Promise<PaymentResult> {
+  return row.capture_strategy === 'widget' || !row.capture_strategy ? widget(gateway, row.external_id) : withoutWidget(row)
 }
 
 function widget(gateway: PaymentGateway, externalId: string | null): WidgetResult {

@@ -12,7 +12,7 @@ import {
   TestCheckoutError,
   updateTestSessionContact,
 } from '@/lib/checkout/test-checkout'
-import { parseFeexPayKeys, parseGatewayKeys, saveTestFeexPayKeys, saveTestGatewayKeys } from '@/lib/checkout/test-gateway-keys'
+import { parseFeexPayKeys, parseGatewayKeys, parsePayDunyaKeys, saveTestFeexPayKeys, saveTestGatewayKeys, saveTestPayDunyaKeys } from '@/lib/checkout/test-gateway-keys'
 import { EncryptionKeyError } from '@/lib/crypto/encrypt'
 import { timed } from '@/lib/checkout/timing'
 import type { GatewayKeysFormState } from '@/components/test-checkout/GatewayKeysForm'
@@ -112,6 +112,28 @@ export async function saveTestFeexPay(_state: GatewayKeysFormState, formData: Fo
   const parsed = parseFeexPayKeys({ apiKey: String(formData.get('apiKey') ?? ''), shopId: String(formData.get('shopId') ?? '') })
   if (!parsed.ok) return { error: FEEXPAY_FIELD_ERRORS[parsed.field], savedAt: null }
   return saved(() => saveTestFeexPayKeys(link, parsed.keys))
+}
+
+const PAYDUNYA_FIELD_ERRORS = {
+  masterKey: 'Clé principale invalide.',
+  privateKey: 'Clé privée invalide : elle doit commencer par live_private_ (les clés de test sont refusées).',
+  token: 'Token invalide.',
+} as const
+
+/** Same form for PayDunya: its three live keys, same guarantees. */
+export async function saveTestPayDunya(_state: GatewayKeysFormState, formData: FormData): Promise<GatewayKeysFormState> {
+  if (!isTestCheckoutEnabled()) return { error: 'Page de test désactivée.', savedAt: null }
+
+  const link = String(formData.get('link') ?? '')
+  if (!UUID.test(link)) return { error: 'Lien de paiement invalide.', savedAt: null }
+
+  const parsed = parsePayDunyaKeys({
+    masterKey: String(formData.get('masterKey') ?? ''),
+    privateKey: String(formData.get('privateKey') ?? ''),
+    token: String(formData.get('token') ?? ''),
+  })
+  if (!parsed.ok) return { error: PAYDUNYA_FIELD_ERRORS[parsed.field], savedAt: null }
+  return saved(() => saveTestPayDunyaKeys(link, parsed.keys))
 }
 
 async function saved(save: () => Promise<{ savedAt: string }>): Promise<GatewayKeysFormState> {

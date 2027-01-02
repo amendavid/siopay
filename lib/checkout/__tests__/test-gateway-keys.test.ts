@@ -182,6 +182,19 @@ describe('loadTestGatewayKeysStatus — "saved on …" and the SHAPE of the publ
     expect(await loadTestGatewayKeysStatus(LINK)).toEqual({ gateway: 'fedapay', savedAt: SAVED_AT, publicKey: null })
   })
 
+  it.each([
+    ['as expected', 'live_private_GUARD-1_a', true],
+    ['with a control character', 'live_private_GUARD\u0000', false],
+    ['of the test mode', 'test_private_GUARD', false],
+  ])('PayDunya private key %s → only yes or no, never the key', async (_label, privateKey, expected) => {
+    const stored = toBytea(await encryptJson({ master_key: 'GUARDmaster', private_key: privateKey, token: 'GUARDtoken' }))
+    answers.payment_links = [{ data: { space_id: SPACE }, error: null }]
+    answers.gateway_credentials = [{ data: { gateway: 'paydunya', updated_at: SAVED_AT, credentials_encrypted: stored }, error: null }]
+    const status = await loadTestGatewayKeysStatus(LINK)
+    expect(status).toEqual({ gateway: 'paydunya', savedAt: SAVED_AT, publicKey: null, wellFormed: expected })
+    expect(JSON.stringify(status)).not.toContain('GUARD')
+  })
+
   it('no default credential, or another gateway → null', async () => {
     answers.payment_links = [{ data: { space_id: SPACE }, error: null }, { data: { space_id: SPACE }, error: null }]
     answers.gateway_credentials = [{ data: null, error: null }, { data: { gateway: 'other_gateway', updated_at: SAVED_AT }, error: null }]

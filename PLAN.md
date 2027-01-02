@@ -295,7 +295,7 @@ lib/rate-limit.ts                               ← rate limiting basique (rempl
 
 **Objectif de la semaine :** le noyau est agnostique passerelle, deux implémentations prouvées.
 
-**Passerelle : FeexPay**, prioritaire. Ordre de repli (décision d'Amen du 19 déc.) : **FeexPay → PayDunya → FedaPay + passerelle factice de contrat**. PayDunya avait été écarté le 8 déc. (instabilité, coupure d'API sans préavis, liste blanche d'IP incompatible avec un hébergement à IP dynamique) ; son support a depuis levé l'obligation d'IP fixe, il redevient donc le repli, soumis à la même grille de qualification. PayDunya reste aussi une piste d'intégration après la V1.
+**Passerelle : FeexPay**, prioritaire. Ordre de repli (décision d'Amen du 19 déc.) : **FeexPay → PayDunya → FedaPay + passerelle factice de contrat**. PayDunya avait été écarté le 8 déc. (instabilité, coupure d'API sans préavis, liste blanche d'IP incompatible avec un hébergement à IP dynamique) ; son support a depuis levé l'obligation d'IP fixe, il redevient donc le repli, soumis à la même grille de qualification. **Décision d'Amen du 31 déc. : PayDunya intègre la V1**, en plus de FeexPay (Bénin, Togo, Côte d'Ivoire, Sénégal ; voir `AGENTS.md`).
 
 **Ordre de réalisation :**
 
@@ -308,7 +308,7 @@ lib/rate-limit.ts                               ← rate limiting basique (rempl
 
    **Si FeexPay échoue à la qualification** (décision d'Amen du 19 déc.) : PayDunya devient la 2e passerelle, qualifiée par la **même grille**, dont un vrai appel API depuis Vercel, sans démarche préalable (pas de déclaration d'IP). **Dernier recours seulement** (repli décidé par Amen le 8 déc., rétrogradé le 19 déc.) : V1 avec FedaPay seule, et abstraction prouvée par une passerelle factice de contrat (implémentation de test de `PaymentGateway`, exercée par les mêmes tests que FedaPay).
 
-2. **Implémentation de la passerelle qualifiée** (FeexPay, ou PayDunya en repli) — `lib/payments/gateways/<passerelle>/` : même interface. Le noyau n'est étendu que de façon **générique** (méthode 2, déclarée en données ; décision d'Amen du 24 déc.) : une modification du noyau propre à une passerelle reste un signal d'alarme. Deux tranches : **1. le Direct** ; **2. la redirection de méthode** (Wave et Orange au Sénégal et en Côte d'Ivoire, Moov Côte d'Ivoire, Yas Sénégal ; toutes actives par défaut, décision d'Amen du 28 déc.), qui ne conditionne pas le Jalon 1. Le Burkina n'est pas dans la V1.
+2. **Implémentation de la passerelle qualifiée** (FeexPay, ou PayDunya en repli) — `lib/payments/gateways/<passerelle>/` : même interface. Le noyau n'est étendu que de façon **générique** (méthode 2, déclarée en données ; décision d'Amen du 24 déc.) : une modification du noyau propre à une passerelle reste un signal d'alarme. Le Direct de FeexPay est fusionné. Suite (décision d'Amen du 31 déc.) : **tranche 1 = PayDunya complet**, avec la brique de redirection ; **tranche 2 = redirections de FeexPay** (Wave et Orange au Sénégal et en Côte d'Ivoire, Moov Côte d'Ivoire, Yas Sénégal ; toutes actives par défaut, décision d'Amen du 28 déc.), qui ne conditionne pas le Jalon 1. Le Burkina n'est pas dans la V1.
 
 3. **Normalisation unifiée des `failure_reason`** — `lib/payments/failure-reasons.ts` : chaque gateway expose une table de mapping `{ [rawCode]: FailureReason }`. La normalisation est testée indépendamment.
 
@@ -320,7 +320,8 @@ lib/rate-limit.ts                               ← rate limiting basique (rempl
 
 **Modules concernés :**
 ```
-lib/payments/gateways/<passerelle>/      ← feexpay, ou paydunya en repli
+lib/payments/gateways/<passerelle>/      ← feexpay, paydunya
+lib/payments/payment-links.ts            ← liens de redirection (31 déc.)
 lib/payments/failure-reasons.ts
 tests/fixtures/fedapay/
 tests/fixtures/<passerelle>/
@@ -349,7 +350,12 @@ tests/fixtures/<passerelle>/
   - [ ] filtrage des noms de champs dans `gateway-journal.ts` et de la devise rapportée dans `fedapay/index.ts` ;
   - [ ] figer la version de la CLI Supabase dans la CI ;
   - [ ] localisation approximative (ville, pays) enregistrée par Sentry sur les erreurs navigateur, à couper avant le vrai checkout.
-- [ ] *(tranche 2, ne conditionne pas le Jalon 1)* Redirection de méthode : Wave et Orange (Sénégal, Côte d'Ivoire), Moov Côte d'Ivoire et Yas Sénégal inscrites et actives ; architecture prouvée par de vrais paiements sur quelques-unes
+- [x] Qualification de PayDunya contre l'API réelle (31 déc.) : trois paiements de 200 F, faits et reste à prouver dans `AGENTS.md`
+- [x] PayDunya implémente `PaymentGateway`, avec la brique de redirection ; changements du noyau limités à la liste approuvée par Amen le 31 déc. ; FedaPay et FeexPay inchangés (tests)
+- [ ] Migration 0044 appliquée en production juste avant la fusion (additive ; autorisation nommée)
+- [ ] Essais réels PayDunya en préversion, chacun décrit et autorisé avant lancement : Wave Sénégal conclu par le webhook seul ; Orange Sénégal sur mobile conclu par le polling ; page hébergée ; abandon puis nouvelle tentative ; clés fausses ; non-régression FedaPay et FeexPay
+- [ ] À la clôture de la branche : révoquer le secret de contournement Vercel créé le 31 déc.
+- [ ] *(tranche 2, ne conditionne pas le Jalon 1)* Redirection de méthode, FeexPay : Wave et Orange (Sénégal, Côte d'Ivoire), Moov Côte d'Ivoire et Yas Sénégal inscrites et actives ; architecture prouvée par de vrais paiements sur quelques-unes
 - [ ] Mapping des statuts unifié entre les deux gateways
 - [ ] `failure_reason` normalisé sur les deux : `insufficient_balance`, `operator_timeout`, `user_cancelled`, `invalid_number`, `unknown`
 - [ ] Le code métier ne sait pas quelle passerelle est utilisée
@@ -365,7 +371,7 @@ tests/fixtures/<passerelle>/
 - [ ] Un paiement réel arrive en base
 - [ ] Sans double-comptage même en cas de rejeu
 - [ ] Avec sa cause d'échec normalisée
-- [ ] Sur deux passerelles réelles interchangeables (FeexPay, ou PayDunya en repli) ; en dernier recours seulement, FedaPay + passerelle factice de contrat
+- [ ] Sur deux passerelles réelles interchangeables (FedaPay, FeexPay, puis PayDunya) ; en dernier recours seulement, FedaPay + passerelle factice de contrat
 
 ---
 
